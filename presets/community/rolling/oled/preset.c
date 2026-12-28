@@ -1,7 +1,7 @@
 // Animation: balanced
 /* ROLLING (OLED 64x128, no logos). Left: pacman -Syu that upgrades while
  * you type, layer as hostname. Right: a rolling boulder, held modifiers as
- * [OK], lock flags, last key, WPM. Blank after 60 s idle.
+ * [OK], lock flags, last key, WPM. Blank after 59 s idle.
  */
 #include "oled_canvas.h"
 
@@ -78,7 +78,7 @@ static void boulder(kso_canvas_t *c, const kso_state_t *s) {
 
 void kso_preset_render(kso_canvas_t *c, const kso_state_t *s) {
     kso_clear(c);
-    if (s->now_ms - s->last_press_ms > 60000u) return;  /* burn-in guard */
+    if (s->now_ms - s->last_press_ms > 59000u) return;  /* burn-in guard */
     if (s->is_left) upgrade(c, s);
     else boulder(c, s);
 }
