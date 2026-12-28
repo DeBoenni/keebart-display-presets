@@ -1,7 +1,7 @@
 // Animation: balanced
 /* VIM (OLED 64x128). Mode: idle NORMAL, typing INSERT, Shift VISUAL,
  * Ctrl V-BLOCK, Alt REPLACE, GUI COMMAND. Left: buffer, layer, last key.
- * Right: mode letter, WPM history, lock flags. Blank after 60 s idle.
+ * Right: mode letter, WPM history, lock flags. Blank after 59 s idle.
  */
 #include "oled_canvas.h"
 
@@ -89,7 +89,7 @@ static void side(kso_canvas_t *c, const kso_state_t *s) {
 
 void kso_preset_render(kso_canvas_t *c, const kso_state_t *s) {
     kso_clear(c);
-    if (s->now_ms - s->last_press_ms > 60000u) return;  /* burn-in guard */
+    if (s->now_ms - s->last_press_ms > 59000u) return;  /* burn-in guard */
     if (s->is_left) editor(c, s);
     else side(c, s);
 }
