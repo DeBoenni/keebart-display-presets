@@ -1,7 +1,7 @@
 // Animation: balanced
 /* UNIX (OLED 64x128). Left: a shell that types while you do, directory =
  * layer, Ctrl: ^C, GUI: sudo. Right: htop with WPM history, modifiers and
- * locks as processes. Blank after 60 s idle.
+ * locks as processes. Blank after 59 s idle.
  */
 #include "oled_canvas.h"
 
@@ -103,7 +103,7 @@ static void htop(kso_canvas_t *c, const kso_state_t *s) {
 
 void kso_preset_render(kso_canvas_t *c, const kso_state_t *s) {
     kso_clear(c);
-    if (s->now_ms - s->last_press_ms > 60000u) return;  /* burn-in guard */
+    if (s->now_ms - s->last_press_ms > 59000u) return;  /* burn-in guard */
     if (s->is_left) shell(c, s);
     else htop(c, s);
 }
