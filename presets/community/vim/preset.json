@@ -5,6 +5,13 @@
   "tagline": "Vim: a modal editor on your keyboard.",
   "description": "vim decoration.",
   "displays": {
+    "oled_64x128": {
+      "entry": "oled/preset.c",
+      "boards": [
+        "corne_choc_pro_bt",
+        "sofle_choc_pro_bt"
+      ]
+    },
     "sharp_mip_68x160": {
       "entry": "sharp_mip/preset.c",
       "boards": [
