@@ -8,8 +8,8 @@
     "oled_64x128": {
       "entry": "oled/preset.c",
       "boards": [
-        "corne_choc_pro_bt",
-        "sofle_choc_pro_bt"
+        "corne_choc_pro",
+        "sofle_choc_pro"
       ]
     },
     "sharp_mip_68x160": {
