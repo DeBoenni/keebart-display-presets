@@ -37,18 +37,22 @@ findings and ships the proof-of-concept renderer code. It is **not** a
 | `poc_status.c` | `events` | Left: layer pill + pips, CTRL/SHFT/ALT/GUI chips, last-key box, lock flags. Right: 3x-scaled WPM, total/L/R key counters, layer/key echo. Redraws only on change (lowest power). |
 | `poc_bounce.c` | `always` | Left: bouncing ball with fading trail, speed scales with WPM. Right: travelling-wave equalizer bars + WPM. Stateless — position derived from `now_ms`. |
 | `poc_wave.c` | `balanced` | Typing-reactive sine wave (amplitude from `wpm` + time since `last_press_ms`). Left: wave + layer pill + last key. Right: wave + 1 s-sampled WPM history bars. |
+| `poc_fireworks.c` | `always` | Sylvester/New Year fireworks, fully deterministic from `now_ms`. Left: starfield + two staggered launching rockets with particle bursts + `HNY`. Right: big central burst + scrolling `HAPPY NEW YEAR` marquee. |
+| `poc_snow.c` | `balanced` | Snowfall scene, deterministic from `now_ms`; fall speed follows `wpm`. Left: six-arm snowflake ornament + snow + `SNOW` / `LET IT SNOW`. Right: denser snowfall + WPM readout. |
 
 ## Verification (headless, no keyboard)
 
 - `harness.c` feeds a simulated `kso_state_t` (layer/mods/locks/wpm/presses/
   `now_ms`) into a preset and dumps the framebuffer as a binary PBM.
-- All three PoCs compile cleanly with the repo's strict flags
+- All five PoCs compile cleanly with the repo's strict flags
   (`gcc -std=c11 -O2 -Wall -Wextra -Werror -Wpedantic -I sdk`).
-- 10 scenario frames per preset (both halves x idle/typing/animation steps)
-  were rendered and visually inspected: layouts read correctly, the bounce
-  ball visibly moves between timestamps, and the wave flattens when idle and
-  oscillates while typing.
-- Stack usage via `gcc -fstack-usage`: max 96 bytes per render path
+- Scenario frames per preset (both halves x idle/typing/animation steps,
+  plus firework cycle phases 400/1200/1500/1800/2100/2300/3900 ms and snow
+  frames at several timestamps) were rendered and visually inspected: layouts
+  read correctly, the bounce ball and snowflakes visibly move between
+  timestamps, the wave flattens when idle and oscillates while typing, and the
+  fireworks show launch trail, burst ring and marquee in the right places.
+- Stack usage via `gcc -fstack-usage`: max 112 bytes per render path
   (limit 1 KiB); static data is far below the 2 KiB cap.
   (`stack_usage.py` needs `arm-none-eabi-gcc`, not available in the sandbox.)
 
