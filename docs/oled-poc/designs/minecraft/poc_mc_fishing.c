@@ -1,0 +1,180 @@
+// Animation: balanced
+/*
+ * PoC 969 — "Fishing"
+ *
+ * Left: a rod from the bottom-right casts a bobber onto a wavy water line; a
+ * keypress sends the bobber along an arc, then it bobs; a hashed tug shows a
+ * blinking '!' and a keypress during the tug window catches a fish (spark
+ * burst + rising fish popup).
+ * Right: close-up water with drifting clouds, layered wave lines, expanding
+ * ripple rings from hashed splash points and an occasional jumping fish.
+ */
+#include "oled_canvas.h"
+
+#define FI_CAST_MS 1300u
+#define FI_TUG_PERIOD 4200u
+#define FI_TUG_LEN 650u
+#define FI_CATCH_MS 1500u
+
+static uint32_t fi_hash(uint32_t i) {
+    return (i * 2654435761u + 97u) >> 24;
+}
+
+/* Original 16x8 fish silhouette, row-major MSB-first. */
+static const uint8_t FI_FISH[16] = {
+    0x00, 0x06, 0x30, 0x0E, 0x78, 0x3E, 0xFF, 0xFC,
+    0x7F, 0xFA, 0x3F, 0xF0, 0x1F, 0xE0, 0x00, 0x00
+};
+
+/* Gentle water surface: 2px sine swell drifting with time. */
+static int fi_wave_y(int x, uint32_t now, int base) {
+    return base + kso_sin32((uint32_t)x * 2u + now / 22u) * 2 / 127;
+}
+
+static void fi_water_line(kso_canvas_t *c, uint32_t now, int base, int gaps) {
+    for (int x = 0; x < 64; x++) {
+        if (gaps > 0 && (x + base) % gaps == 0) continue;
+        kso_px(c, x, fi_wave_y(x, now, base), true);
+    }
+}
+
+static void fi_render_left(kso_canvas_t *c, const kso_state_t *s) {
+    uint32_t now = s->now_ms;
+    uint32_t dt = now - s->last_press_ms;
+    int water = 88;
+    int tip_x = 46;
+    int tip_y = 54;
+
+    /* sun + one drifting cloud */
+    kso_fill_circle(c, 12, 16, 5, true);
+    kso_px(c, 12, 8, true);
+    kso_px(c, 12, 24, true);
+    kso_px(c, 4, 16, true);
+    kso_px(c, 20, 16, true);
+    int clx = (int)((now / 80u) % 90u) - 13;
+    kso_fill_rect(c, clx, 12, 16, 3, true);
+    kso_fill_rect(c, clx + 4, 10, 9, 2, true);
+
+    /* water: surface + sparse deeper wave dashes */
+    fi_water_line(c, now, water, 0);
+    for (int r = 1; r <= 3; r++) {
+        fi_water_line(c, now + (uint32_t)r * 500u, water + r * 10, 4);
+    }
+
+    /* rod: handle + rod to the tip */
+    kso_line(c, 63, 127, 57, 98, true);
+    kso_line(c, 57, 98, tip_x, tip_y, true);
+
+    /* bobber position: cast arc after a press, otherwise resting bob */
+    int rest_x = 14 + (int)(fi_hash(s->left_presses + s->right_presses) % 22u);
+    int rest_y = fi_wave_y(rest_x, now, water);
+    int bx;
+    int by;
+    if (dt < FI_CAST_MS) {
+        int p = (int)(dt * 64u / FI_CAST_MS);
+        bx = tip_x + (rest_x - tip_x) * p / 64;
+        by = tip_y + (rest_y - tip_y) * p / 64 - kso_sin32((uint32_t)(p >> 2)) * 26 / 127;
+    } else {
+        bx = rest_x;
+        by = rest_y + kso_sin32(now / 12u) * 2 / 127;
+    }
+
+    /* hashed tug: blinking '!' and a dipped bobber */
+    uint32_t tug_cycle = now / FI_TUG_PERIOD;
+    uint32_t tug_pos = now % FI_TUG_PERIOD;
+    bool tug = tug_pos < FI_TUG_LEN && (fi_hash(tug_cycle) & 1u) != 0u;
+    if (tug && dt >= FI_CAST_MS) by += 2;
+
+    /* line + bobber */
+    kso_line(c, tip_x, tip_y, bx, by - 4, true);
+    kso_fill_circle(c, bx, by, 2, true);
+    kso_px(c, bx, by - 3, true);
+    kso_px(c, bx, by - 4, true);
+
+    if (tug && dt >= FI_CAST_MS && (now / 150u) % 2u == 0u) {
+        kso_draw_char(c, bx - 2, by - 16, '!', true);
+    }
+
+    /* catch: press inside the active tug window -> spark + fish popup */
+    uint32_t win_start = tug_cycle * FI_TUG_PERIOD;
+    bool press_in_window = s->last_press_ms >= win_start && s->last_press_ms < win_start + FI_TUG_LEN;
+    if (tug && press_in_window && dt < FI_CATCH_MS) {
+        for (uint32_t k = 0; k < 8u; k++) {
+            uint32_t ph = k * 4u + dt / 60u;
+            int sx = bx + kso_sin32(ph) * 6 / 127;
+            int sy = by - 6 + kso_sin32(ph + 8u) * 6 / 127;
+            kso_px(c, sx, sy, true);
+            kso_px(c, sx + 1, sy, true);
+        }
+        int rise = (int)(dt / 250u);
+        kso_blit_mask(c, bx - 8, by - 14 - rise, 16, 8, FI_FISH, true);
+        kso_fill_rect(c, 0, 4, 46, 11, false);
+        kso_rect(c, 1, 5, 44, 9, true);
+        kso_draw_text(c, 4, 7, "CAUGHT!", true);
+    }
+
+    /* resting plip rings every ~1.2 s */
+    if (dt >= FI_CAST_MS && !tug) {
+        int rp = (int)(now % 1200u) * 5 / 1200;
+        if (rp >= 1) {
+            for (uint32_t k = 0; k < 12u; k++) {
+                uint32_t ph = k * 32u / 12u;
+                int x = bx + kso_sin32(ph) * rp / 127 * 4;
+                int y = by + 2 + kso_sin32(ph + 8u) * rp / 127;
+                kso_px(c, x, y, true);
+            }
+        }
+    }
+}
+
+static void fi_render_right(kso_canvas_t *c, const kso_state_t *s) {
+    uint32_t now = s->now_ms;
+    int surf = 44;
+
+    /* sky clouds */
+    for (uint32_t i = 0; i < 2u; i++) {
+        int x = (int)((now / 70u + i * 50u) % 90u) - 13;
+        int y = 8 + (int)(fi_hash(i * 9u) % 12u);
+        kso_fill_rect(c, x, y, 15, 3, true);
+        kso_fill_rect(c, x + 4, y - 2, 8, 2, true);
+    }
+
+    /* close-up water: surface + layered wave dashes */
+    fi_water_line(c, now, surf, 0);
+    for (int r = 1; r <= 12; r++) {
+        int y0 = surf + 5 + r * 6;
+        if (y0 > 126) break;
+        fi_water_line(c, now + (uint32_t)r * 370u, y0, 3);
+    }
+
+    /* ripple rings from hashed splash points */
+    for (uint32_t i = 0; i < 3u; i++) {
+        int cx = 8 + (int)(fi_hash(i * 3u + 1u) % 48u);
+        int cy = surf + 8 + (int)(fi_hash(i * 3u + 2u) % 58u);
+        uint32_t per = 2600u + (fi_hash(i * 7u) & 7u) * 200u;
+        int r = (int)((now % per) * 18u / per);
+        for (int rr = r; rr >= r * 2 / 3; rr -= 2) {
+            if (rr < 2) break;
+            for (uint32_t k = 0; k < 16u; k++) {
+                uint32_t ph = k * 2u;
+                int x = cx + kso_sin32(ph) * rr / 127;
+                int y = cy + kso_sin32(ph + 8u) * rr / 127;
+                kso_px(c, x, y, true);
+            }
+        }
+    }
+
+    /* occasional jumping fish */
+    uint32_t jp = now % 7000u;
+    if (jp < 1100u) {
+        int fx = 20 + (int)(fi_hash(now / 7000u) % 24u);
+        int fy = surf - 4 - kso_sin32(jp / 34u) * 24 / 127;
+        kso_blit_mask(c, fx, fy, 16, 8, FI_FISH, false);
+    }
+}
+
+void kso_preset_render(kso_canvas_t *c, const kso_state_t *s) {
+    kso_clear(c);
+    if (s->is_left) fi_render_left(c, s);
+    else fi_render_right(c, s);
+}

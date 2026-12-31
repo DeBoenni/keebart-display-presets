@@ -1,0 +1,160 @@
+// Animation: always
+/*
+ * PoC 957 — "Lava Pool"
+ *
+ * Always mode: 10 fps while awake. Stateless; the burn clock runs faster as
+ * wpm climbs, so a typing burst makes the lava visibly rage.
+ *
+ * Left:  a lava pool between sloped netherrack banks: the surface wobbles,
+ *        dark bubbles rise and pop into rings at the crust, and hash-driven
+ *        glow flicker runs through the pool.
+ * Right: a magma block with shimmering glowing cracks plus rising heat
+ *        pixels, and a WPM readout in the bottom strip.
+ */
+#include "oled_canvas.h"
+
+static uint32_t lv_hash(uint32_t a) {
+    return (a * 2654435761u + 97u) >> 24;
+}
+
+static uint32_t lv_hash2(uint32_t a, uint32_t b) {
+    uint32_t h = (a * 2654435761u) ^ (b * 40503u) ^ 0x9e3779b9u;
+    h ^= h >> 15;
+    h *= 2246822519u;
+    return h >> 24;
+}
+
+/* Burn clock: advances (1 + wpm/64)x real time, wrap-safe via 64-bit math. */
+static uint32_t lv_time(const kso_state_t *s) {
+    return s->now_ms + (uint32_t)(((uint64_t)s->now_ms * s->wpm) >> 6);
+}
+
+static int lv_surface_y(int x, uint32_t t) {
+    return 74 + kso_sin32((uint32_t)x / 2u + t / 180u) * 3 / 127
+              + kso_sin32((uint32_t)x / 5u + t / 320u) * 2 / 127;
+}
+
+/* Sloped netherrack banks on both sides, blocky hash texture. */
+static void lv_banks(kso_canvas_t *c) {
+    for (int x = 0; x <= 8; x++) {
+        int top = 36 + (8 - x);
+        for (int y = top; y < 128; y++) {
+            kso_px(c, x, y, lv_hash2((uint32_t)(x >> 2), (uint32_t)(y >> 2)) > 60u);
+        }
+    }
+    for (int x = 55; x < 64; x++) {
+        int top = 36 + (x - 55);
+        for (int y = top; y < 128; y++) {
+            kso_px(c, x, y, lv_hash2((uint32_t)(x >> 2), (uint32_t)(y >> 2)) > 60u);
+        }
+    }
+}
+
+/* Lit pool below the wobbling surface, with hash glow flicker. */
+static void lv_pool(kso_canvas_t *c, uint32_t t) {
+    uint32_t flick = t / 120u;
+    for (int x = 10; x <= 53; x++) {
+        int sy = lv_surface_y(x, t);
+        kso_vline(c, x, sy, 128 - sy, true);
+        for (int y = sy + 2; y < 128; y += 2) {
+            if (lv_hash2((uint32_t)x, (uint32_t)y ^ (flick << 8)) < 26u) {
+                kso_px(c, x, y, false);
+                kso_px(c, x, y + 1, false);
+            }
+        }
+        kso_px(c, x, sy - 1, true); /* bright crust above the surface line */
+    }
+}
+
+/* Bubbles rise through the pool and pop into expanding rings at the crust. */
+static void lv_bubbles(kso_canvas_t *c, uint32_t t) {
+    for (uint32_t i = 0; i < 6u; i++) {
+        uint32_t h = lv_hash(i * 7u + 13u);
+        uint32_t period = 900u + (h & 7u) * 160u;
+        uint32_t age = (t + (h >> 3u) * 131u) % period;
+        int x = 12 + (int)((h >> 6u) % 40u);
+        int surf = lv_surface_y(x, t);
+        int span = 126 - surf;
+        if (span < 10) span = 10;
+        if (age > period * 7u / 8u) {
+            uint32_t pr = (age - period * 7u / 8u) * 20u / (period / 8u);
+            int r = 1 + (int)pr;
+            kso_fill_circle(c, x, surf, r, true);
+            if (r > 1) kso_fill_circle(c, x, surf, r - 1, false);
+        } else {
+            int y = 126 - (int)(age * (uint32_t)span / period);
+            int rr = 1 + (int)(age / (period / 3u));
+            kso_fill_circle(c, x, y, rr, false);
+            kso_px(c, x, y, true);
+        }
+    }
+}
+
+static void lv_draw_u32(kso_canvas_t *c, int x, int y, uint32_t value) {
+    char buf[11];
+    int i = 10;
+    buf[i] = '\0';
+    if (value == 0u) {
+        kso_draw_text(c, x, y, "0", true);
+        return;
+    }
+    while (value > 0u && i > 0) {
+        buf[--i] = (char)('0' + value % 10u);
+        value /= 10u;
+    }
+    kso_draw_text(c, x, y, buf + i, true);
+}
+
+/* Magma block: double outline, shimmering cracks, rising heat pixels. */
+static void lv_magma(kso_canvas_t *c, uint32_t t) {
+    kso_rect(c, 10, 24, 44, 84, true);
+    kso_rect(c, 12, 26, 40, 80, true);
+    for (uint32_t k = 0; k < 3u; k++) {
+        int px = 20 + (int)k * 12;
+        for (int y = 28; y <= 104; y += 3) {
+            int sway = kso_sin32((uint32_t)y / 3u + t / 140u + k * 9u) * 3 / 127;
+            int x = px + sway;
+            if (lv_hash2((uint32_t)x, (uint32_t)y ^ (t / 150u)) > 110u) {
+                kso_vline(c, x, y, 3, true);
+            }
+            px = x + (int)(lv_hash((uint32_t)y + k * 31u) & 3u) - 1;
+        }
+    }
+    for (uint32_t i = 0; i < 14u; i++) {
+        uint32_t h = lv_hash(i * 17u + 5u);
+        uint32_t period = 800u + (h & 7u) * 150u;
+        uint32_t age = (t + (h >> 4u) * 173u) % period;
+        int x = 14 + (int)((h >> 8u) % 36u);
+        int y = 104 - (int)(age * 78u / period);
+        kso_px(c, x, y, true);
+        if ((h & 1u) != 0u) kso_px(c, x, y - 1, true);
+    }
+}
+
+static void lv_render_left(kso_canvas_t *c, const kso_state_t *s) {
+    uint32_t t = lv_time(s);
+    lv_banks(c);
+    lv_pool(c, t);
+    lv_bubbles(c, t);
+    kso_fill_rect(c, 0, 0, 64, 12, false);
+    kso_hline(c, 0, 12, 64, true);
+    kso_draw_text_centered(c, 32, 3, "LAVA", true);
+}
+
+static void lv_render_right(kso_canvas_t *c, const kso_state_t *s) {
+    uint32_t t = lv_time(s);
+    lv_magma(c, t);
+    kso_fill_rect(c, 0, 0, 64, 12, false);
+    kso_hline(c, 0, 12, 64, true);
+    kso_draw_text_centered(c, 32, 3, "MAGMA", true);
+    kso_fill_rect(c, 0, 114, 64, 14, false);
+    kso_hline(c, 0, 114, 64, true);
+    kso_draw_text(c, 2, 117, "WPM", true);
+    lv_draw_u32(c, 26, 117, s->wpm);
+}
+
+void kso_preset_render(kso_canvas_t *c, const kso_state_t *s) {
+    kso_clear(c);
+    if (s->is_left) lv_render_left(c, s);
+    else lv_render_right(c, s);
+}
