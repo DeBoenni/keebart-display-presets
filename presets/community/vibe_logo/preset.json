@@ -1,0 +1,20 @@
+{
+  "schema": 2,
+  "id": "vibe_logo",
+  "name": "Vibe Logo Bounce",
+  "tagline": "The Mistral Vibe M bounces around the left display.",
+  "description": "DVD-screensaver style bouncing Mistral Vibe logo on the left OLED, typing statistics (WPM, history graph, key counts, modifiers, locks) on the right.",
+  "displays": {
+    "oled_64x128": {
+      "entry": "oled/preset.c",
+      "boards": [
+        "corne_choc_pro",
+        "sofle_choc_pro"
+      ]
+    }
+  },
+  "author": {
+    "name": "DeBoenni",
+    "github": "https://github.com/DeBoenni"
+  }
+}
