@@ -8,7 +8,7 @@ this project. Keep it current: when the stack, layout, or conventions change, up
 Keebart display-presets: design and render OLED / Sharp MiP display images and animations for Keebart split keyboards via a browser simulator/designer or hand-written C renderers; CI builds firmware variants per preset.
 
 - Run/build the project: `python3 preview.py`
-- Run the tests: `py -3 -m py_compile *.py` (runner: No local test runner; validation is GitHub Actions CI (build.py + gallery.py per pull request). Locally: py -3 -m py_compile *.py — see `.vibe/references/testing-patterns.md`)
+- Run the tests: `.venv/Scripts/python.exe -m py_compile *.py` (runner: No local test runner; validation is GitHub Actions CI (build.py + gallery.py per pull request). Locally: .venv/Scripts/python.exe -m py_compile *.py — see `.vibe/references/testing-patterns.md`)
 
 ## Layout
 
@@ -76,7 +76,7 @@ clean error messages without stack traces.
 
 ## Testing
 
-- Test suite: `py -3 -m py_compile *.py`; runner: No local test runner; validation is GitHub Actions CI (build.py + gallery.py per pull request). Locally: py -3 -m py_compile *.py. Test files and fixtures:
+- Test suite: `.venv/Scripts/python.exe -m py_compile *.py`; runner: No local test runner; validation is GitHub Actions CI (build.py + gallery.py per pull request). Locally: .venv/Scripts/python.exe -m py_compile *.py. Test files and fixtures:
   see `.vibe/references/testing-patterns.md`.
 - Fixtures stay synthetic — never real personal data.
 - Every behavioral change gets a failing-first test (red-green-refactor, see
