@@ -2,7 +2,7 @@
 
 Sandbox-first exploration of custom OLED display designs for a wired
 **Sofle Choc Pro** with two 64x128 OLED halves. This folder documents the
-findings and ships the proof-of-concept renderer code — **310 designs**,
+findings and ships the proof-of-concept renderer code — **316 designs**,
 produced by several parallel agent sessions, each design in its own file.
 It is **not** a `presets/community/` submission yet — see "Next steps" below.
 
@@ -11,7 +11,7 @@ It is **not** a `presets/community/` submission yet — see "Next steps" below.
 ```
 docs/oled-poc/
 ├── README.md            ← this guide: ABI, verification, next steps
-├── CATALOG.md           ← generated index of all 310 designs + conventions
+├── CATALOG.md           ← generated index of all 316 designs + conventions
 ├── <topic>.md           ← research catalogs per theme (weather, space, math, …)
 ├── designs/<family>/    ← one poc_*.c per design, 14 family dirs
 ├── html/<family>/       ← one rendered preview page per design
@@ -27,7 +27,7 @@ docs/oled-poc/
 
 `designs/` families: `status` (29), `instruments` (20), `reactive` (11),
 `games` (19), `ambient` (36), `weather` (11), `seasonal` (14), `scenes` (12),
-`demoscene` (38), `math` (28), `dune` (13), `star-wars` (14),
+`demoscene` (44), `math` (28), `dune` (13), `star-wars` (14),
 `warhammer-40k` (14), `marvel` (13), `minecraft` (38). Franchise-themed dirs
 use original procedural geometry only — no sprites, logos or character designs.
 
@@ -108,7 +108,7 @@ Bare `poc_*.c` references inside them resolve under `designs/`.
   `pbm_ascii.py frame.pbm` prints it as terminal ASCII (`#` = lit pixel).
 - `index.py` regenerates the `CATALOG.md` index; `--check` fails when stale.
 - `build_html.py` rebuilds the `html/` preview pages from `designs/`.
-- All 310 PoCs compile cleanly with the repo's strict flags
+- All 316 PoCs compile cleanly with the repo's strict flags
   (`gcc -std=c11 -O2 -Wall -Wextra -Werror -Wpedantic -I sdk`) and stay within
   the budgets: max stack well under 1 KiB per render path, writable statics
   far below 2 KiB. (`stack_usage.py` needs `arm-none-eabi-gcc`, not available

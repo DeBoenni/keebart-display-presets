@@ -25,7 +25,7 @@ shape, dither or phase animation instead.
 
 ## Design families
 
-Fifteen directories under `designs/`, 310 files. They differ in what they cost
+Fifteen directories under `designs/`, 316 files. They differ in what they cost
 and in how they fail:
 
 | Directory | # | What it holds | Research doc |
@@ -38,7 +38,7 @@ and in how they fail:
 | `designs/weather/` | 11 | Rain, storm, snow, wind, fog, glyph rain… | `weather.md` |
 | `designs/seasonal/` | 14 | Holiday scenes: xmas, halloween, valentine, easter, diwali… | `seasonal.md` |
 | `designs/scenes/` | 12 | UI/CRT/VN/dialogue scenes: typewriter, glitch, retro terminal, visual-novel box… | `text-ui.md` |
-| `designs/demoscene/` | 38 | Plasma, tunnel, wireframe 3D, raycaster, cracktro, matrix rain, fractals… | `turtle-animations.md` |
+| `designs/demoscene/` | 44 | Plasma, tunnel, wireframe 3D, raycaster, cracktro, matrix rain, fractals… | `turtle-animations.md` |
 | `designs/math/` | 28 | Math-animation ports: lorenz, mandelbrot, epicycles, L-systems, phyllotaxis… | `math.md` |
 | `designs/dune/` | 13 | Original Dune-homage scenes (procedural geometry only — no franchise sprites or logos) | — |
 | `designs/star-wars/` | 14 | Original Star-Wars-inspired homages (same rule: no sprites, logos, insignia) | — |
@@ -188,11 +188,15 @@ docs are bare names; they resolve under `designs/` (see the index below).
 | `designs/demoscene/poc_cube.c` | `always` | Wireframe Cube | Every frame is a pure function of now_ms — no persistent statics, no sleeps, no time calls — so the same snapshot alw... |
 | `designs/demoscene/poc_dancer.c` | `always` | Dancer | Each step walks fd(c) then lt(phi) with c scaled by 0.793 and phi ≈ 9.06 deg, drawing a shrinking rotated triangle pe... |
 | `designs/demoscene/poc_dna.c` | `balanced` | DNA Helix | A stateless phase clock turns faster with WPM and winds down to a near-stop after ten seconds without a keypress |
+| `designs/demoscene/poc_dodecahedron.c` | `always` | Dodecahedron | The dodecahedron — 20 vertices, 30 edges, 12 pentagonal faces — turns from now_ms alone through the 32-step sine tabl... |
 | `designs/demoscene/poc_dragon.c` | `balanced` | Dragon Curve | Left:  the dragon polyline growing from the lower middle of the panel, with the order label and a head dot |
 | `designs/demoscene/poc_flowfield.c` | `always` | Flow Field | The arrow direction at (x, y) comes from sin/cos of x, y and t, all integer via the 32-step sine table: vx = sin(3y +... |
 | `designs/demoscene/poc_flythrough.c` | `always` | Flythrough | 3D starfield flythrough after TurtleAnimations projections/perspective.py: 60 stars with hashed integer coordinates,... |
+| `designs/demoscene/poc_globe.c` | `always` | Wireframe Globe | A sphere wireframe — five latitude rings plus four longitude meridians — spinning from now_ms alone through the 32-st... |
+| `designs/demoscene/poc_gyro.c` | `always` | Gyroscope | Three nested gimbal rings — radii 40, 30, 20 — each turning on its own pair of axes from now_ms alone through the 32-... |
 | `designs/demoscene/poc_harmonograph.c` | `always` | Harmonograph | Inspired by TurtleAnimations legacy/oscillator.py and legacy/oscillator2.py (a sum of sines under a slow decay envelo... |
 | `designs/demoscene/poc_hexwave.c` | `always` | Hex Wave | A travelling sine lifts hexagon outlines out of a faint lattice, so each frame is one phase number per cell on top of... |
+| `designs/demoscene/poc_icosahedron.c` | `always` | Icosahedron | The icosahedron — 12 vertices sitting on three golden rectangles, 30 edges — turns from now_ms alone through the 32-s... |
 | `designs/demoscene/poc_iso.c` | `always` | Iso Grid | Pulsing isometric diamond grid after TurtleAnimations projections/viewport.py: a staggered lattice where every diamon... |
 | `designs/demoscene/poc_julia.c` | `balanced` | Julia | Left:  the full Julia set in a 64x64 window, x in [-1.5, 1.45], y in [-1.25, 1.2], banded escape counts with rotating... |
 | `designs/demoscene/poc_kaleido.c` | `always` | Kaleidoscope | 8-fold mirrored mandala: one dot on a Lissajous path with a short trail is folded across the four axes (4 rotations x... |
@@ -202,17 +206,19 @@ docs are bare names; they resolve under `designs/` (see the index below).
 | `designs/demoscene/poc_mandala.c` | `balanced` | Orbital Flower Mandala | Balanced cadence |
 | `designs/demoscene/poc_mandelbrot.c` | `balanced` | Mandelbrot | Left:  the full set, x in [-2.2, 0.8], y in [-1.25, 1.25], banded escape counts over a drifting window, with max-iter... |
 | `designs/demoscene/poc_matrix.c` | `always` | Digital Rain | Every column derives speed, phase and tail length from its own hash, so the curtain never lines up; wpm shortens the... |
+| `designs/demoscene/poc_mobius.c` | `always` | Mobius Strip | A parametric Mobius strip — half-twist band, radius 30, half-width 12 — tumbling from now_ms alone through the 32-ste... |
 | `designs/demoscene/poc_moire.c` | `always` | Moire | Two lattices whose pitches differ by one pixel drift against each other; the beat between them is the wide band that... |
 | `designs/demoscene/poc_octahedron.c` | `always` | Octahedron | Both solids turn from now_ms alone through the 32-step sine table, with cos(p) read as sin(p + 8), and a perspective... |
 | `designs/demoscene/poc_orbitwell.c` | `balanced` | Orbit Well | 24 particles ride analytic orbits around the center; the gravity well depth grows with recent typing: depth = f(now_m... |
 | `designs/demoscene/poc_outrun.c` | `balanced` | OutRun Road | Pseudo-3D highway drawn one scanline at a time, deterministic from now_ms |
 | `designs/demoscene/poc_phyllotaxis.c` | `balanced` | Phyllotaxis | Golden-angle sunflower after TurtleAnimations legacy/sunburst_spiral.py and legacy/colorburst_sunflower.py — seed n s... |
 | `designs/demoscene/poc_plasma.c` | `always` | Plasma Field | Every pixel sums three interference waves from the 32-step integer sine table: |
-| `designs/demoscene/poc_raycast.c` | `balanced` | Raycast Corridor | Wolfenstein-style raycaster: 64 wall columns cast by DDA over a 16x16 torus map, checker-dither shading on y-side wal... |
+| `designs/demoscene/poc_raycast.c` | `balanced` | Raycast Corridor | Wolfenstein-style raycaster: 64 wall columns cast by DDA over a 16x16 torus map, Bayer-dither shading on y-side walls... |
 | `designs/demoscene/poc_rose.c` | `always` | Rose | Rhodonea rose r = cos(k*theta) with k cycling 2..7 so the petal count morphs (k odd -> k petals, k even -> 2k petals)... |
 | `designs/demoscene/poc_scroller.c` | `always` | Cracktro Scroller | Always-animated at ~10 fps: pure demo-scene eye candy, stateless and fully deterministic from now_ms + the live state... |
 | `designs/demoscene/poc_spirograph.c` | `always` | Spirograph | Inspired by TurtleAnimations legacy/golden_spirograph.py and legacy/geometricRainbow_wheel.py (circle(40+i*5, 90) arc... |
 | `designs/demoscene/poc_starfield.c` | `always` | Warp Starfield | Always-animated at ~10 fps while awake: 40 hashed stars fall through a bounded z range and project outward from the c... |
+| `designs/demoscene/poc_tesseract.c` | `always` | Tesseract | A 4D hypercube — 16 vertices, 32 edges — turning from now_ms alone: the vertices rotate in two independent 4D planes... |
 | `designs/demoscene/poc_tetra.c` | `always` | Star Tetrahedron | Two interpenetrating tetrahedra (merkaba) spinning as an integer 3D wireframe, inspired by legacy/star_tetrahedron.py... |
 | `designs/demoscene/poc_torus.c` | `always` | Torus Vortex | Integer 3D wireframe of a torus, inspired by Torus/torus_vortex.py in AaricaMatrix/TurtleAnimations: major radius R,... |
 | `designs/demoscene/poc_tunnel.c` | `always` | Hyperspace Tunnel | Always-animated, fully stateless: every pixel is a pure function of (state, now_ms), so the same inputs always render... |
@@ -220,14 +226,14 @@ docs are bare names; they resolve under `designs/` (see the index below).
 | `designs/demoscene/poc_warpstar.c` | `always` | Warp Starfield | Always-animated at ~10 fps while awake: a stateless 3D warp tunnel fully derived from now_ms — identical (state, now_... |
 | `designs/demoscene/poc_wave.c` | `balanced` | Wave | The wave amplitude is driven by recent typing: time since last_press_ms and wpm |
 | `designs/demoscene/poc_wireframe.c` | `always` | Wireframe | Two platonic solids tumbling on an integer-only 3D pipeline after TurtleAnimations projections/transform.py: rotate a... |
-| `designs/dune/poc_dune_blade.c` | `events` | Blade Temper | The press total chooses the latest bright temper mark, so every press advances it along the edge |
+| `designs/dune/poc_dune_blade.c` | `balanced` | Blade Temper | All motion is procedural in now_ms plus the state snapshot; no animation state is retained |
 | `designs/dune/poc_dune_caravan.c` | `always` | Moonlit Caravan | This original Dune-homage night scene is stateless and deterministic from now_ms plus the state snapshot |
 | `designs/dune/poc_dune_cistern.c` | `balanced` | Sietch Cistern | Every pixel is derived from the state snapshot and now_ms; no simulation state is retained |
 | `designs/dune/poc_dune_harvester.c` | `always` | Spice Harvester | Every frame is derived only from the state snapshot and now_ms; there is no persistent simulation state |
 | `designs/dune/poc_dune_hook.c` | `balanced` | Maker Hook Rite | An original geometric maker hook performs over a dry ritual basin |
 | `designs/dune/poc_dune_mirage.c` | `balanced` | Heat Mirage | Every pixel is derived from now_ms and the state snapshot; this file keeps no persistent state |
 | `designs/dune/poc_dune_nav.c` | `balanced` | Foldspace Navigator | Every pixel is derived from now_ms and the state snapshot; there is no persistent state |
-| `designs/dune/poc_dune_oath.c` | `events` | Catchment Oath | The complete frame is a pure function of the state snapshot; there is no clock-driven motion and no persistent state |
+| `designs/dune/poc_dune_oath.c` | `balanced` | Catchment Oath | Every frame is a pure function of the state snapshot and now_ms; no persistent state |
 | `designs/dune/poc_dune_ornith.c` | `always` | Ornithopter Patrol | Every frame is a pure function of the state snapshot |
 | `designs/dune/poc_dune_shield.c` | `balanced` | Dune Shield Deflection | Every pixel is derived from the state snapshot |
 | `designs/dune/poc_dune_stillsuit.c` | `balanced` | Stillsuit Recycler | A generic sealed desert suit reclaims water in a closed loop |
@@ -251,7 +257,7 @@ docs are bare names; they resolve under `designs/` (see the index below).
 | `designs/games/poc_runner.c` | `always` | Endless Runner | The runner, the obstacle track and the jump arc are read from the same clock, and the jump period equals the time one... |
 | `designs/games/poc_snake.c` | `always` | Snake AI | An autonomous snake demo: a greedy demo-AI (seek the food, avoid walls and its own body, prefer moves that keep its t... |
 | `designs/games/poc_snake_grid.c` | `always` | Grid Snake | The step index owns the game, so the same now_ms paints the same body: the hash of the step only orders the four cand... |
-| `designs/games/poc_tetris.c` | `always` | Tetris | One piece at a time falls on a 220 ms tick, and all four rotations of the seven shapes come from a single 4x4 base mask |
+| `designs/games/poc_tetris.c` | `always` | Tetris | One piece at a time falls on a 200 ms tick, and all four rotations of the seven shapes come from a single 4x4 base mask |
 | `designs/instruments/poc_cadence.c` | `balanced` | Cadence Gate | A marker falls toward the hit line once per WPM-derived gate |
 | `designs/instruments/poc_combo.c` | `always` | Combo Meter | Always-animated typing gauge |
 | `designs/instruments/poc_combo_meter.c` | `always` | Combo Meter | The charge comes from the press counters and is faded by the silence since last_press_ms, so it is a pure function of... |
@@ -266,7 +272,7 @@ docs are bare names; they resolve under `designs/` (see the index below).
 | `designs/instruments/poc_scope.c` | `balanced` | Oscilloscope | The gain follows wpm but never falls below 2 px, so the beam stays alive on an idle board |
 | `designs/instruments/poc_seismograph.c` | `balanced` | Press Seismograph | A 32-event ring stores inter-press intervals |
 | `designs/instruments/poc_sonar.c` | `balanced` | Sonar | Every pixel derives from now_ms and the press counters alone — no persistent statics, one state paints one frame |
-| `designs/instruments/poc_spectrum.c` | `always` | Spectrum | Band heights mix sines running at different rates and are scaled by wpm, so the analyser rests on a small ripple when... |
+| `designs/instruments/poc_spectrum.c` | `always` | Spectrum | Band heights mix sines running at different rates and are scaled by wpm through a 300 ms ease-out, so the analyser sw... |
 | `designs/instruments/poc_streak.c` | `always` | Streak Flame | Always-animated |
 | `designs/instruments/poc_tachometer.c` | `balanced` | WPM Tachometer | The needle holds at the reported WPM, then falls to rest over 800 ms after a 1200 ms idle timeout |
 | `designs/instruments/poc_vumeter.c` | `always` | VU Meter | wpm sets a level target in half steps; a file-local needle follows it with a time-scaled step, so identical timestamp... |
@@ -274,9 +280,9 @@ docs are bare names; they resolve under `designs/` (see the index below).
 | `designs/instruments/poc_wind_streaks.c` | `always` | Wind Streaks | The left half is open air, the right half is a dune field measured by a speed ladder |
 | `designs/marvel/poc_mv_armor.c` | `balanced` | Armor Power-Up | Every frame is derived from now_ms and the state snapshot; there is no persistent mutable state |
 | `designs/marvel/poc_mv_gauntlet.c` | `always` | Gauntlet Snap | WPM shortens the common snap cycle; modifier bits flare the gem swatches |
-| `designs/marvel/poc_mv_hammer.c` | `events` | Hammer Strike | Each press starts a 140 ms accelerating hammer drop; the bolt, shock ring and cracks then dither out over 400 ms |
+| `designs/marvel/poc_mv_hammer.c` | `events` | Hammer Strike | Each press runs an 800 ms eased strike: a 200 ms ease-out wind-up (anticipation), a 200 ms ease-in drop into the grou... |
 | `designs/marvel/poc_mv_portal.c` | `always` | Mystic Portal | Every frame is derived from now_ms and the state snapshot; there is no persistent mutable state |
-| `designs/marvel/poc_mv_pow.c` | `events` | Comic POW! | Each snapshot picks a word from the press total and an age bucket from last_press_ms/now_ms: a recent press holds a s... |
+| `designs/marvel/poc_mv_pow.c` | `events` | Comic POW! | Each snapshot picks a word from the press total and an age bucket from last_press_ms/now_ms: a recent press pops a st... |
 | `designs/marvel/poc_mv_quantum.c` | `always` | Quantum Realm | This original geometric sci-fi homage uses no franchise sprite, logo, or insignia |
 | `designs/marvel/poc_mv_sense.c` | `balanced` | Spider Sense | Every frame is derived from now_ms and the state snapshot; no persistent mutable state is kept |
 | `designs/marvel/poc_mv_shield.c` | `always` | Shield Ricochet | An original geometric star disc follows a fixed 6400 ms boomerang cycle, with every pixel derived from the state snap... |
@@ -292,12 +298,12 @@ docs are bare names; they resolve under `designs/` (see the index below).
 | `designs/math/poc_math_collatz.c` | `balanced` | Collatz Hailstone | The Collatz (hailstone) map is iterated in plain integers: n -> n/2 when even, n -> 3n+1 when odd, until n reaches 1 |
 | `designs/math/poc_math_dpendulum.c` | `always` | Double pendulum | A chaotic double pendulum is integrated in fixed point (scale S = 1024, one full turn of an angle = 32*S raw units, g... |
 | `designs/math/poc_math_epicycles.c` | `always` | Epicycles | Fourier epicycles in the spirit of the square-wave drawing: a chain of arms rotating head-to-tail, arm k with amplitu... |
-| `designs/math/poc_math_euler.c` | `always` | Euler Identity | theta = pi * t with t = now_ms / 1200 ms, i.e |
+| `designs/math/poc_math_euler.c` | `always` | Euler Identity | theta = pi * t with t = now_ms / 1600 ms, i.e |
 | `designs/math/poc_math_fern.c` | `always` | Math Fern | A Barnsley fern grown by an iterated function system in Q8.8 fixed point (scale 256): four affine maps chosen per ste... |
 | `designs/math/poc_math_fibonacci.c` | `balanced` | Fibonacci Spiral | The classic Fibonacci tiling grows one square per 0.8 s of now_ms - sides 1,1,2,3,5,8,13,21 packed into a 21x34 portr... |
 | `designs/math/poc_math_flowfield.c` | `always` | Math Flowfield | F = ( sin32(3x + t/7), sin32(3y - t/11) ), components in [-127,127] |
 | `designs/math/poc_math_graph.c` | `always` | Math Graph | Every ~2.5 s (from now_ms) the plotted function f morphs among SIN (kso_sin32), SQR (sum of three odd harmonics divid... |
-| `designs/math/poc_math_harmonograph.c` | `always` | Harmonograph | A damped 2-D harmonograph (damped Lissajous): x(t) and y(t) are sums of two sine terms whose amplitude decays linearl... |
+| `designs/math/poc_math_harmonograph.c` | `always` | Harmonograph | A damped 2-D harmonograph (damped Lissajous): x(t) and y(t) are sums of two sine terms whose amplitude decays to zero... |
 | `designs/math/poc_math_hilbert.c` | `always` | Hilbert + Dragon | Left reveals a Hilbert curve point by point with the standard iterative d2xy bit algorithm; right folds a Heighway dr... |
 | `designs/math/poc_math_kaleidoscope.c` | `always` | Math Kaleidoscope | One master point p(t) rides a Lissajous-ish path built from two kso_sin32 phases advancing at incommensurate rates (n... |
 | `designs/math/poc_math_knots.c` | `always` | Math Knots | Two torus knots ride the integer 3D pipeline from PoC 16: the (p,q) curve x=(2+cos(qt))cos(pt), y=(2+cos(qt))sin(pt),... |
@@ -309,9 +315,9 @@ docs are bare names; they resolve under `designs/` (see the index below).
 | `designs/math/poc_math_pi.c` | `balanced` | Pi digits | The first 128 decimal digits of pi (leading 3 included) are baked in as one const string and both halves index into it |
 | `designs/math/poc_math_recaman.c` | `always` | Recaman | a(0) = 0; a(n) = a(n-1) - n when that is positive and not yet seen, otherwise a(n) = a(n-1) + n |
 | `designs/math/poc_math_rose.c` | `always` | Math Rose | One full turn is 32 phase steps of kso_sin32, so sweeping theta over [0, 32q) closes the curve exactly and k*theta re... |
-| `designs/math/poc_math_sierpinski.c` | `always` | Sierpinski | Left is the chaos game: a tiny LCG (state = state*1103515245 + 12345, fixed seed) re-run from step 0 up to step = (no... |
+| `designs/math/poc_math_sierpinski.c` | `always` | Sierpinski | Left is the chaos game: a tiny LCG (state = state*1103515245 + 12345, fixed seed) re-run from step 0 up to the curren... |
 | `designs/math/poc_math_spirograph.c` | `always` | Spirograph | A pen at offset d rides a circle of radius r rolling inside a fixed circle of radius R: x = (R-r) cos t + d cos((R-r)... |
-| `designs/math/poc_math_trigcircle.c` | `balanced` | Trig Circle | A unit-circle trig lesson driven entirely by now_ms: theta advances one step of the 32-step phase per 160 ms, so ever... |
+| `designs/math/poc_math_trigcircle.c` | `balanced` | Trig Circle | A unit-circle trig lesson driven entirely by now_ms: the angle sweeps one full turn per 6400 ms with ease-in-out (slo... |
 | `designs/math/poc_math_ulam.c` | `always` | Ulam Spiral | The Ulam prime spiral is rebuilt from scratch every frame: numbers 1..N are placed on a square spiral (1 in the cente... |
 | `designs/minecraft/poc_mc_advancement.c` | `balanced` | Advancement Toast | A toast card slides in from the top every 8 s with an icon and a title from a hashed list; a keypress within the last... |
 | `designs/minecraft/poc_mc_beacon.c` | `balanced` | Beacon Beam | Left: a block pyramid fires a shimmering vertical beam into a starry sky with orbiting light motes; each keypress cyc... |
@@ -332,7 +338,7 @@ docs are bare names; they resolve under `designs/` (see the index below).
 | `designs/minecraft/poc_mc_fishing.c` | `balanced` | Fishing | Left: a rod from the bottom-right casts a bobber onto a wavy water line; a keypress sends the bobber along an arc, th... |
 | `designs/minecraft/poc_mc_ghast.c` | `always` | Ghast Wail | Left: a blocky ghast bobs in a nether sky, its mouth opens in a slow wail cycle with dangling swaying tentacles and a... |
 | `designs/minecraft/poc_mc_hearts.c` | `balanced` | Health HUD | Health is a pure function of the state snapshot and now_ms — cumulative presses chip away half-hearts, a recent press... |
-| `designs/minecraft/poc_mc_hotbar.c` | `events` | Hotbar & Items | Pure event-driven HUD: no dependence on now_ms, redrawn only when a key or status changes |
+| `designs/minecraft/poc_mc_hotbar.c` | `balanced` | Hotbar & Items | The active layer selects the highlighted hotbar slot; a recent keypress triggers eased motion on the selection box, i... |
 | `designs/minecraft/poc_mc_lava.c` | `always` | Lava Pool | Stateless; the burn clock runs faster as wpm climbs, so a typing burst makes the lava visibly rage |
 | `designs/minecraft/poc_mc_lever.c` | `events` | Lever and Lamp | Left:  a lever on a stone base flips with the parity of total keypresses; ON raises the arm and lights the lamp, OFF... |
 | `designs/minecraft/poc_mc_minecart.c` | `always` | Minecart Hill | Left:  a minecart with spinning spoked wheels rolls a rail that climbs a parabola hill and drops back down; cart spee... |
@@ -370,7 +376,7 @@ docs are bare names; they resolve under `designs/` (see the index below).
 | `designs/scenes/poc_glitch.c` | `balanced` | Glitch Deck | Cyberpunk text-UI patterns, all deterministic from now_ms |
 | `designs/scenes/poc_knight.c` | `always` | Knight's Tour | A self-playing knight's tour on an 8x8 board with 8 px cells, solved with the Warnsdorff heuristic (always move to th... |
 | `designs/scenes/poc_lights.c` | `always` | Holiday Lights | Every bulb and sparkle is a pure function of now_ms, so the chase restarts in step with the clock instead of accumula... |
-| `designs/scenes/poc_retroterm.c` | `balanced` | CRT Terminal Boot | Motion stays modest once boot finishes: the prompt cursor blinks at 500 ms and the right-half bar graph idles along;... |
+| `designs/scenes/poc_retroterm.c` | `balanced` | CRT Terminal Boot | Motion stays modest once boot finishes: the prompt cursor blinks on a 500 ms cycle with eased edges and the right-hal... |
 | `designs/scenes/poc_sfxpop.c` | `events` | Manga SFX Pop | Event-driven: the SFX word index advances with the total press count, and an impact frame pops for ~900 ms after a pr... |
 | `designs/scenes/poc_typewriter.c` | `balanced` | Typewriter Terminal | Text-and-UI patterns, all deterministic from now_ms |
 | `designs/scenes/poc_vnbox.c` | `balanced` | VN Dialogue Box | Visual-novel dialogue: a notched window at the bottom of the half with a name plate, typewriter text reveal and a bli... |
@@ -382,8 +388,8 @@ docs are bare names; they resolve under `designs/` (see the index below).
 | `designs/seasonal/poc_heartcurve.c` | `balanced` | Heart Curve | Parametric heart after TurtleAnimations legacy/arametric_heart.py: x = 15 sin^3 k, y = 12 cos k - 5 cos 2k - 2 cos 3k... |
 | `designs/seasonal/poc_hearts.c` | `always` | Floating Hearts | Every heart is a pure function of now_ms and wpm (rise speed only), so frames are deterministic and typing just speed... |
 | `designs/seasonal/poc_hearts_rise.c` | `balanced` | Rising Hearts | The hearts climb on now_ms and the monitor pulses on a rate derived from wpm, so the panel is alive while typing and... |
-| `designs/seasonal/poc_patrick.c` | `balanced` | St. Patrick | Left: a shamrock — three filled-circle lobes plus a curved stem — whose size pulses with a sine of now_ms, ringed by... |
-| `designs/seasonal/poc_pumpkin.c` | `always` | Jack-o-Lantern | The pumpkin body is painted filled and the face carved back out; the candle flame radius follows a deterministic cloc... |
+| `designs/seasonal/poc_patrick.c` | `balanced` | St. Patrick | Left: a shamrock — three filled-circle lobes plus a curved stem — whose size pulses on a deliberate 2 s cycle, ringed... |
+| `designs/seasonal/poc_pumpkin.c` | `always` | Jack-o-Lantern | The pumpkin body is painted filled and the face carved back out; the candle flame radius follows a deterministic 100... |
 | `designs/seasonal/poc_sakura.c` | `balanced` | Cherry Blossom | Hanami scene, fully deterministic from now_ms: the renderer keeps no persistent state at all, so the same (state, now... |
 | `designs/seasonal/poc_spring.c` | `balanced` | Blooming Flower | The bloom stage is a pure function of the session press total (left+right presses), the drift of the falling petals a... |
 | `designs/seasonal/poc_valentine.c` | `always` | Valentine | Left is one big filled heart (two lobes plus a filled triangle) whose size pulses with a heartbeat derived from now_m... |
@@ -402,33 +408,33 @@ docs are bare names; they resolve under `designs/` (see the index below).
 | `designs/star-wars/poc_sw_sunset.c` | `always` | Binary Sunset | The scene is an original geometric homage to the binary-sunset trope, not a reproduced character or sprite |
 | `designs/star-wars/poc_sw_trench.c` | `always` | Trench Run | Everything is derived from now_ms and the state snapshot; WPM scales the approach speed and a recent key press launch... |
 | `designs/star-wars/poc_sw_walkers.c` | `always` | Siege Walkers | The scene is stateless and deterministic from now_ms and WPM; all motion uses integer math and kso_sin32 phases |
-| `designs/status/poc_asciiart.c` | `events` | ASCII Sprite Gallery | Event-driven: a pure function of layer and last_key — no now_ms at all, so the frame only changes when the layer or t... |
+| `designs/status/poc_asciiart.c` | `balanced` | ASCII Sprite Gallery | Balanced mode: the gallery performs a one-shot eased entrance whenever the layer or the press count changes, then hol... |
 | `designs/status/poc_balance.c` | `balanced` | Half Balance Scale | The scale is a pure function of the state snapshot and now_ms; a small sine rock keeps the mechanism alive without st... |
-| `designs/status/poc_battery.c` | `events` | Power & Telemetry | Event-driven status board: redraws only on key presses / status changes, so it uses almost no power while idle |
-| `designs/status/poc_capsword.c` | `events` | Caps Word Train | Event-driven: a bounded consist records key labels only while Caps Word is active |
+| `designs/status/poc_battery.c` | `balanced` | Power & Telemetry | The kso_state_t ABI has no battery or USB fields, so battery level, charging and link state are derived deterministic... |
+| `designs/status/poc_capsword.c` | `balanced` | Caps Word Train | A changed press counter or last_press_ms adds one car; repeated renders of the same event add nothing |
 | `designs/status/poc_clock.c` | `balanced` | Clock | Status/telemetry clock |
-| `designs/status/poc_conn.c` | `events` | Link Panel | Event-driven status panel: it only redraws when link state, typing or locks change, so now_ms is read as a plain cloc... |
-| `designs/status/poc_constellation.c` | `events` | Press Constellation | Every pixel is derived from the state snapshot; there is no simulation state and no clock-driven motion |
+| `designs/status/poc_conn.c` | `balanced` | Link Panel | The chain glyph is two interlocking rounded rects — the same arc/link weaving idiom as TurtleAnimations legacy/arc_we... |
+| `designs/status/poc_constellation.c` | `balanced` | Press Constellation | Every pixel is derived from the state snapshot plus now_ms; the only retained state is the eased bridge length |
 | `designs/status/poc_courier.c` | `balanced` | Cross-Half Courier | The animation clock is quantized to 100/500 ms and frozen at 60 s |
-| `designs/status/poc_encoder.c` | `events` | Encoder Dial | Event-driven knob display: the needle only moves when the press counters change the value |
+| `designs/status/poc_encoder.c` | `balanced` | Encoder Dial | Detent ticks and the radial needle follow the spoke / orbit pattern of TurtleAnimations legacy/starburst_orbit.py, qu... |
 | `designs/status/poc_filmstrip.c` | `balanced` | Layer Name Filmstrip | A long layer name pauses for 900 ms after a layer/name change, then scrolls only when it exceeds its window |
 | `designs/status/poc_flipclock.c` | `balanced` | Split-Flap Counter | Solari-board telemetry: every value lives on a split-flap card — rounded frame, hinge seam across the middle, 2x-scal... |
 | `designs/status/poc_goalring.c` | `balanced` | Daily Goal Ring | The ring is built from 64 arc slots sampled off the 32-step sine table, so the ring needs no angle arithmetic; the fi... |
-| `designs/status/poc_heatgrid.c` | `events` | Press Heat Grid | Every cell owns a fixed hash byte and darkens as the session press total passes that value, which gives a per-cell he... |
-| `designs/status/poc_keyecho.c` | `balanced` | Key Echo Stack | A bounded static ring remembers the last ECHO_MAX keys: every new press drops a tile that falls from above its slot a... |
-| `designs/status/poc_keymap.c` | `events` | Keymap Schematic | Event-driven, purely reactive: every pixel is a pure function of the live state, with no now_ms animation, so the fir... |
-| `designs/status/poc_keystats.c` | `events` | Stat Sheet | Event-driven: a frame is only painted when a counter, a lock, the layer or the last key changes, so the panel stays b... |
-| `designs/status/poc_layer_window.c` | `events` | Layer Window | Four rows are a sliding window over an eight-layer stack; the window follows the active layer but always shows four r... |
-| `designs/status/poc_layerstack.c` | `events` | Layer Stack | Event-driven layer overview: redraws only on a layer change, key press or status change — nothing here reads now_ms,... |
-| `designs/status/poc_layout.c` | `events` | Layout | Event-driven layout indicator: redraws on layer change or keypress, no clock animation |
-| `designs/status/poc_mod_grid.c` | `events` | Mod Grid | Events mode: no now_ms anywhere, so the panel repaints only when a modifier, a lock, the WPM or the last key changes |
-| `designs/status/poc_modchord.c` | `events` | Modifier Chord Constellation | Event-driven and stateless: every pixel comes from the current modifier, key, layer and lock snapshot |
-| `designs/status/poc_modmatrix.c` | `events` | Modifier Matrix | Event-driven modifier/lock inspector: a modifier edge, a lock change or a new WPM value repaints the frame, so the pa... |
-| `designs/status/poc_packets.c` | `balanced` | Split Link Packets | Every frame is derived from the state snapshot and now_ms; no persistent state is kept |
+| `designs/status/poc_heatgrid.c` | `balanced` | Press Heat Grid | Every cell owns a fixed hash byte and darkens as the session press total passes that value, which gives a per-cell he... |
+| `designs/status/poc_keyecho.c` | `balanced` | Key Echo Stack | A bounded static ring remembers the last ECHO_MAX keys: every new press drops a tile that hangs for 100 ms (anticipat... |
+| `designs/status/poc_keymap.c` | `balanced` | Keymap Schematic | Both halves draw the schematic of THAT half of the split keyboard: a 6x5 grid of 9x9 rounded key cells with 2 px gaps... |
+| `designs/status/poc_keystats.c` | `balanced` | Stat Sheet | Balanced mode: the sheet performs one-shot eased beats on counter, lock, layer and key changes, then holds still |
+| `designs/status/poc_layer_window.c` | `balanced` | Layer Window | Four rows are a sliding window over an eight-layer stack; the window follows the active layer but always shows four r... |
+| `designs/status/poc_layerstack.c` | `balanced` | Layer Stack | Balanced mode: the stack performs one-shot eased beats on layer, key and counter changes, then holds still |
+| `designs/status/poc_layout.c` | `balanced` | Layout | The legend takes the one-glyph-per-key idea from TurtleAnimations interactive/keyboard_fireworks.py and fixes it into... |
+| `designs/status/poc_mod_grid.c` | `balanced` | Mod Grid | Balanced mode: the grid performs one-shot eased beats on modifier, lock, WPM and key changes, then holds still |
+| `designs/status/poc_modchord.c` | `balanced` | Modifier Chord Constellation | Active modifiers make filled nodes and solid traces; inactive modifiers stay dotted |
+| `designs/status/poc_modmatrix.c` | `balanced` | Modifier Matrix | Balanced mode: the matrix performs one-shot eased beats on modifier, lock and count changes, then holds still |
+| `designs/status/poc_packets.c` | `balanced` | Split Link Packets | Every frame is derived from the state snapshot and now_ms; the only retained state is the recency-bar and pill transi... |
 | `designs/status/poc_session_clock.c` | `balanced` | Session Clock | Session time is now_ms from power-on, minutes wrap at 100, and every age is an unsigned difference |
 | `designs/status/poc_sparkline.c` | `balanced` | WPM Sparkline | One WPM sample is pushed into a 30-slot ring buffer per full second of now_ms, so the trace is a 30 s window that scr... |
-| `designs/status/poc_status.c` | `events` | Status Minimal | Event-driven: redraws only on key presses / status changes, so it uses almost no power |
-| `designs/status/poc_strata.c` | `events` | Typing Strata | The press total addresses a bounded core window |
+| `designs/status/poc_status.c` | `balanced` | Status Minimal | Balanced mode: the panel performs one-shot eased beats on presses and status changes, then holds still |
+| `designs/status/poc_strata.c` | `balanced` | Typing Strata | The press total addresses a bounded core window |
 | `designs/status/poc_ticker.c` | `balanced` | News Ticker | The left half pins a fixed WPM band on top and scrolls two status marquees whose text is formatted into one bounded s... |
 | `designs/status/poc_uptime.c` | `balanced` | Session Clock | Balanced-cadence session instrument: the clock ticks continuously, so the panel redraws a few times per second |
 | `designs/warhammer-40k/poc_wh_altar.c` | `balanced` | Skull Altar | Every pixel is derived from the state snapshot; there is no persistent simulation state |
@@ -446,17 +452,17 @@ docs are bare names; they resolve under `designs/` (see the index below).
 | `designs/warhammer-40k/poc_wh_titan.c` | `always` | Titan Walker | Every pose is derived from the state snapshot; a 30 s crossing, an 8 s gait, and sine-driven light and reactor pulses... |
 | `designs/warhammer-40k/poc_wh_tyranid.c` | `always` | Tyranid Swarm | Every pose is derived from the state snapshot, so the swarm needs no retained simulation or mutable static data |
 | `designs/weather/poc_autumn.c` | `balanced` | Autumn | Leaf fall speed and gust strength scale with wpm; the leaf pile on the right grows with total keypresses |
-| `designs/weather/poc_clouds.c` | `balanced` | Cloudy Sky | Day sky: a pulsing sun and five cumulus blobs (overlapping circles) drifting at different signed speeds, plus birds |
-| `designs/weather/poc_fog.c` | `balanced` | Fog Bank | Drifting fog over a moonlit horizon: five horizontal dithered bands (checkerboard density 1..4 quarters) scroll at di... |
+| `designs/weather/poc_clouds.c` | `balanced` | Cloudy Sky | Day sky: a breathing sun and five cumulus blobs (overlapping circles) drifting at different signed speeds, plus birds |
+| `designs/weather/poc_fog.c` | `balanced` | Fog Bank | Drifting fog over a moonlit horizon: five horizontal dithered bands scroll at different signed speeds; 8x8 hash cells... |
 | `designs/weather/poc_glyphrain.c` | `always` | Glyph Rain | Matrix-style glyph rain, always on |
 | `designs/weather/poc_rain.c` | `balanced` | Rain shower + digital rain | Ambient weather scene, fully deterministic from now_ms |
 | `designs/weather/poc_rain_umbrella.c` | `balanced` | Umbrella Rain | The canopy is a parabola sampled in integer steps, its five ribs land on that same arc, and every drop is a short sla... |
 | `designs/weather/poc_snow.c` | `balanced` | Snowfall | Gentle snowfall, deterministic from now_ms |
 | `designs/weather/poc_storm.c` | `balanced` | Lightning storm + drizzle on glass | Fully deterministic from now_ms |
-| `designs/weather/poc_storm_flash.c` | `balanced` | Lightning Flash | A flash fires when now_ms lands inside the first 150 ms of a cycle, so the panel brightens for a moment and the weath... |
+| `designs/weather/poc_storm_flash.c` | `balanced` | Lightning Flash | A flash fires on a 3600 ms cycle, choreographed in 100 ms frames: a 200 ms charge (anticipation) at the end of the ol... |
 | `designs/weather/poc_weather.c` | `balanced` | Weather Icon Forecast | A cycling weather glyph with a big temperature on one half and a 4-slot forecast strip on the other |
 | `designs/weather/poc_wind.c` | `always` | Wind | Streak speed and the gust envelope follow wpm + typing recency, so the air calms down when typing stops |
 
-310 designs — 32 `events`, 150 `balanced`, 128 `always`.
+316 designs — 12 `events`, 170 `balanced`, 134 `always`.
 
 <!-- END GENERATED INDEX -->
