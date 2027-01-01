@@ -9,8 +9,9 @@ deliberately does not do.
 An animated OLED preset for Keebart split keyboards, designed as a companion
 display while working with Mistral Vibe CLI:
 
-- **Left display** — five animated scenes drawn from the Mistral brand kit:
-  the official pixel-cat emblem, Devstral, Codestral, Pixtral and Ministral.
+- **Left display** — ten animated scenes drawn from the Mistral brand kit:
+  the official pixel-cat emblem, Devstral, Codestral, Pixtral, Ministral,
+  Magistral, Large 3, Medium 3, Voxtral and Timestral.
 - **Right display** — live typing statistics with spring-eased motion
   (WPM + history graph, press counters, modifiers, locks, last key, layer).
 
@@ -78,6 +79,30 @@ Brand research (mistral.ai/brand, simple-icons, Wikimedia) established:
 - The brand rules explicitly sanction monochrome use ("Use monochrome on
   busy background"), which is what a 1-bit OLED requires.
 
+## Decision: extension to ten scenes (round 2)
+
+Five more scenes were added using additional official model icons, each
+with one hero motion in the same playful language:
+
+- **MAGISTRAL** (bookshelf cat): the middle book spine slides up and back
+  (drawn live so it can move), cat blink + tail flick.
+- **LARGE 3** (mountain): filled triangle with the emblem M cut out at the
+  peak; a cloud drifts across the sky and snowflakes fall to the slope
+  line (computed per column) or the floor beside the mountain.
+- **MEDIUM 3** (bird): the sprite is blitted in two parts so only the bird
+  bobs while branch/rainbow/ground stay anchored; tail-flick pixels are
+  drawn outside the body silhouette (lit-on-lit would be invisible) and a
+  dark gap sweeps the rainbow strip.
+- **VOXTRAL** (microphone): sound-wave bars on both sides with a traveling
+  dark gap (a pulse moving outward).
+- **TIMESTRAL** (hourglass): the sprite is vertically symmetric, so the
+  "flip" needs no mirroring — sand levels are computed in visual space
+  (top always drains, bottom fills) and the level jump at the cycle wrap
+  reads as the flip, accented by a 200 ms squash.
+
+The header scene-dot row uses adaptive spacing (`64/(N+1)` clamped to
+5..7 px) so ten dots fit the 64 px width; scene names stay <= 9 chars.
+
 ## Decision: arena confinement and chrome integrity (review round)
 
 An adversarial review round (code-reviewer + interrogator subagents, findings
@@ -124,6 +149,12 @@ fixed:
   margin columns dark and border lit on every frame — ALL PASS. A wrap-region
   run accidentally covered nearly the whole uint32 timer range (~43M frames)
   with the same result.
+- Round 2 (ten scenes): full sweep extended to 0..300000 ms (3001 frames,
+  the complete ten-scene cycle) — ALL PASS; all five new scenes rendered
+  headlessly and visually inspected; wasm `--build-html` succeeds
+  (23,395 bytes); ARM writable statics unchanged at 99 B (new scenes add no
+  writable statics), max stack frame 96 B; switching/boundary/auto-rotation
+  tests re-run and pass (scene count is generic in the switching logic).
 
 ## Limitations
 

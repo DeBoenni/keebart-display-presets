@@ -1,12 +1,16 @@
 // Animation: always
-/* MISTRAL MODEL SCENES (OLED 64x128, 1-bit). Left: five Mistral brand-kit
+/* MISTRAL MODEL SCENES (OLED 64x128, 1-bit). Left: ten Mistral brand-kit
  * scenes that auto-rotate every 30 s and advance manually on a Ctrl+Alt
  * keypress edge. The official pixel-cat emblem pounces at a pulsing yarn
  * ball, the Devstral code window hops across the arena with a typing
  * cursor, the Codestral retro computer does happy hops with a typing key
  * wave, the Pixtral camera bounces DVD-screensaver style and flips
- * inverted on wall hits, and the Ministral flame creature jumps with a
- * flickering tip. Scene changes play a 300 ms top-down wipe reveal.
+ * inverted on wall hits, the Ministral flame creature jumps with a
+ * flickering tip, the Magistral reading cat pulls a book from the shelf,
+ * the Large 3 mountain sheds snowflakes from a drifting cloud, the
+ * Medium 3 bird bobs on its branch over a shimmering rainbow, the Voxtral
+ * microphone pulses sound waves, and the Timestral hourglass drains its
+ * sand. Scene changes play a 300 ms top-down wipe reveal.
  * Right: typing statistics with spring-eased values — the WPM number and
  * history bars overshoot and settle, counters bounce when they change,
  * modifier and lock tags pop, the last key gets a pop box with a blinking
@@ -18,14 +22,15 @@
  * (mistral.ai/brand, Feb 2025 rebrand): the emblem is the exact 7x5
  * pixel-cat grid; the model icons are traced from the official model
  * illustrations (Devstral code window, Codestral retro computer, Pixtral
- * camera, Ministral flame creature).
+ * camera, Ministral flame creature, Magistral bookshelf cat, Large 3
+ * mountain, Medium 3 bird, Voxtral microphone, Timestral hourglass).
  */
 #include "oled_canvas.h"
 
 #define FRAME_MS 100u
 #define IDLE_BLANK_MS 59000u
 #define SCENE_AUTO_MS 30000u
-#define N_SCENES 5
+#define N_SCENES 10
 
 /* Left arena: border rect at (1,18) 62x94 -> interior x 2..61, y 19..110.
  * Scenes draw in y 20..110 and rest on AR_FLOOR, the last interior row. */
@@ -94,8 +99,59 @@ static const uint8_t SPR_MINISTRAL[20][2] = {
     {0x0F, 0xF0}, {0x0F, 0xF0}, {0x09, 0xF0}, {0x0F, 0x90}, {0x0F, 0xF0}
 };
 
+/* Magistral: bookshelf with two outer book spines, shelf line and the
+ * reading cat (ear/head/body silhouette with eye+mouth cutouts); the
+ * middle spine is drawn live so it can slide out. */
+static const uint8_t SPR_MAGISTRAL[16][3] = {
+    {0xFF, 0xFF, 0xC0}, {0xFF, 0xFF, 0xC0}, {0xB8, 0x39, 0x40},
+    {0xB8, 0x39, 0x40}, {0xB8, 0x39, 0x40}, {0xB8, 0x39, 0x40},
+    {0xB8, 0x39, 0x40}, {0xB8, 0x39, 0x40}, {0xB8, 0x39, 0x40},
+    {0xFF, 0xFF, 0xC0}, {0x83, 0x30, 0x40}, {0x82, 0xD0, 0x40},
+    {0x83, 0x30, 0x40}, {0x87, 0xFC, 0x40}, {0x87, 0xFC, 0x40},
+    {0xFF, 0xFF, 0xC0}
+};
+
+/* Large 3: filled mountain with the emblem M cut out at the peak and a
+ * full-width baseline; cloud and snowflakes are drawn live in the sky. */
+static const uint8_t SPR_LARGE[14][3] = {
+    {0x00, 0x18, 0x00}, {0x00, 0x3C, 0x00}, {0x00, 0x7E, 0x00},
+    {0x00, 0xBB, 0x00}, {0x01, 0x93, 0x80}, {0x03, 0x83, 0xC0},
+    {0x07, 0xAB, 0xE0}, {0x0F, 0x11, 0xF0}, {0x1F, 0xFF, 0xF8},
+    {0x3F, 0xFF, 0xFC}, {0x7F, 0xFF, 0xFE}, {0xFF, 0xFF, 0xFF},
+    {0xFF, 0xFF, 0xFF}, {0xFF, 0xFF, 0xFF}
+};
+
+/* Medium 3: bird silhouette (beak left, eye cutout) on a branch with a
+ * twig, rainbow strip with separators, ground line; wing/tail flick and
+ * the shimmer sweep are drawn live. */
+static const uint8_t SPR_MEDIUM[12][3] = {
+    {0x03, 0xC0, 0x00}, {0x06, 0xE0, 0x00}, {0x8F, 0xC0, 0x00},
+    {0xCF, 0xE0, 0x00}, {0x7F, 0xC0, 0x00}, {0x7F, 0xE0, 0x00},
+    {0x3F, 0xE0, 0x00}, {0x1F, 0xC0, 0x10}, {0x0F, 0x80, 0x10},
+    {0xFF, 0xFF, 0xFC}, {0xEE, 0xEE, 0xEC}, {0xFF, 0xFF, 0xFC}
+};
+
+/* Voxtral: microphone capsule with grille cutouts, neck, stand and base;
+ * the sound-wave bars are drawn live on both sides. */
+static const uint8_t SPR_VOXTRAL[20][2] = {
+    {0x3F, 0x00}, {0x7F, 0x80}, {0x6A, 0x80}, {0x7F, 0x80}, {0x6A, 0x80},
+    {0x7F, 0x80}, {0x6A, 0x80}, {0x7F, 0x80}, {0x61, 0x80}, {0x1E, 0x00},
+    {0x1E, 0x00}, {0x0C, 0x00}, {0x0C, 0x00}, {0x0C, 0x00}, {0x0C, 0x00},
+    {0x0C, 0x00}, {0x0C, 0x00}, {0x3F, 0x00}, {0x7F, 0x80}, {0x7F, 0x80}
+};
+
+/* Timestral: symmetric hourglass — top/bottom bars, side posts and glass
+ * edges; the sand levels and falling stream are drawn live. */
+static const uint8_t SPR_TIMESTRAL[18][2] = {
+    {0x7F, 0xF8}, {0x7F, 0xF8}, {0x50, 0x28}, {0x48, 0x48}, {0x48, 0x48},
+    {0x44, 0x88}, {0x44, 0x88}, {0x43, 0x08}, {0x43, 0x08}, {0x43, 0x08},
+    {0x44, 0x88}, {0x44, 0x88}, {0x48, 0x48}, {0x48, 0x48}, {0x50, 0x28},
+    {0x50, 0x28}, {0x7F, 0xF8}, {0x7F, 0xF8}
+};
+
 static const char *const SCENE_NAMES[N_SCENES] = {
-    "MISTRAL", "DEVSTRAL", "CODESTRAL", "PIXTRAL", "MINISTRAL"
+    "MISTRAL", "DEVSTRAL", "CODESTRAL", "PIXTRAL", "MINISTRAL",
+    "MAGISTRAL", "LARGE 3", "MEDIUM 3", "VOXTRAL", "TIMESTRAL"
 };
 
 /* ---- helpers ---- */
@@ -335,6 +391,108 @@ static void scene_ministral(kso_canvas_t *c, uint32_t f) {
     }
 }
 
+/* MAGISTRAL: the reading cat sits on the lower shelf between the book
+ * spines; the middle book slides up and back on a 48-frame cycle, the cat
+ * blinks every ~5 s and its tail flicks. */
+static void scene_magistral(kso_canvas_t *c, uint32_t f) {
+    int cx = AR_X + (AR_W - 18) / 2;
+    int y = AR_FLOOR - 15;
+    blit_fx(c, cx, y, 18, 16, &SPR_MAGISTRAL[0][0], 0, true);
+    int pull = tri_f(f, 24u, 3);               /* 0..3..0 px book pull */
+    kso_fill_rect(c, cx + 6, y + 2 - pull, 3, 7, true); /* middle spine */
+    if ((f % 53u) < 2u) {                      /* blink: fill eye cutouts */
+        kso_px(c, cx + 7, y + 11, true);
+        kso_px(c, cx + 10, y + 11, true);
+    }
+    if (((f / 4u) & 1u) != 0u)                 /* tail flick */
+        kso_px(c, cx + 14, y + 13, true);
+}
+
+/* LARGE 3: the mountain with the M snowcap; a cloud drifts across the sky
+ * and snowflakes fall from the cloud band down to the slope line (or the
+ * floor beside the mountain). */
+static void scene_large(kso_canvas_t *c, uint32_t f) {
+    int cx = AR_X + (AR_W - 24) / 2;
+    int y = AR_FLOOR - 13;
+    blit_fx(c, cx, y, 24, 14, &SPR_LARGE[0][0], 0, true);
+    int clx = AR_X + 4 + tri_f(f, 150u, AR_W - 16); /* slow drift, 30 s */
+    int cly = AR_Y + 6;
+    kso_fill_rect(c, clx, cly, 5, 2, true);     /* cloud */
+    kso_px(c, clx + 1, cly - 1, true);
+    kso_px(c, clx + 3, cly - 1, true);
+    for (int i = 0; i < 8; i++) {               /* snowflakes */
+        int fx_x = AR_X + 3 + i * 7 + kso_sin32(f + (uint32_t)i * 9u) / 64;
+        int col = fx_x - cx;
+        int land = AR_FLOOR;
+        if (col >= 0 && col <= 23)              /* over the mountain: */
+            land = y + ((col <= 11) ? (11 - col) : (col - 12)); /* slope row */
+        int dist = land - (AR_Y + 10);
+        if (dist <= 0) continue;
+        int fy = AR_Y + 10 + (int)((f * 2u + (uint32_t)i * 31u) % (uint32_t)dist);
+        kso_px(c, fx_x, fy, true);
+    }
+}
+
+/* MEDIUM 3: the bird bobs on its branch and flicks its tail while a dark
+ * shimmer gap sweeps across the rainbow strip. */
+static void scene_medium(kso_canvas_t *c, uint32_t f) {
+    int cx = AR_X + (AR_W - 22) / 2;
+    int y = AR_FLOOR - 11;
+    int bob = kso_sin32(f * 2u) / 48;           /* -2..2 px */
+    blit_fx(c, cx, y + bob, 22, 9, &SPR_MEDIUM[0][0], 0, true);  /* bird */
+    blit_fx(c, cx, y + 9, 22, 3, &SPR_MEDIUM[9][0], 0, true);     /* perch */
+    int tf = (int)((f / 3u) % 3u);              /* tail flick, outside body */
+    kso_px(c, cx + 11, y + bob + 5 - tf, true);
+    kso_px(c, cx + 12, y + bob + 6 - tf, true);
+    int gap = (int)((f / 2u) % 22u);            /* shimmer sweep */
+    kso_fill_rect(c, cx + gap, y + 10, 2, 1, false);
+}
+
+/* VOXTRAL: the microphone bobs gently while sound-wave bars pulse
+ * outward on both sides of the capsule (a dark gap travels out). */
+static void scene_voxtral(kso_canvas_t *c, uint32_t f) {
+    int cx = AR_X + (AR_W - 10) / 2;
+    int y = AR_FLOOR - 19 + kso_sin32(f) / 64;
+    blit_fx(c, cx, y, 10, 20, &SPR_VOXTRAL[0][0], 0, true);
+    int cy = y + 4;                             /* capsule center row */
+    for (int i = 0; i < 3; i++) {
+        if (((f / 3u) + (uint32_t)i) % 3u == 0u) continue; /* traveling gap */
+        int h = 3 + i * 2;                      /* 3, 5, 7 px tall */
+        kso_fill_rect(c, cx - 3 - i * 3, cy - h / 2, 1, h, true);
+        kso_fill_rect(c, cx + 10 + i * 3, cy - h / 2, 1, h, true);
+    }
+}
+
+/* TIMESTRAL: the hourglass drains sand from the top bulb to the bottom
+ * over 20 s, then plays a 200 ms squash accent (the flip) and starts
+ * over; a stream pixel runs at the waist while draining. */
+static void scene_timestral(kso_canvas_t *c, uint32_t f) {
+    int cx = AR_X + (AR_W - 14) / 2;
+    int y = AR_FLOOR - 17;
+    uint32_t p = f % 200u;
+    if (p < 2u) {                               /* flip squash accent */
+        blit_fx(c, cx, y + 9, 14, 18, &SPR_TIMESTRAL[0][0], 2, true);
+        return;
+    }
+    blit_fx(c, cx, y, 14, 18, &SPR_TIMESTRAL[0][0], 0, true);
+    int h_top = 5 * (200 - (int)p) / 200;       /* sand rows, top bulb */
+    int h_bot = 5 * (int)p / 200;               /* sand rows, bottom bulb */
+    for (int r = 0; r < h_top; r++) {           /* top bulb, bottom-anchored */
+        int yy = 7 - r;
+        int xl = 3 + (yy - 2) / 2, xr = 10 - (yy - 2) / 2;
+        kso_hline(c, cx + xl + 1, y + yy, xr - xl - 1, true);
+    }
+    for (int r = 0; r < h_bot; r++) {           /* bottom bulb, floor-anchored */
+        int yy = 15 - r;
+        int xl = 6 - (yy - 9) / 2, xr = 7 + (yy - 9) / 2;
+        kso_hline(c, cx + xl + 1, y + yy, xr - xl - 1, true);
+    }
+    if (h_top > 0 && h_bot < 5) {               /* falling stream at waist */
+        kso_px(c, cx + 6, y + 8, true);
+        kso_px(c, cx + 7, y + 9, true);
+    }
+}
+
 static void left_display(kso_canvas_t *c, const kso_state_t *s) {
     uint32_t f = s->now_ms / FRAME_MS;
 
@@ -369,8 +527,11 @@ static void left_display(kso_canvas_t *c, const kso_state_t *s) {
 
     kso_draw_text_centered(c, 32, 1, SCENE_NAMES[scene], true);
     kso_hline(c, 0, 9, 64, true);
+    int sp = 64 / (N_SCENES + 1);               /* adaptive dot spacing */
+    if (sp < 5) sp = 5;
+    if (sp > 7) sp = 7;
     for (int i = 0; i < N_SCENES; i++) {
-        int cx = 32 + (i - (N_SCENES - 1) / 2) * 7;
+        int cx = 32 + (i - (N_SCENES - 1) / 2) * sp;
         if (i == scene) kso_fill_rect(c, cx - 2, 11, 5, 5, true);
         else kso_fill_rect(c, cx - 1, 12, 3, 3, true);
     }
@@ -380,7 +541,12 @@ static void left_display(kso_canvas_t *c, const kso_state_t *s) {
     case 1: scene_devstral(c, f); break;
     case 2: scene_codestral(c, f); break;
     case 3: scene_pixtral(c, f); break;
-    default: scene_ministral(c, f); break;
+    case 4: scene_ministral(c, f); break;
+    case 5: scene_magistral(c, f); break;
+    case 6: scene_large(c, f); break;
+    case 7: scene_medium(c, f); break;
+    case 8: scene_voxtral(c, f); break;
+    default: scene_timestral(c, f); break;
     }
 
     /* keep scene drawing inside the arena frame: clear the margin columns

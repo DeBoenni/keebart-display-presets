@@ -3,7 +3,7 @@
   "id": "mistral_model_scenes",
   "name": "Mistral Model Scenes",
   "tagline": "Mistral model mascots animate left; springy typing stats right",
-  "description": "Left: five Mistral brand-kit scenes (pixel-cat emblem, Devstral, Codestral, Pixtral, Ministral) auto-rotate every 30 s; Ctrl+Alt+key switches manually. Right: spring-eased typing statistics with WPM graph, counters, mods, locks and last key. Blank after 59 s idle.",
+  "description": "Left: ten Mistral brand-kit scenes (emblem cat, Devstral, Codestral, Pixtral, Ministral, Magistral, Large 3, Medium 3, Voxtral, Timestral) auto-rotate every 30 s; Ctrl+Alt+key switches. Right: spring-eased typing stats. Blank after 59 s idle.",
   "displays": {
     "oled_64x128": {
       "entry": "oled/preset.c",
