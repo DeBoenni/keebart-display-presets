@@ -179,6 +179,17 @@ static void draw_clipped(kso_canvas_t *c, int x, int y, const char *s, int max) 
     for (int i = 0; i < max && s[i]; i++) kso_draw_char(c, x + i * 6, y, s[i], true);
 }
 
+/* Equality compare of up to n chars (strncmp(...) == 0 semantics). The wasm
+ * preview shim string.h declares strncpy but not strncmp, so presets cannot
+ * call strncmp when building the standalone HTML preview. */
+static int str_eq(const char *a, const char *b, int n) {
+    for (int i = 0; i < n; i++) {
+        if (a[i] != b[i]) return 0;
+        if (a[i] == '\0') return 1;
+    }
+    return 1;
+}
+
 static void draw_clipped_centered(kso_canvas_t *c, int y, const char *s, int max) {
     int len = 0;
     while (len < max && s[len]) len++;
@@ -519,7 +530,7 @@ static void right_display(kso_canvas_t *c, const kso_state_t *s) {
     static uint8_t key_pop;
     if (new_frame) {
         if (key_pop > 0u) key_pop--;
-        if (strncmp(prev_key, s->last_key, 7u) != 0) {
+        if (!str_eq(prev_key, s->last_key, 7)) {
             strncpy(prev_key, s->last_key, 7u);
             prev_key[7] = '\0';
             key_pop = 3u;

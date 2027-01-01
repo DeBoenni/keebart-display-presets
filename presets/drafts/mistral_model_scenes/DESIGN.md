@@ -166,6 +166,13 @@ fixed:
 8. **`// Animation: always`** requests the continuous render cadence; on
    battery-powered boards this costs more power than `balanced` while the
    burn-in guard is inactive.
+9. **Wasm preview shim**: the standalone HTML build (`preview.py
+   --build-html`) compiles the preset with clang against a minimal shim
+   `string.h` that declares only `memset`, `memcpy`, `strlen`, `strcmp`
+   and `strncpy` — `strncmp` is **not** available, so the preset compares
+   keys with a local `str_eq` helper instead. Native gcc and the ARM
+   firmware build have full libc, so this only matters for the wasm
+   preview path (verified by running the exact `--build-html` command).
 
 ## Trademark
 
