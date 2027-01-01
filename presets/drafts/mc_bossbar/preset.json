@@ -1,0 +1,20 @@
+{
+  "schema": 2,
+  "id": "mc_bossbar",
+  "name": "MC Boss Bar",
+  "tagline": "Battle the Ender Dragon with every keystroke.",
+  "description": "Minecraft-inspired boss fight on the OLED displays. Left: Ender Dragon boss bar that drains with typing, damage popups, and a blocky dragon flying across the sky. Right: hovering wither skull firing skull projectiles on eased arc paths. Border flashes when the boss is low.",
+  "displays": {
+    "oled_64x128": {
+      "entry": "oled/preset.c",
+      "boards": [
+        "corne_choc_pro",
+        "sofle_choc_pro"
+      ]
+    }
+  },
+  "author": {
+    "name": "DeBoenni",
+    "github": "https://github.com/DeBoenni"
+  }
+}
