@@ -17,8 +17,52 @@
  *
  * Everything is a pure function of now_ms - last_press_ms and wpm, so
  * previews are reproducible. No static state, no floats, no heap.
+ *
+ * Motion: HERO = the expanding ripple rings. SUPPORT = impact splash,
+ *   layer pill, last-key chip, energy bar. TEXTURE = the idle origin dot
+ *   and the keymap grid.
+ *   Easing: ring radius runs ease-out over the ripple life (fast burst,
+ *   decelerating drift) instead of linear growth.
+ *   Anticipation: the origin dot contracts 3 -> 1 px during the first
+ *   100 ms after a press, before the ring bursts out.
+ *   Follow-through: trailing echo rings fade by Bayer density and outlive
+ *   the leading edge; the hot-key highlight fades in over 100 ms after the
+ *   ripple originates from it.
+ *   Stagger: energy-bar segments react 100 ms apart (capped at 500 ms), so
+ *   the bar fills as a wave; the frontier segment is Bayer-softened.
+ *   The wpm>=60 screen shake stays as the one "wow" moment, now quantized
+ *   to 100 ms steps. All durations are multiples of 100 ms.
  */
 #include "oled_canvas.h"
+
+/* ---------- motion helpers (docs/oled-poc/MOTION_SPEC.md) ---------- */
+
+/* t in [0,256] -> [0,256]. Quarter-sine decelerate, linearly interpolated
+ * between kso_sin32 table entries for full 256-step resolution. */
+static int ease_out(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    uint32_t ph = (uint32_t)t / 32u;
+    uint32_t frac = (uint32_t)t % 32u;
+    int a = kso_sin32(ph);
+    int b = kso_sin32(ph + 1u);
+    int s = a + ((b - a) * (int)frac) / 32;
+    return (s * 256) / 127;
+}
+
+/* 4x4 Bayer ordered dither: simulates opacity levels 0..16 on a 1-bit panel. */
+static const uint8_t BAYER4[16] = {
+     0,  8,  2, 10,
+    12,  4, 14,  6,
+     3, 11,  1,  9,
+    15,  7, 13,  5
+};
+
+static bool dither_on(int x, int y, int level) {
+    if (level <= 0) return false;
+    if (level >= 16) return true;
+    return (int)BAYER4[((unsigned)y & 3u) * 4u + ((unsigned)x & 3u)] < level;
+}
 
 #define RIPPLE_LIFE 1600u   /* ms a ripple stays visible */
 
@@ -41,11 +85,16 @@ static uint32_t since_press(const kso_state_t *s) {
     return s->now_ms - s->last_press_ms;
 }
 
-/* typing energy 0..10: wpm plus a recency bonus that decays while idle */
-static int energy_of(const kso_state_t *s) {
+/* typing energy 0..10: wpm plus a recency bonus that decays while idle.
+ * `delay_ms` staggers the reaction: a segment with a delay has not reacted
+ * yet while since < delay, then decays from the moment its delay elapses. */
+static int energy_of(const kso_state_t *s, uint32_t delay_ms) {
     int e = (int)s->wpm / 12;
     uint32_t since = since_press(s);
-    if (since < 3000u) e += (int)((3000u - since) / 500u);   /* +0..6 */
+    if (since != 0xFFFFFFFFu && since >= delay_ms) {
+        uint32_t t = since - delay_ms;
+        if (t < 3000u) e += (int)((3000u - t) / 500u);   /* +0..6 */
+    }
     if (e > 10) e = 10;
     return e;
 }
@@ -64,53 +113,89 @@ static void draw_u32(kso_canvas_t *c, int x, int y, uint32_t v) {
 
 /* ---------- drawing ---------- */
 
-/* Midpoint-circle outline; step > 1 plots every step-th point (dither fade). */
-static void ring(kso_canvas_t *c, int cx, int cy, int r, int step) {
+/* Midpoint-circle outline; every pixel is gated through the Bayer matrix at
+ * `level` (0..16) so rings fade by density instead of binary on/off. */
+static void ring(kso_canvas_t *c, int cx, int cy, int r, int level) {
     if (r < 0) return;
-    if (r == 0) { kso_px(c, cx, cy, true); return; }
-    if (step < 1) step = 1;
-    int x = r, y = 0, err = 1 - r, n = 0;
+    if (r == 0) {
+        if (dither_on(cx, cy, level)) kso_px(c, cx, cy, true);
+        return;
+    }
+    int x = r, y = 0, err = 1 - r;
     while (x >= y) {
-        if ((n++ % step) == 0) {
-            kso_px(c, cx + x, cy + y, true); kso_px(c, cx + y, cy + x, true);
-            kso_px(c, cx - y, cy + x, true); kso_px(c, cx - x, cy + y, true);
-            kso_px(c, cx - x, cy - y, true); kso_px(c, cx - y, cy - x, true);
-            kso_px(c, cx + y, cy - x, true); kso_px(c, cx + x, cy - y, true);
-        }
+        if (dither_on(cx + x, cy + y, level)) kso_px(c, cx + x, cy + y, true);
+        if (dither_on(cx + y, cy + x, level)) kso_px(c, cx + y, cy + x, true);
+        if (dither_on(cx - y, cy + x, level)) kso_px(c, cx - y, cy + x, true);
+        if (dither_on(cx - x, cy + y, level)) kso_px(c, cx - x, cy + y, true);
+        if (dither_on(cx - x, cy - y, level)) kso_px(c, cx - x, cy - y, true);
+        if (dither_on(cx - y, cy - x, level)) kso_px(c, cx - y, cy - x, true);
+        if (dither_on(cx + y, cy - x, level)) kso_px(c, cx + y, cy - x, true);
+        if (dither_on(cx + x, cy - y, level)) kso_px(c, cx + x, cy - y, true);
         y++;
         if (err < 0) err += 2 * y + 1;
         else { x--; err += 2 * (y - x) + 1; }
     }
 }
 
-/* Expanding ripple: radius grows with press age, speed grows with wpm. */
+/* Expanding ripple: radius eases out over the ripple's life (fast burst,
+ * decelerating drift — physical for a water ripple); max radius grows with
+ * wpm. Anticipation: the origin dot contracts during the first 100 ms before
+ * the ring bursts out. Follow-through: trailing echo rings fade by Bayer
+ * density and outlive the leading edge. */
 static void ripple(kso_canvas_t *c, const kso_state_t *s, int cx, int cy) {
     uint32_t since = since_press(s);
     if (since == 0xFFFFFFFFu || since > RIPPLE_LIFE) {
         kso_px(c, cx, cy, true);                     /* idle: just the origin dot */
         return;
     }
-    int speed = 24 + (int)s->wpm / 2;                /* px per second */
-    int r = (int)((since * (uint32_t)speed) / 1000u);
-    if (r > 100) r = 100;
+    int max_r = 24 + (int)s->wpm / 2;                /* px over the full life */
+    if (max_r > 100) max_r = 100;
+    int eased = ease_out((int)(since * 256u / RIPPLE_LIFE));
+    int r = eased * max_r / 256;
     if (r >= 1) {
-        ring(c, cx, cy, r, 1);                       /* leading edge, solid */
-        ring(c, cx, cy, r - 4, 2);                   /* mid ring, dithered */
-        ring(c, cx, cy, r - 8, 4);                   /* inner echo, sparse */
+        /* leading edge stays dense longest; echoes fade faster */
+        int life_left = (int)((RIPPLE_LIFE - since) * 16u / RIPPLE_LIFE);
+        ring(c, cx, cy, r, 8 + life_left / 2);
+        ring(c, cx, cy, r - 4, 4 + life_left / 4);
+        ring(c, cx, cy, r - 8, 2 + life_left / 8);
     }
-    if (since < 160u) {                              /* impact splash, very fresh */
-        kso_fill_circle(c, cx, cy, 2 + (int)(since / 40u), true);
-    } else if (since < 400u) {
-        kso_fill_circle(c, cx, cy, 2, true);
+    if (since < 100u) {
+        /* anticipation: the origin dot contracts 3 -> 1 px before the burst */
+        kso_fill_circle(c, cx, cy, 3 - (int)(since * 2u / 100u), true);
+    } else if (since < 300u) {
+        /* impact splash, fading out by density over 200 ms */
+        int level = (int)((300u - since) * 16u / 200u);
+        for (int dy = -2; dy <= 2; dy++) {
+            for (int dx = -2; dx <= 2; dx++) {
+                if (dx * dx + dy * dy <= 4 && dither_on(cx + dx, cy + dy, level)) {
+                    kso_px(c, cx + dx, cy + dy, true);
+                }
+            }
+        }
     }
 }
 
-/* 10-segment energy bar along the bottom. */
+/* 10-segment energy bar along the bottom. Segments react with a 100 ms
+ * stagger each (capped at 500 ms) so the bar fills as a wave, and the
+ * frontier segment is Bayer-softened for a soft leading edge. */
 static void energy_bar(kso_canvas_t *c, const kso_state_t *s, int y) {
-    int e = energy_of(s);
     for (int i = 0; i < 10; i++) {
-        if (i < e) kso_fill_rect(c, 2 + i * 6, y, 5, 5, true);
-        else kso_rect(c, 2 + i * 6, y, 5, 5, true);
+        uint32_t delay = (uint32_t)(i < 5 ? i : 5) * 100u;
+        int e = energy_of(s, delay);
+        if (i < e) {
+            kso_fill_rect(c, 2 + i * 6, y, 5, 5, true);
+        } else {
+            kso_rect(c, 2 + i * 6, y, 5, 5, true);
+            if (i == e) {   /* frontier: Bayer-softened half fill */
+                for (int j = 0; j < 5; j++) {
+                    for (int k = 0; k < 5; k++) {
+                        if (dither_on(2 + i * 6 + k, y + j, 8)) {
+                            kso_px(c, 2 + i * 6 + k, y + j, true);
+                        }
+                    }
+                }
+            }
+        }
     }
     kso_hline(c, 2, y + 6, 60, true);
 }
@@ -162,9 +247,9 @@ static void fb_shift(kso_canvas_t *c, int dx, int dy) {
 static void apply_shake(kso_canvas_t *c, const kso_state_t *s) {
     uint32_t since = since_press(s);
     if (since == 0xFFFFFFFFu || s->wpm < 60u || since >= 300u) return;
-    int amp = (int)((300u - since) / 100u);         /* 3..0, decaying */
+    int amp = (int)((300u - since) / 100u);         /* 3..0, decaying, 100 ms steps */
     if (amp > 3) amp = 3;
-    uint32_t h = hash32((s->now_ms / 50u) * 2654435761u + s->left_presses + s->right_presses);
+    uint32_t h = hash32((s->now_ms / 100u) * 2654435761u + s->left_presses + s->right_presses);
     int dx = (int)(h % (uint32_t)(2 * amp + 1)) - amp;
     int dy = (int)((h >> 8) % (uint32_t)(2 * amp + 1)) - amp;
     fb_shift(c, dx, dy);
@@ -205,9 +290,20 @@ static void render_right(kso_canvas_t *c, const kso_state_t *s) {
             kso_rect(c, gx + col * kw, gy + r * kh, 8, 10, true);
         }
     }
-    /* ripple from the last key's position, then re-mark the hot key on top */
+    /* ripple from the last key's position, then re-mark the hot key on top;
+     * the highlight fades in by Bayer density over 100 ms (follow-through
+     * after the ripple originates from the key) */
     ripple(c, s, gx + lc * kw + 4, gy + lr * kh + 5);
-    kso_fill_rect(c, gx + lc * kw, gy + lr * kh, 8, 10, true);
+    uint32_t key_since = since_press(s);
+    int key_level = (key_since == 0xFFFFFFFFu || key_since >= 100u)
+                    ? 16 : (int)(key_since * 16u / 100u) + 1;
+    for (int j = 0; j < 10; j++) {
+        for (int i = 0; i < 8; i++) {
+            if (dither_on(gx + lc * kw + i, gy + lr * kh + j, key_level)) {
+                kso_px(c, gx + lc * kw + i, gy + lr * kh + j, true);
+            }
+        }
+    }
     kso_draw_char(c, gx + lc * kw + 2, gy + lr * kh + 2,
                   s->last_key[0] ? s->last_key[0] : '?', false);
 

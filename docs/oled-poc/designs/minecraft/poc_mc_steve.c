@@ -13,7 +13,9 @@
  * block, and an ease-in-out follow-through back to rest. Impact sparks fly
  * out on ease-out curves staggered 100 ms apart, and the crack lines now
  * appear at the moment of impact instead of at the keypress. Walk tempo and
- * dust periods are quantized to 100 ms frames.
+ * dust periods are quantized to 100 ms frames. The dust puffs, crack lines
+ * and impact sparks all fade through the 4x4 Bayer matrix (kmo_dither_px /
+ * kmo_fade_out_level) instead of popping on and off.
  */
 #include "oled_canvas.h"
 #include "kso_motion.h"
@@ -81,12 +83,14 @@ static void st_render_left(kso_canvas_t *c, const kso_state_t *s) {
     for (int x = 0; x < 64; x += 4) {
         kso_px(c, x, ST_GROUND_Y - 1, ((x / 4) & 1) == 0);
     }
-    /* dust puffs kicked by the stepping feet */
+    /* dust puffs kicked by the stepping feet; each puff dissolves through
+       the Bayer matrix as it rises (was a hard on/off pixel) */
     for (int i = 0; i < 3; i++) {
         uint32_t t = s->now_ms / 100u + (uint32_t)i * 7u;
         int side = frame != 0 ? 1 : -1;
-        kso_px(c, cx + side * 6 + (int)(t % 7u) - 3,
-               ST_GROUND_Y - 1 - (int)(t % 3u), true);
+        int lvl = (int)((7u - (t % 7u)) * 16u / 7u);
+        kmo_dither_px(c, cx + side * 6 + (int)(t % 7u) - 3,
+                      ST_GROUND_Y - 1 - (int)(t % 3u), lvl);
     }
 
     /* two-frame leg cycle, feet planted on the ground line */
@@ -130,12 +134,25 @@ static void st_render_right(kso_canvas_t *c, const kso_state_t *s) {
     }
     kso_hline(c, 0, 104, 64, true);
 
-    /* crack lines appear on impact (delta >= 1000) and fade as the press ages */
-    int stage = 0;
-    if (delta >= 1000u && delta < 2200u) stage = 4 - (int)((delta - 1000u) / 300u);
-    for (int i = 0; i < stage; i++) {
+    /* crack lines appear on impact (delta >= 1000) and each dissolves
+       through the Bayer matrix over the last 100 ms of its 300 ms slot
+       (was a binary per-stage cutoff) */
+    for (int i = 0; i < 4; i++) {
+        uint32_t t_end = 1000u + (uint32_t)(4 - i) * 300u;
+        if (delta < 1000u || delta >= t_end) continue;
+        int lvl = delta > t_end - 100u ? kmo_fade_out_level(delta - (t_end - 100u), 100u) : 16;
         int ex = 44 + (int)((uint32_t)(i * 29 + 5) % 12u);
-        kso_line(c, 46 + i, 79, ex, 86 + i * 3, true);
+        int sx0 = 46 + i;
+        int sy0 = 79;
+        int ddx = ex - sx0;
+        int ddy = (86 + i * 3) - sy0;
+        int adx = ddx < 0 ? -ddx : ddx;
+        int ady = ddy < 0 ? -ddy : ddy;
+        int steps = adx > ady ? adx : ady;
+        if (steps < 1) steps = 1;
+        for (int j = 0; j <= steps; j++) {
+            kmo_dither_px(c, sx0 + ddx * j / steps, sy0 + ddy * j / steps, lvl);
+        }
     }
 
     /* pickaxe: eased wind-up, anticipation beat, ease-in chop, follow-through */
@@ -169,13 +186,15 @@ static void st_render_right(kso_canvas_t *c, const kso_state_t *s) {
     kso_line(c, hx - 7, hy - 1, hx - 4, hy - 5, true);
     kso_line(c, hx + 7, hy + 1, hx + 4, hy - 3, true);
 
-    /* impact sparks: ease-out fly-out from the strike point, staggered 100 ms */
+    /* impact sparks: ease-out fly-out from the strike point, staggered 100 ms;
+       each spark dissolves through the Bayer matrix over its final 100 ms */
     for (int i = 0; i < 4; i++) {
         uint32_t t0 = 1000u + (uint32_t)i * 100u;
         if (delta >= t0 && delta < t0 + 300u) {
             int r = kmo_ease_out(delta - t0, 300u);
-            kso_px(c, 46 + ST_SPARK_X[i] * r / 1000,
-                   84 + ST_SPARK_Y[i] * r / 1000, true);
+            int lvl = delta - t0 > 200u ? kmo_fade_out_level(delta - t0 - 200u, 100u) : 16;
+            kmo_dither_px(c, 46 + ST_SPARK_X[i] * r / 1000,
+                          84 + ST_SPARK_Y[i] * r / 1000, lvl);
         }
     }
 

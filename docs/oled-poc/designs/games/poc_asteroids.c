@@ -15,8 +15,52 @@
  *
  * Inspired by physics/galaxy.py (drifting bodies in an open field) from
  * the TurtleAnimations reference repo.
+ *
+ * Motion: ease-out family (kso_sin32 quarter-sine) shapes the split burst;
+ *   hero = ship + bullets, support = rocks (100 ms staggered split births,
+ *   100 ms Bayer fade in/out, 1 px anticipation shrink before each split),
+ *   texture = radar sweep + Bayer-dithered thrust flame. Drift and bullet
+ *   flight stay linear (continuous-motion exception); all durations are
+ *   multiples of 100 ms.
  */
 #include "oled_canvas.h"
+
+/* --- Motion kit (docs/oled-poc/MOTION_SPEC.md): easing + Bayer dither --- */
+static const uint8_t BAYER4[16] = {
+     0,  8,  2, 10,
+    12,  4, 14,  6,
+     3, 11,  1,  9,
+    15,  7, 13,  5
+};
+
+/* t in [0,256] -> [0,256]; decelerate into rest (enters, landings, bursts). */
+static int ease_out(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    return (kso_sin32((uint32_t)((t * 8) / 256)) * 256) / 127;
+}
+
+/* Ordered-dither pixel: lit when the Bayer threshold is below `level` (0..16). */
+static void dither_px(kso_canvas_t *c, int x, int y, int level) {
+    if (level <= 0) return;
+    if (level >= 16 || BAYER4[(y & 3) * 4 + (x & 3)] < level) kso_px(c, x, y, true);
+}
+
+/* Bresenham line plotted through the Bayer matrix (dithered fades). */
+static void dline(kso_canvas_t *c, int x0, int y0, int x1, int y1, int level) {
+    int dx = x1 > x0 ? x1 - x0 : x0 - x1;
+    int sx = x0 < x1 ? 1 : -1;
+    int dy = -(y1 > y0 ? y1 - y0 : y0 - y1);
+    int sy = y0 < y1 ? 1 : -1;
+    int err = dx + dy;
+    for (;;) {
+        dither_px(c, x0, y0, level);
+        if (x0 == x1 && y0 == y1) break;
+        int e2 = 2 * err;
+        if (e2 >= dy) { err += dy; x0 += sx; }
+        if (e2 <= dx) { err += dx; y0 += sy; }
+    }
+}
 
 #define N_BIG 3
 
@@ -87,16 +131,43 @@ static void rock_pos(int i, int child, uint32_t t, int *x, int *y) {
         int px, py;
         rock_pos(i, 0, ti, &px, &py);
         uint32_t dt = t - ti;
-        int dx = (int)(dt / 30u) * (1 + (int)((h >> 20u) & 1u));
-        int dy = (int)(dt / 41u) * (1 + (int)((h >> 24u) & 1u));
+        /* split burst: fast start decelerating into a slow cruise (ease_out) */
+        uint32_t cap = dt > 2000u ? 2000u : dt;
+        int e = ease_out((int)(cap * 256u / 2000u));
+        int cruise_x = (int)((dt - cap) / 30u);
+        int cruise_y = (int)((dt - cap) / 41u);
+        int dx = (64 * e / 256 + cruise_x) * (1 + (int)((h >> 20u) & 1u));
+        int dy = (64 * e / 256 + cruise_y) * (1 + (int)((h >> 24u) & 1u));
         *x = (int)((uint32_t)(px + dx) % 64u);
         *y = (int)((uint32_t)(py + dy) % 128u);
     }
 }
 
+/* Birth/death windows with 100 ms staggered split births (child 2 arrives
+   one frame after child 1) and Bayer fade levels at both ends. */
+static uint32_t rock_birth(int i, int child) {
+    return child == 0 ? 0u : rock_die(i) + (uint32_t)(child - 1) * 100u;
+}
+
+static uint32_t rock_death(int i, int child) {
+    return child == 0 ? rock_die(i) : child_die(i);
+}
+
 static int rock_alive(int i, int child, uint32_t t) {
-    if (child == 0) return t < rock_die(i);
-    return t >= rock_die(i) && t < child_die(i);
+    return t >= rock_birth(i, child) && t < rock_death(i, child);
+}
+
+/* 0..16 dither level: 100 ms fade in at birth, 100 ms fade out at death. */
+static int rock_level(int i, int child, uint32_t t) {
+    uint32_t b = rock_birth(i, child);
+    uint32_t d = rock_death(i, child);
+    if (t < b || t >= d) return 0;
+    uint32_t age = t - b;
+    uint32_t left = d - t;
+    int lvl = 16;
+    if (age < 100u) lvl = (int)(age * 16u / 100u);
+    if (left < 100u && (int)(left * 16u / 100u) < lvl) lvl = (int)(left * 16u / 100u);
+    return lvl;
 }
 
 static void ship_pos(uint32_t t, int *x, int *y) {
@@ -157,7 +228,10 @@ static void render_left(kso_canvas_t *c, const kso_state_t *s) {
             rock_pos(i, ch, now, &rx, &ry);
             uint32_t h = rock_h(i) ^ ((uint32_t)ch * 0x27D4EB2Fu);
             int r = ch == 0 ? 5 + (int)((h >> 5u) % 3u) : 3;
-            uint32_t rot = now / (150u + (uint32_t)i * 60u + (uint32_t)ch * 30u);
+            /* anticipation: a big rock shrinks 1 px in the 100 ms before it splits */
+            if (ch == 0 && rock_death(i, 0) - now < 100u) r -= 1;
+            uint32_t rot = now / (200u + (uint32_t)i * 100u + (uint32_t)ch * 100u);
+            int lvl = rock_level(i, ch, now);   /* 100 ms Bayer fades at both ends */
             int pxx[8], pyy[8];
             for (int a = 0; a < 8; a++) {
                 uint32_t ang = (uint32_t)a * 4u + rot;
@@ -166,7 +240,8 @@ static void render_left(kso_canvas_t *c, const kso_state_t *s) {
                 pyy[a] = ry + kso_sin32(ang + 8u) * rad / 127;
             }
             for (int a = 0; a < 8; a++) {
-                kso_line(c, pxx[a], pyy[a], pxx[(a + 1) & 7], pyy[(a + 1) & 7], true);
+                if (lvl >= 16) kso_line(c, pxx[a], pyy[a], pxx[(a + 1) & 7], pyy[(a + 1) & 7], true);
+                else dline(c, pxx[a], pyy[a], pxx[(a + 1) & 7], pyy[(a + 1) & 7], lvl);
             }
         }
     }
@@ -182,10 +257,11 @@ static void render_left(kso_canvas_t *c, const kso_state_t *s) {
     kso_line(c, nx, ny, bxp + wx, byp + wy, true);
     kso_line(c, nx, ny, bxp - wx, byp - wy, true);
     kso_line(c, bxp + wx, byp + wy, bxp - wx, byp - wy, true);
-    if (((now / 120u) & 3u) != 3u) {
-        kso_px(c, bxp, byp, true);
-        kso_px(c, bxp - dirx * 2 / 127, byp - diry * 2 / 127, true);
-    }
+    /* thrust flame: sine flicker with a Bayer-dithered tip (texture layer) */
+    int flick = 8 + kso_sin32(now / 100u) * 8 / 127;   /* 0..16 */
+    dither_px(c, bxp, byp, 16);
+    dither_px(c, bxp - dirx * 2 / 127, byp - diry * 2 / 127, flick);
+    dither_px(c, bxp - dirx * 3 / 127, byp - diry * 3 / 127, flick / 2);
 
     /* bullets from hash-timed fire buckets */
     uint32_t bhi = now / 600u;
@@ -225,7 +301,7 @@ static void render_right(kso_canvas_t *c, const kso_state_t *s) {
     kso_fill_circle(c, 32, 112, 14, true);
     kso_fill_circle(c, 32, 112, 13, false);
     kso_px(c, 32, 112, true);
-    uint32_t a = now / 25u;
+    uint32_t a = (now / 100u) * 4u;   /* 800 ms radar sweep, quantized */
     kso_line(c, 32, 112, 32 + kso_sin32(a) * 12 / 127, 112 + kso_sin32(a + 8u) * 12 / 127, true);
     for (int i = 0; i < N_BIG; i++) {
         for (int ch = 0; ch < 3; ch++) {

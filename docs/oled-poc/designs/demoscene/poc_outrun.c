@@ -10,29 +10,46 @@
  *        a striped sun, stars, and the horizon.
  * Right: WPM-derived speed digits, gear, tachometer, shift lights, trip
  *        odometer, and a curve-ahead indicator.
+ *
+ * Motion: all beat timers quantized to 100 ms (scroll 2 units/frame,
+ * curve sway 300/400 ms, star twinkle 200 ms, shift-light chase 100 ms,
+ * tach wobble 100 ms, recency boost 200 ms steps over a 2000 ms window).
+ * This design was already well-animated — posts approach on a quadratic
+ * depth curve (real arcs) and the shift lights chase with per-light phase
+ * offsets (built-in stagger) — so changes are deliberately minimal
+ * (restraint). Hero: the scrolling road. Support: posts, dashes, tach
+ * needle. Texture: stars, now with a soft Bayer-dithered twinkle instead
+ * of binary on/off, and shift lights gain a dithered "warming" state
+ * before they light solid (eased transition). Follow-through: each post
+ * drags a Bayer-dithered ghost one depth step behind it. Telemetry
+ * (speed digits, gear, trip, curve label) keeps exact values — no
+ * overshoot on data.
  */
 #include "oled_canvas.h"
+#include "kso_motion.h"
 
 #define HORIZON_Y 34
 #define ROAD_ROWS 93
 
-/* Typing energy combines WPM with a short, wrap-safe keypress recency boost. */
+/* Typing energy combines WPM with a short, wrap-safe keypress recency boost
+ * (200 ms steps over a 2000 ms window — quantized to 100 ms). */
 static int typing_energy(const kso_state_t *s) {
     int energy = (int)s->wpm;
     if (s->last_press_ms != 0u) {
         uint32_t idle_ms = s->now_ms - s->last_press_ms;
-        if (idle_ms < 1500u) {
-            energy += (int)((1500u - idle_ms) / 125u);
+        if (idle_ms < 2000u) {
+            energy += (int)((2000u - idle_ms) / 200u);
         }
     }
     if (energy > 160) energy = 160;
     return energy;
 }
 
-/* Unsigned distance is deterministic; changing speed never stores state. */
+/* Unsigned distance is deterministic; changing speed never stores state.
+ * Quantized: 2 travel units per 100 ms frame at the base rate. */
 static uint32_t road_travel(const kso_state_t *s) {
     uint32_t rate = 4u + (uint32_t)typing_energy(s) / 5u;
-    return (s->now_ms / 50u) * rate;
+    return (s->now_ms / 100u) * rate * 2u;
 }
 
 static int steering(const kso_state_t *s) {
@@ -47,10 +64,11 @@ static int road_half_width(int d) {
     return (d * 64) / (d + 96);
 }
 
-/* Integrated sine curvature gives every scanline the same bounded centerline. */
+/* Integrated sine curvature gives every scanline the same bounded centerline.
+ * Sway clocks quantized to 300/400 ms. */
 static int road_center(int d, uint32_t now_ms, int steer) {
-    int near_curve = kso_sin32(now_ms / 260u + (uint32_t)d / 9u);
-    int far_curve = kso_sin32(now_ms / 410u + (uint32_t)d / 15u + 7u);
+    int near_curve = kso_sin32(now_ms / 300u + (uint32_t)d / 9u);
+    int far_curve = kso_sin32(now_ms / 400u + (uint32_t)d / 15u + 7u);
     int bend = (near_curve * d * d) / (127 * 900);
     bend += (far_curve * d) / (127 * 18);
     bend += steer * d / 8;
@@ -74,9 +92,9 @@ static void draw_sky(kso_canvas_t *c, const kso_state_t *s, int steer) {
         int x = (int)(hash & 63u);
         int y = 18 + (int)((hash >> 2) & 15u);
         if (x >= 23 && x <= 41 && y >= 19) continue;
-        if (kso_sin32(s->now_ms / 180u + i * 4u) > -100) {
-            kso_px(c, x, y, true);
-        }
+        /* Soft Bayer-dithered twinkle (200 ms clock) instead of binary. */
+        int tw = kso_sin32(s->now_ms / 200u + i * 4u);
+        kmo_dither_px(c, x, y, 8 + tw / 16);
     }
 
     kso_fill_circle(c, 32, 26, 7, true);
@@ -103,6 +121,13 @@ static void draw_posts(kso_canvas_t *c, const kso_state_t *s,
         int center = road_center(d, s->now_ms, steer);
         int x = center + side * (road_half_width(d) + offset);
         int y = HORIZON_Y + d;
+        /* Follow-through: dithered ghost one depth step behind the post. */
+        if (phase > 0) {
+            int dp = 2 + ((phase - 1) * (phase - 1) * 93) / 4096;
+            int cp = road_center(dp, s->now_ms, steer);
+            int xp = cp + side * (road_half_width(dp) + offset);
+            kmo_dither_px(c, xp, HORIZON_Y + dp, 5);
+        }
         kso_vline(c, x, y - height + 1, height, true);
         kso_px(c, x - side, y - height + 1, true);
         kso_px(c, x, y + 1, true);
@@ -182,9 +207,15 @@ static void draw_shift_lights(kso_canvas_t *c, uint32_t now_ms, int speed) {
     int threshold = 70 - speed / 5;
     for (unsigned i = 0u; i < 6u; i++) {
         int x = 7 + (int)i * 9;
-        uint32_t phase = now_ms / 80u + i * 3u + (uint32_t)(speed / 20);
-        if (kso_sin32(phase) > threshold) {
+        uint32_t phase = now_ms / 100u + i * 3u + (uint32_t)(speed / 20);
+        int v = kso_sin32(phase);
+        if (v > threshold) {
             kso_fill_rect(c, x, 48, 5, 4, true);
+        } else if (v > threshold - 24) {
+            /* "Warming" state: dithered fill easing toward solid. */
+            for (int dy = 0; dy < 4; dy++)
+                for (int dx = 0; dx < 5; dx++)
+                    kmo_plot(c, x + dx, 48 + dy, 8);
         } else {
             kso_rect(c, x, 48, 5, 4, true);
         }
@@ -213,7 +244,7 @@ static void draw_tach(kso_canvas_t *c, uint32_t now_ms, int speed) {
     }
 
     int tach_speed = speed > 240 ? 240 : speed;
-    int needle_phase = tach_speed * 16 / 240 + kso_sin32(now_ms / 85u) / 64;
+    int needle_phase = tach_speed * 16 / 240 + kso_sin32(now_ms / 100u) / 64;
     if (needle_phase < 0) needle_phase = 0;
     if (needle_phase > 16) needle_phase = 16;
     kso_line(c, cx, cy, tach_x(cx, 15, needle_phase),

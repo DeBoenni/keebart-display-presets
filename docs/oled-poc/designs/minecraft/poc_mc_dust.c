@@ -9,7 +9,10 @@
  * Motion: fresh ignitions pop a 1-frame spark pixel above newly-lit segments
  * and repeater lamps (ease-out-back overshoot). The right-side pulse head
  * ripples ±1px vertically on a sine (ambient texture). Repeater staging
- * already provides 100ms-scale stagger via per-stage delay.
+ * already provides 100ms-scale stagger via per-stage delay. The signal tail
+ * and lamp brightness fade by Bayer-dithered density proportional to signal
+ * strength (kmo_dither_px) instead of hard on/off tiers, and the ignition
+ * sparks fade in through the same matrix.
  */
 #include "oled_canvas.h"
 #include "kso_motion.h"
@@ -81,20 +84,32 @@ static void rd_left(kso_canvas_t *c, const kso_state_t *s) {
     for (int i = 0; i < RD_SEG_N; i++) {
         int x0 = RD_X0 + i * RD_PITCH;
         int sig = rd_signal(front, x0);
-        if (sig >= 11) {
-            kso_fill_rect(c, x0, RD_WIRE_Y - 2, 3, 5, true);
-            kso_px(c, x0 + 1, RD_WIRE_Y - 3, true);
-        } else if (sig >= 6) {
-            kso_fill_rect(c, x0, RD_WIRE_Y - 1, 3, 3, true);
-        } else if (sig > 0) {
-            kso_hline(c, x0, RD_WIRE_Y, 3, true);
+        if (sig > 0) {
+            /* Tail fades by Bayer density proportional to signal strength
+               (shape tiers kept, hard on/off fill replaced by dither). */
+            int lvl = sig * 16 / RD_TAIL;
+            if (sig >= 11) {
+                for (int yy = RD_WIRE_Y - 2; yy <= RD_WIRE_Y + 2; yy++) {
+                    for (int xx = x0; xx < x0 + 3; xx++) kmo_dither_px(c, xx, yy, lvl);
+                }
+                kmo_dither_px(c, x0 + 1, RD_WIRE_Y - 3, lvl);
+            } else if (sig >= 6) {
+                for (int yy = RD_WIRE_Y - 1; yy <= RD_WIRE_Y + 1; yy++) {
+                    for (int xx = x0; xx < x0 + 3; xx++) kmo_dither_px(c, xx, yy, lvl);
+                }
+            } else {
+                kmo_dither_hline(c, x0, RD_WIRE_Y, 3, lvl);
+            }
         }
         /* Ignition spark: fresh segments (sig near max) pop a pixel 2px above
-         * with ease-out-back — a brief overshoot that sells the signal arriving. */
+         * with ease-out-back — a brief overshoot that sells the signal arriving.
+         * The spark fades in through the Bayer matrix. */
         if (sig >= RD_TAIL - 2) {
             uint32_t age = (uint32_t)(RD_TAIL - sig);
             int pop = kmo_ease_out_back((2u - age) * 200u, 400u);
-            if (pop > 400) kso_px(c, x0 + 1, RD_WIRE_Y - 5, true);
+            int slvl = pop * 16 / 1000;
+            if (slvl > 16) slvl = 16;
+            kmo_dither_px(c, x0 + 1, RD_WIRE_Y - 5, slvl);
         }
     }
 
@@ -124,19 +139,28 @@ static void rd_right(kso_canvas_t *c, const kso_state_t *s) {
         kso_rect(c, cx - 5, RD_RP_Y - 12, 10, 12, true);
         kso_rect(c, cx - 3, RD_RP_Y - 9, 6, 6, true);
         kso_px(c, cx, RD_RP_Y - 6, true);
-        if (sig >= 8) {
-            kso_fill_rect(c, cx - 1, RD_RP_Y - 18, 3, 3, true);
-            kso_px(c, cx, RD_RP_Y - 19, true);
-            /* Ignition spark: fresh lamps pop a pixel 2px above (ease-out-back). */
-            if (sig >= RD_TAIL - 2) {
-                uint32_t age = (uint32_t)(RD_TAIL - sig);
-                int pop = kmo_ease_out_back((2u - age) * 200u, 400u);
-                if (pop > 400) kso_px(c, cx, RD_RP_Y - 21, true);
+        if (sig > 0) {
+            /* Lamp brightness fades by Bayer density with signal strength. */
+            int lvl = sig * 16 / RD_TAIL;
+            if (sig >= 8) {
+                for (int yy = RD_RP_Y - 18; yy <= RD_RP_Y - 16; yy++) {
+                    for (int xx = cx - 1; xx <= cx + 1; xx++) kmo_dither_px(c, xx, yy, lvl);
+                }
+                kmo_dither_px(c, cx, RD_RP_Y - 19, lvl);
+                /* Ignition spark: fresh lamps pop a pixel 2px above
+                 * (ease-out-back), fading in through the Bayer matrix. */
+                if (sig >= RD_TAIL - 2) {
+                    uint32_t age = (uint32_t)(RD_TAIL - sig);
+                    int pop = kmo_ease_out_back((2u - age) * 200u, 400u);
+                    int slvl = pop * 16 / 1000;
+                    if (slvl > 16) slvl = 16;
+                    kmo_dither_px(c, cx, RD_RP_Y - 21, slvl);
+                }
+            } else if (sig >= 4) {
+                kmo_dither_hline(c, cx - 1, RD_RP_Y - 17, 3, lvl);
+            } else {
+                kmo_dither_px(c, cx, RD_RP_Y - 17, lvl);
             }
-        } else if (sig >= 4) {
-            kso_hline(c, cx - 1, RD_RP_Y - 17, 3, true);
-        } else if (sig > 0) {
-            kso_px(c, cx, RD_RP_Y - 17, true);
         }
         kso_draw_text_centered(c, cx, RD_RP_Y + 6, RD_TICKS[i], true);
     }

@@ -7,6 +7,16 @@
  * press energizes the optic and launches a sweeping scan beam; all periodic
  * motion uses the integer sine. The artwork is an original geometric design.
  *
+ * Motion: ease-in-out on the scan sweep, ease-out on the anticipation dip
+ * recovery, ease-in on the surge and beam-tail fades; Bayer dither for all
+ * fades. HERO: the press scan — the skull dips 1 px on the press frame
+ * (anticipation), the optic surges (Bayer-fading over its last 100 ms), and
+ * the beam endpoint sweeps left-to-right on an ease-in-out curve. Follow-
+ * through: the endpoint marker lingers 100 ms after the beam, Bayer-fading.
+ * SUPPORT: on the right, the three optics flare in a 100 ms stagger
+ * (300 ms cap). TEXTURE: hover dither, bob and drift (continuous loops).
+ * Beat durations are multiples of 100 ms.
+ *
  * Left:  one large bobbing servo-skull with a domed cranium, dithered optic,
  *        blinking antenna, jaw grille, hover-thruster dither, and scan beam.
  * Right: three small servo-skulls on independent sine drifts, a SCANNING
@@ -17,6 +27,49 @@
 #define SKULL_BEAM_MS 900u
 #define SKULL_SMALL_W 16
 #define SKULL_SMALL_H 19
+
+/* --- Motion language (docs/oled-poc/MOTION_SPEC.md) --------------------
+ * Easing helpers on the integer sine, 4x4 Bayer dither for 1-bit fades.
+ * All beat durations are multiples of 100 ms (one frame at 10 fps).
+ * -------------------------------------------------------------------- */
+
+/* 4x4 Bayer matrix: simulated opacity 0..16 on a 1-bit panel. */
+static const uint8_t BAYER4[16] = {
+     0,  8,  2, 10,
+    12,  4, 14,  6,
+     3, 11,  1,  9,
+    15,  7, 13,  5
+};
+
+/* True when pixel (x, y) lights at the given dither opacity (0..16). */
+static bool bayer_lit(int x, int y, int opacity) {
+    if (opacity <= 0) return false;
+    if (opacity >= 16) return true;
+    return BAYER4[(y & 3) * 4 + (x & 3)] < opacity;
+}
+
+/* Ease-out (decelerate into rest): t in [0, 256] -> [0, 256]. */
+static int ease_out(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    int phase = (t * 8) / 256;  /* first quarter of the sine table */
+    return (kso_sin32((uint32_t)phase) * 256) / 127;
+}
+
+/* Ease-in (accelerate away): for exits and fade-outs. */
+static int ease_in(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    return 256 - ease_out(256 - t);
+}
+
+/* Ease-in-out (symmetric): for sweeps and repositions. */
+static int ease_in_out(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    if (t < 128) return (256 - ease_out(256 - t * 2)) / 2;
+    return 128 + ease_out((t - 128) * 2) / 2;
+}
 
 /* Original 16x19 line-art servo-skull, row-major and MSB-first. */
 static const uint8_t SMALL_SKULL[SKULL_SMALL_H][2] = {
@@ -56,19 +109,24 @@ static void draw_wpm(kso_canvas_t *c, int cx, int y, uint8_t wpm) {
     kso_draw_text_centered(c, cx, y, text, true);
 }
 
-/* Checkerboard dither inside the cleared lens; a fresh press fills its core. */
-static void optic_glow(kso_canvas_t *c, int cx, int cy, uint32_t now_ms, bool surge) {
-    uint32_t tick = now_ms / 70u;
+/* Checkerboard dither inside the cleared lens; a fresh press fills its core.
+ * surge_op (0..16) is the press surge opacity: solid, then Bayer-fading. */
+static void optic_glow(kso_canvas_t *c, int cx, int cy, uint32_t now_ms,
+                       int surge_op) {
+    uint32_t tick = now_ms / 100u;
     int wave = kso_sin32(now_ms / 105u);
     int radius = 3 + (wave + 127) / 254;
-    if (surge) radius = 4;
+    if (surge_op > 8) radius = 4;
 
     for (int dy = -4; dy <= 4; dy++) {
         for (int dx = -4; dx <= 4; dx++) {
             int d2 = dx * dx + dy * dy;
             if (d2 > radius * radius) continue;
-            if (surge && d2 <= 4) {
-                kso_px(c, cx + dx, cy + dy, true);
+            if (surge_op > 0 && d2 <= 4) {
+                /* Press surge fills the core; it Bayer-fades when it ends. */
+                if (bayer_lit(cx + dx, cy + dy, surge_op)) {
+                    kso_px(c, cx + dx, cy + dy, true);
+                }
             } else if (((cx + dx + cy + dy + (int)(tick & 1u)) & 1) == 0) {
                 kso_px(c, cx + dx, cy + dy, true);
             }
@@ -78,7 +136,8 @@ static void optic_glow(kso_canvas_t *c, int cx, int cy, uint32_t now_ms, bool su
 }
 
 /* Large original servo-skull: a 42-pixel cranium/jaw assembly plus antenna. */
-static void large_skull(kso_canvas_t *c, int cx, int cy, uint32_t now_ms, bool surge) {
+static void large_skull(kso_canvas_t *c, int cx, int cy, uint32_t now_ms,
+                        int surge_op) {
     /* Antenna and its separately blinking tip. */
     kso_line(c, cx + 9, cy - 11, cx + 14, cy - 23, true);
     kso_fill_rect(c, cx + 7, cy - 13, 5, 3, true);
@@ -109,7 +168,7 @@ static void large_skull(kso_canvas_t *c, int cx, int cy, uint32_t now_ms, bool s
     /* One cyclopean optic lens, not a pair of organic eye sockets. */
     kso_fill_circle(c, cx, cy - 1, 7, true);
     kso_fill_circle(c, cx, cy - 1, 5, false);
-    optic_glow(c, cx, cy - 1, now_ms, surge);
+    optic_glow(c, cx, cy - 1, now_ms, surge_op);
 
     /* Armoured jaw with a cleared grille and vertical teeth-like bus bars. */
     kso_fill_round_rect(c, cx - 11, cy + 12, 23, 14, 3, true);
@@ -142,14 +201,25 @@ static void hover_dither(kso_canvas_t *c, int cx, int top, uint32_t now_ms) {
     }
 }
 
-/* One-pixel press beam; its endpoint sweeps while the press is recent. */
+/* One-pixel press beam; its endpoint sweeps left-to-right on an ease-in-out
+ * curve (a deliberate scan, not a sine wobble). During the 100 ms tail after
+ * SKULL_BEAM_MS only the endpoint marker remains, Bayer-fading (follow-
+ * through). */
 static void scan_beam(kso_canvas_t *c, int cx, int start_y, uint32_t age) {
-    int target_x = cx + (kso_sin32(age / 32u) * 28) / 127;
     const int end_y = 108;
-    kso_line(c, cx, start_y, target_x, end_y, true);
-    kso_hline(c, target_x - 2, end_y, 5, true);
-    kso_px(c, target_x, end_y - 2, true);
-    kso_px(c, target_x, end_y + 2, true);
+    int sweep = ease_in_out((int)(age * 256u / SKULL_BEAM_MS));
+    int target_x = cx - 28 + sweep * 56 / 256;
+    if (age < SKULL_BEAM_MS) {
+        kso_line(c, cx, start_y, target_x, end_y, true);
+        kso_hline(c, target_x - 2, end_y, 5, true);
+        kso_px(c, target_x, end_y - 2, true);
+        kso_px(c, target_x, end_y + 2, true);
+    } else {
+        int opacity = 16 - ease_in((int)((age - SKULL_BEAM_MS) * 256u / 100u)) * 16 / 256;
+        if (bayer_lit(target_x, end_y, opacity)) {
+            kso_hline(c, target_x - 2, end_y, 5, true);
+        }
+    }
 }
 
 static void left_frame(kso_canvas_t *c) {
@@ -163,11 +233,24 @@ static void left_frame(kso_canvas_t *c) {
     kso_vline(c, 60, 97, 6, true);
 }
 
-static void small_skull(kso_canvas_t *c, int x, int y, uint32_t now_ms, int index) {
+static void small_skull(kso_canvas_t *c, int x, int y, uint32_t now_ms, int index,
+                        bool flare) {
     uint32_t rate = 80u + (uint32_t)index * 25u;
     kso_blit_mask(c, x, y, SKULL_SMALL_W, SKULL_SMALL_H, SMALL_SKULL[0], true);
     kso_px(c, x + 7, y + 9, true);
-    if (kso_sin32(now_ms / rate + (uint32_t)index * 5u) > 0) {
+    if (flare) {
+        /* Staggered optic flare with a subtle Bayer halo. */
+        kso_px(c, x + 8, y + 9, true);
+        kso_px(c, x + 7, y + 8, true);
+        kso_px(c, x + 8, y + 8, true);
+        for (int dy = -2; dy <= 2; dy++) {
+            for (int dx = -2; dx <= 2; dx++) {
+                if (bayer_lit(x + 8 + dx, y + 9 + dy, 6)) {
+                    kso_px(c, x + 8 + dx, y + 9 + dy, true);
+                }
+            }
+        }
+    } else if (kso_sin32(now_ms / rate + (uint32_t)index * 5u) > 0) {
         kso_px(c, x + 8, y + 9, true);
     }
 }
@@ -176,14 +259,29 @@ static void render_left(kso_canvas_t *c, const kso_state_t *s) {
     int bob = (kso_sin32(s->now_ms / 110u) * 3) / 127;
     int cy = 58 + bob;
     uint32_t age = s->now_ms - s->last_press_ms;
-    bool recent = s->last_press_ms != 0u && age < SKULL_BEAM_MS;
+    bool pressed = s->last_press_ms != 0u;
+    int surge_op = 0;
+
+    /* Anticipation: dip 1 px on the press frame, ease back over the next
+     * frame as the beam's slow start begins. */
+    if (pressed && age < 200u) {
+        cy += age < 100u ? 1
+                         : 1 - ease_out((int)((age - 100u) * 256u / 100u)) / 256;
+    }
+    /* Optic surge: solid for 300 ms, then Bayer-fades over 100 ms. */
+    if (pressed && age < 400u) {
+        surge_op = age < 300u ? 16
+                              : 16 - ease_in((int)((age - 300u) * 256u / 100u)) * 16 / 256;
+    }
 
     kso_draw_text_centered(c, 32, 2, "SERVO-01", true);
     kso_draw_text_centered(c, 32, 11, "AUGUR LINK", true);
     left_frame(c);
     hover_dither(c, 32, cy + 28, s->now_ms);
-    large_skull(c, 32, cy, s->now_ms, recent && age < 450u);
-    if (recent) scan_beam(c, 32, cy + 6, age);
+    large_skull(c, 32, cy, s->now_ms, surge_op);
+    if (pressed && age < SKULL_BEAM_MS + 100u) {
+        scan_beam(c, 32, cy + 6, age);
+    }
 
     kso_hline(c, 0, 113, 64, true);
     draw_wpm(c, 32, 119, s->wpm);
@@ -196,12 +294,17 @@ static void render_right(kso_canvas_t *c, const kso_state_t *s) {
     draw_wpm(c, 32, 11, s->wpm);
     kso_hline(c, 4, 20, 56, true);
 
+    uint32_t age = s->now_ms - s->last_press_ms;
     for (uint32_t i = 0; i < 3u; i++) {
         uint32_t rate = 150u + i * 45u;
         uint32_t phase = s->now_ms / rate + i * 9u;
         int x = (int)SMALL_ORIGINS[i][0] + (kso_sin32(phase) * 3) / 127;
         int y = (int)SMALL_ORIGINS[i][1] + (kso_sin32(phase + 8u) * 3) / 127;
-        small_skull(c, x, y, s->now_ms, (int)i);
+        /* Support stagger: on a press the three optics flare in sequence,
+         * 100 ms apart (300 ms cap). */
+        bool flare = s->last_press_ms != 0u && age >= i * 100u &&
+                     age < i * 100u + 200u;
+        small_skull(c, x, y, s->now_ms, (int)i, flare);
     }
 
     kso_draw_marquee_centered(c, 2, 60, 95, "SCANNING", s->now_ms, true);

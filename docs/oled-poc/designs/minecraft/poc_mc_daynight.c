@@ -15,7 +15,9 @@
  *        hills with ease-out and sink with ease-in so the day/night
  *        hand-off stays hidden below the ridgeline; stars pop in one per
  *        100 ms frame at nightfall (stagger) and set in reverse order at
- *        dawn. Clock hands and the progress bar stay linear by design.
+ *        dawn, then twinkle via Bayer-dithered density fades (kmo_dither_px)
+ *        instead of random hard on/off blinks. Clock hands and the progress
+ *        bar stay linear by design.
  */
 #include "oled_canvas.h"
 #include "kso_motion.h"
@@ -85,7 +87,11 @@ static void dn_sky(kso_canvas_t *c, uint32_t now) {
             uint32_t h = dn_hash(i * 11u + 3u);
             int sx = (int)(h % 64u);
             int sy = 8 + (int)((h >> 8u) % 66u);
-            if ((dn_hash(i + now / 500u) & 255u) > 90u) kso_px(c, sx, sy, true);
+            /* Bayer-dithered twinkle: per-star density ramp 16->0->16
+               (100 ms steps) instead of a random hard on/off blink. */
+            uint32_t tw = (now / 100u + i * 7u) % 32u;
+            int lvl = tw < 16u ? 16 - (int)tw : (int)tw - 16;
+            kmo_dither_px(c, sx, sy, lvl);
         }
     }
     kso_fill_rect(c, 0, 0, 64, 12, false);

@@ -8,6 +8,16 @@
  * typing raises a floor-by-floor window wave, while WPM feeds the rose
  * window's brightness. All artwork is original geometric pixel work.
  *
+ * Motion: ease-out on the press surge and the window fade-ins; ease-in-out
+ * on the vigil-star twinkle envelope; Bayer dither for all fades. HERO:
+ * the typing wave — floors light on a 100 ms-per-floor stagger (500 ms cap)
+ * with a 1 px anticipation glint one frame early, each wave-lit window
+ * Bayer-fading in over 200 ms; on the right, the rose window surges.
+ * SUPPORT: vigil-star twinkle and the staggered window reveals. TEXTURE:
+ * starfield and stained-glass dither breathing; the light rays sample the
+ * surge 100 ms late so they settle after the hero (follow-through). Beat
+ * durations are multiples of 100 ms; the clock was already frame-quantized.
+ *
  * Left:  a night exterior with a hash-placed starfield, a central spire and
  *        two flanking towers. Pointed-arch windows open from the lower
  *        floors upward as typing energy rises, with a small vigil star and
@@ -23,6 +33,42 @@
 #define CATH_ROSE_X         32
 #define CATH_ROSE_Y         43
 #define CATH_ROSE_R         25
+
+/* --- Motion language (docs/oled-poc/MOTION_SPEC.md) --------------------
+ * Easing helpers on the integer sine, 4x4 Bayer dither for 1-bit fades.
+ * All beat durations are multiples of 100 ms (one frame at 10 fps).
+ * -------------------------------------------------------------------- */
+
+/* 4x4 Bayer matrix: simulated opacity 0..16 on a 1-bit panel. */
+static const uint8_t BAYER4[16] = {
+     0,  8,  2, 10,
+    12,  4, 14,  6,
+     3, 11,  1,  9,
+    15,  7, 13,  5
+};
+
+/* True when pixel (x, y) lights at the given dither opacity (0..16). */
+static bool bayer_lit(int x, int y, int opacity) {
+    if (opacity <= 0) return false;
+    if (opacity >= 16) return true;
+    return BAYER4[(y & 3) * 4 + (x & 3)] < opacity;
+}
+
+/* Ease-out (decelerate into rest): t in [0, 256] -> [0, 256]. */
+static int ease_out(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    int phase = (t * 8) / 256;  /* first quarter of the sine table */
+    return (kso_sin32((uint32_t)phase) * 256) / 127;
+}
+
+/* Ease-in-out (symmetric): for repositions and envelopes. */
+static int ease_in_out(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    if (t < 128) return (256 - ease_out(256 - t * 2)) / 2;
+    return 128 + ease_out((t - 128) * 2) / 2;
+}
 
 /* Original 7x7 geometric vigil star, row-major and MSB-first. */
 static const uint8_t CATH_VIGIL_STAR[7] = {
@@ -63,13 +109,17 @@ static uint32_t cath_clock(const kso_state_t *s) {
     return s->now_ms - (s->now_ms % 100u);
 }
 
-/* Shared 0..12 brightness energy: WPM is the baseline, a press adds a surge. */
-static int cath_energy(const kso_state_t *s) {
+/* Shared 0..12 brightness energy: WPM is the baseline, a press adds a surge.
+ * The surge decays on an ease-out curve; lag_ms samples it late so support
+ * layers (rays) settle one frame after the hero — follow-through. */
+static int cath_energy(const kso_state_t *s, uint32_t lag_ms) {
     int energy = (int)(s->wpm / 12u);
     uint32_t age = cath_press_age(s);
+    if (age != 0xFFFFFFFFu) age -= lag_ms;
     if (energy > 10) energy = 10;
-    if (age < 1200u) energy += 2;
-    else if (age < 3000u) energy += 1;
+    if (age < 3000u) {
+        energy += ease_out((int)((3000u - age) * 256u / 3000u)) / 128;
+    }
     if (energy > 12) energy = 12;
     return energy;
 }
@@ -79,8 +129,10 @@ static int cath_floor_level(const kso_state_t *s, int floor) {
     int level = (int)(s->wpm / 30u);
     uint32_t age = cath_press_age(s);
     if (level > 3) level = 3;
-    if (age < 1600u) {
-        int wave = (int)(age / 400u);
+    /* Stagger: the press wave climbs one floor per 100 ms frame, capped at
+     * 500 ms total, then holds a +1 glow that fades by 3600 ms. */
+    if (age < 500u) {
+        int wave = (int)(age / 100u);
         if (floor <= wave) level += 2;
     } else if (age < 3600u) {
         level += 1;
@@ -121,12 +173,32 @@ static void cath_arch(kso_canvas_t *c, int cx, int top, int w, int h, bool on) {
     }
 }
 
-/* Cut a dark arch, then optionally fill its inner panes with warm light. */
+/* Pointed arch filled through the Bayer matrix at the given opacity
+ * (16 = solid); used so wave-lit windows can fade in over eased frames. */
+static void cath_arch_dither(kso_canvas_t *c, int cx, int top, int w, int h,
+                             int opacity) {
+    if (w <= 0 || h <= 0) return;
+    if ((w & 1) == 0) w--;
+    if (w <= 0) return;
+    int arch = (w + 1) / 2;
+    if (arch > h) arch = h;
+    for (int row = 0; row < h; row++) {
+        int half = w / 2;
+        if (arch == 1 && row == 0) half = 0;
+        else if (arch > 1 && row < arch) half = (w / 2) * row / (arch - 1);
+        for (int x = cx - half; x <= cx + half; x++) {
+            if (bayer_lit(x, top + row, opacity)) kso_px(c, x, top + row, true);
+        }
+    }
+}
+
+/* Cut a dark arch, then optionally fill its inner panes with warm light.
+ * opacity < 16 Bayer-fades the panes in (staggered window reveal). */
 static void cath_window(kso_canvas_t *c, int cx, int top, int w, int h,
-                        bool lit, uint32_t seed, uint32_t t) {
+                        bool lit, uint32_t seed, uint32_t t, int opacity) {
     cath_arch(c, cx, top, w, h, false);
     if (lit) {
-        cath_arch(c, cx, top + 1, w - 2, h - 2, true);
+        cath_arch_dither(c, cx, top + 1, w - 2, h - 2, opacity);
         kso_vline(c, cx, top + 3, h - 4, false);
         kso_hline(c, cx - w / 2 + 1, top + h / 2, w - 2, false);
         int flicker = kso_sin32(t / 180u + (seed & 15u));
@@ -135,6 +207,18 @@ static void cath_window(kso_canvas_t *c, int cx, int top, int w, int h,
         /* A few unlit windows retain a tiny votive glint. */
         kso_px(c, cx, top + h - 2, true);
     }
+}
+
+/* True when the window is lit by the WPM baseline alone (no press wave);
+ * mirrors cath_window_lit so wave-only windows can be fade-staggered
+ * without making baseline-lit windows blink on every press. */
+static bool cath_base_lit(const kso_state_t *s, int floor, int column,
+                          uint32_t seed) {
+    uint32_t h = cath_hash(seed);
+    int level = (int)(s->wpm / 30u);
+    if (level > 3) level = 3;
+    if (level > floor + (int)(h & 1u)) return true;
+    return floor == 0 && column == 0 && (seed & 1u) == 0u;
 }
 
 static bool cath_window_lit(const kso_state_t *s, int floor, int column,
@@ -242,24 +326,48 @@ static void render_left(kso_canvas_t *c, const kso_state_t *s) {
     cath_starfield(c, t);
     cath_shell(c);
 
-    /* Central tower: four floors, two pointed windows per floor. */
+    uint32_t press_age = cath_press_age(s);
+
+    /* Central tower: four floors, two pointed windows per floor. Wave-lit
+     * windows Bayer-fade in over 200 ms on a 100 ms-per-floor stagger, and
+     * a 1 px tip glint anticipates each floor one frame before it lights. */
     for (int floor = 0; floor < 4; floor++) {
         int top = 100 - floor * 15;
+        uint32_t start = (uint32_t)floor * 100u;
         for (int column = 0; column < 2; column++) {
             int cx = column == 0 ? 28 : 36;
             uint32_t seed = (uint32_t)floor * 31u + (uint32_t)column * 7u + 4u;
             bool lit = cath_window_lit(s, floor, column, seed, t);
-            cath_window(c, cx, top, 7, 13, lit, seed, t);
+            int opacity = 16;
+            if (lit && !cath_base_lit(s, floor, column, seed) &&
+                press_age < start + 200u) {
+                opacity = press_age < start ? 0
+                    : ease_out((int)((press_age - start) * 256u / 200u)) * 16 / 256;
+            }
+            if (start > 0u && press_age < start && press_age + 100u >= start) {
+                kso_px(c, cx, top, true);  /* anticipation glint */
+            }
+            cath_window(c, cx, top, 7, 13, lit, seed, t, opacity);
         }
     }
     /* Flanking towers: three floors, with independent deterministic panes. */
     for (int floor = 0; floor < 3; floor++) {
         int top = 98 - floor * 15;
+        uint32_t start = (uint32_t)floor * 100u;
         for (int column = 0; column < 2; column++) {
             int cx = column == 0 ? 12 : 52;
             uint32_t seed = 101u + (uint32_t)floor * 37u + (uint32_t)column * 11u;
             bool lit = cath_window_lit(s, floor, column + 2, seed, t);
-            cath_window(c, cx, top, 7, 13, lit, seed, t);
+            int opacity = 16;
+            if (lit && !cath_base_lit(s, floor, column + 2, seed) &&
+                press_age < start + 200u) {
+                opacity = press_age < start ? 0
+                    : ease_out((int)((press_age - start) * 256u / 200u)) * 16 / 256;
+            }
+            if (start > 0u && press_age < start && press_age + 100u >= start) {
+                kso_px(c, cx, top, true);  /* anticipation glint */
+            }
+            cath_window(c, cx, top, 7, 13, lit, seed, t, opacity);
         }
     }
 
@@ -274,10 +382,15 @@ static void render_left(kso_canvas_t *c, const kso_state_t *s) {
     kso_hline(c, 4, 117, 56, true);
     kso_fill_rect(c, 22, 113, 21, 3, true);
     kso_blit_mask(c, 29, 11, 7, 7, CATH_VIGIL_STAR, true);
-    if (kso_sin32(t / 120u) > 70) {
-        kso_px(c, 32, 9, true);
-        kso_px(c, 28, 14, true);
-        kso_px(c, 36, 14, true);
+    /* SUPPORT twinkle: an eased triangle envelope through the Bayer matrix
+     * replaces the binary sparkle — the star breathes instead of blinking. */
+    for (int i = 0; i < 3; i++) {
+        uint32_t vp = (t / 100u + (uint32_t)i * 11u) % 32u;
+        int tri = vp < 16u ? (int)vp : 32 - (int)vp;
+        int spark_op = ease_in_out(tri * 16) * 16 / 256;
+        int sx = i == 0 ? 32 : (i == 1 ? 28 : 36);
+        int sy = i == 0 ? 9 : 14;
+        if (bayer_lit(sx, sy, spark_op)) kso_px(c, sx, sy, true);
     }
 
     kso_draw_text_centered(c, 32, 1, "NOCTURNE", true);
@@ -392,10 +505,13 @@ static void cath_interior_frame(kso_canvas_t *c) {
 
 static void render_right(kso_canvas_t *c, const kso_state_t *s) {
     uint32_t t = cath_clock(s);
-    int energy = cath_energy(s);
+    int energy = cath_energy(s, 0u);
+    /* Follow-through: the rays sample the surge 100 ms late and settle one
+     * frame after the rose window (the hero) does. */
+    int ray_energy = cath_energy(s, 100u);
     kso_draw_text_centered(c, 32, 1, "SANCTUM", true);
     cath_interior_frame(c);
-    cath_rays(c, t, energy);
+    cath_rays(c, t, ray_energy);
     cath_rose(c, t, energy);
 
     kso_draw_text(c, 2, 109, "FAITH", true);

@@ -10,7 +10,10 @@
  * Motion pass: a press that grows the snowman eases the new radius in
  *       over 400 ms (soft landing instead of a snap) and triggers a
  *       1-frame impact dip plus a sine-arc hop. Flakes keep constant
- *       terminal fall speed with sine sway; pines stay static anchors.
+ *       terminal fall speed with sine sway, and each flake fades in at the
+ *       top and dissolves through the 4x4 Bayer matrix (kmo_dither_px /
+ *       kmo_fade_*_level) as it lands instead of popping at the wrap.
+ *       Pines stay static anchors.
  */
 #include "oled_canvas.h"
 #include "kso_motion.h"
@@ -54,8 +57,13 @@ static void sb_snow(kso_canvas_t *c, uint32_t now, int flakes, int floor_y) {
         int span = floor_y + 3;
         int y = -3 + (int)(age * (uint32_t)span / period);
         int x = (int)(h % 66u) - 2 + kso_sin32(now / 260u + (uint32_t)i * 7u) * 5 / 127;
-        kso_px(c, x, y, true);
-        if ((h & 4u) != 0u) kso_px(c, x + 1, y, true);
+        /* flake fades in at the top and dissolves through the Bayer matrix
+           as it lands (was a hard pop at the wrap) */
+        int lvl = age < 100u ? kmo_fade_in_level(age, 100u)
+                : age > period - 150u ? kmo_fade_out_level(age - (period - 150u), 150u)
+                : 16;
+        kmo_dither_px(c, x, y, lvl);
+        if ((h & 4u) != 0u) kmo_dither_px(c, x + 1, y, lvl);
     }
 }
 

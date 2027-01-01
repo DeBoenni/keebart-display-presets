@@ -10,6 +10,15 @@
  * Once launched, the drop timestamp and now_ms determine every effect frame;
  * the crater and smoke remain until another burst launches a replacement.
  *
+ * Motion: ease-in on the descent (gravitational anticipation: slow release,
+ * accelerating fall); ease-out on the impact ring, debris throw and smoke
+ * rise; ease-in on all fade-outs; Bayer dither for every fade. HERO: the
+ * drop — descent, impact star, expanding ring. SUPPORT: debris and the
+ * smoke column stagger 100 ms apart (500 ms cap) and outlive the flash
+ * (follow-through); bay chevrons light in a 100 ms stagger. TEXTURE:
+ * starfield twinkle and ground embers. A 3 px impact pip anticipates the
+ * landing one frame early. Beat durations are multiples of 100 ms.
+ *
  * Left:  an original finned, bullet-shaped pod with a recessed viewport slit
  *        streaks down through a hashed dither trail. Impact has a bright star,
  *        an expanding elliptical ring and ballistic debris; a jagged crater
@@ -26,15 +35,50 @@
 
 #define DP_BURST_WINDOW_MS  2000u
 #define DP_COLD_BURST_WPM     18u
-#define DP_DESCENT_MS        520u
-#define DP_FLASH_MS          150u
-#define DP_RING_MS           850u
+#define DP_DESCENT_MS        500u
+#define DP_FLASH_MS          200u
+#define DP_RING_MS           800u
 #define DP_DEBRIS_MS        1100u
 #define DP_GROUND_Y          103
 #define DP_POD_W              16
 #define DP_POD_H              30
 #define DP_POD_START_Y       (-22)
 #define DP_POD_END_Y         (DP_GROUND_Y - DP_POD_H)
+
+/* --- Motion language (docs/oled-poc/MOTION_SPEC.md) --------------------
+ * Easing helpers on the integer sine, 4x4 Bayer dither for 1-bit fades.
+ * All beat durations are multiples of 100 ms (one frame at 10 fps).
+ * -------------------------------------------------------------------- */
+
+/* 4x4 Bayer matrix: simulated opacity 0..16 on a 1-bit panel. */
+static const uint8_t BAYER4[16] = {
+     0,  8,  2, 10,
+    12,  4, 14,  6,
+     3, 11,  1,  9,
+    15,  7, 13,  5
+};
+
+/* True when pixel (x, y) lights at the given dither opacity (0..16). */
+static bool bayer_lit(int x, int y, int opacity) {
+    if (opacity <= 0) return false;
+    if (opacity >= 16) return true;
+    return BAYER4[(y & 3) * 4 + (x & 3)] < opacity;
+}
+
+/* Ease-out (decelerate into rest): t in [0, 256] -> [0, 256]. */
+static int ease_out(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    int phase = (t * 8) / 256;  /* first quarter of the sine table */
+    return (kso_sin32((uint32_t)phase) * 256) / 127;
+}
+
+/* Ease-in (accelerate away): for exits, fade-outs and gravity falls. */
+static int ease_in(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    return 256 - ease_out(256 - t);
+}
 
 /* Original 16x30 downward-pointing pod, row-major MSB-first 1bpp.
  * The side steps are fins; the narrow lower rows form the bullet nose. */
@@ -293,12 +337,13 @@ static void dp_burst_meter(kso_canvas_t *c) {
 
 /* Hashed, checker-thinned particles above the falling pod. */
 static void dp_trail(kso_canvas_t *c, int top, uint32_t age, uint32_t seed) {
+    /* Bayer-dithered density: the trail thins as the pod accelerates. */
+    int opacity = 12 - (int)(age * 10u / DP_DESCENT_MS);
     for (uint32_t i = 0u; i < 24u; i++) {
         uint8_t h = dp_hash(seed + i * 13u);
         int x = 32 + (int)(h % 5u) - 2;
         int y = top - 2 - (int)i * 3;
-        uint32_t fade = 2u + age * 5u / DP_DESCENT_MS;
-        if ((uint32_t)(h & 7u) >= fade) {
+        if (bayer_lit(x, y, opacity)) {
             kso_px(c, x, y, true);
             if ((h & 0x80u) != 0u) kso_px(c, x + 1, y - 1, true);
         }
@@ -315,18 +360,23 @@ static void dp_trail(kso_canvas_t *c, int top, uint32_t age, uint32_t seed) {
 
 static void dp_debris(kso_canvas_t *c, uint32_t age, uint32_t seed) {
     if (age >= DP_DEBRIS_MS) return;
+    /* Ease-out throw against integer gravity; the last 300 ms Bayer-fade. */
+    int opacity = 16;
+    if (age >= 800u) {
+        opacity = 16 - ease_in((int)((age - 800u) * 256u / 300u)) * 16 / 256;
+    }
     for (uint32_t i = 0u; i < 12u; i++) {
         uint8_t h = dp_hash(seed + i * 37u);
         uint32_t phase = i * 2u + (h & 7u);
         int dx = kso_sin32(phase);
         int dy = kso_sin32(phase + 8u);
         uint32_t speed = 30u + (uint32_t)(h % 30u);
-        int dist = (int)(age * speed / 1000u);
+        int dist = ease_out((int)(age * 256u / DP_DEBRIS_MS)) * (int)speed / 256;
         int gravity = (int)(age * age / 22000u);
         int x = 32 + dx * dist / 127;
         int y = DP_GROUND_Y - 3 + dy * dist / 127 + gravity;
         int size = 1 + (h >> 7);
-        if (age < 700u || ((age / 80u + i + h) & 1u) == 0u) {
+        if (bayer_lit(x, y, opacity)) {
             kso_fill_rect(c, x, y, size, size, true);
         }
     }
@@ -334,24 +384,34 @@ static void dp_debris(kso_canvas_t *c, uint32_t age, uint32_t seed) {
 
 static void dp_impact(kso_canvas_t *c, uint32_t age, uint32_t seed) {
     if (age < DP_FLASH_MS) {
-        int radius = 3 + (int)(age / 40u);
+        int radius = 3 + (int)(age / 50u);
+        int opacity = 16;
+        if (age >= 100u) {
+            /* Exit fade accelerates away through the Bayer matrix. */
+            opacity = 16 - ease_in((int)((age - 100u) * 256u / 100u)) * 16 / 256;
+        }
         kso_fill_circle(c, 32, DP_GROUND_Y - 2, radius, true);
         for (uint32_t i = 0u; i < 8u; i++) {
             uint32_t phase = i * 4u + (seed & 3u);
             int dx = kso_sin32(phase);
             int dy = kso_sin32(phase + 8u);
-            int inner = 4 + (int)(age / 50u);
+            int inner = 4 + (int)(age / 100u);
             int outer = inner + 6;
-            kso_line(c, 32 + dx * inner / 127, DP_GROUND_Y - 2 + dy * inner / 127,
-                     32 + dx * outer / 127, DP_GROUND_Y - 2 + dy * outer / 127,
-                     true);
+            int x1 = 32 + dx * outer / 127;
+            int y1 = DP_GROUND_Y - 2 + dy * outer / 127;
+            if (bayer_lit(x1, y1, opacity)) {
+                kso_line(c, 32 + dx * inner / 127, DP_GROUND_Y - 2 + dy * inner / 127,
+                         x1, y1, true);
+            }
         }
     }
 
     if (age < DP_RING_MS) {
-        int rx = 5 + (int)(age * 28u / DP_RING_MS);
-        int ry = 2 + (int)(age * 9u / DP_RING_MS);
-        dp_ring(c, 32, DP_GROUND_Y - 1, rx, ry, age / 70u);
+        /* Ease-out expansion: the shock ring decelerates as it grows. */
+        int p = ease_out((int)(age * 256u / DP_RING_MS));
+        int rx = 5 + p * 28 / 256;
+        int ry = 2 + p * 9 / 256;
+        dp_ring(c, 32, DP_GROUND_Y - 1, rx, ry, age / 100u);
     }
     dp_debris(c, age, seed);
 }
@@ -361,22 +421,27 @@ static void dp_impact(kso_canvas_t *c, uint32_t age, uint32_t seed) {
 static void dp_smoke(kso_canvas_t *c, uint32_t impact_age, uint32_t now_ms,
                      uint32_t seed) {
     for (uint32_t i = 0u; i < 8u; i++) {
-        uint32_t birth = i * 70u;
+        /* Support stagger: puffs are born 100 ms apart, capped at 500 ms. */
+        uint32_t birth = i < 5u ? i * 100u : 500u;
         uint32_t local;
         uint8_t h;
         int rise;
         int sway;
         int x;
         int y;
+        int opacity;
         if (impact_age < birth) continue;
         local = impact_age - birth;
         if (local > 1200u) local = 1200u;
         h = dp_hash(seed + i * 29u + 11u);
-        rise = (int)(local * 18u / 1200u);
+        /* Ease-out rise: the column decelerates as it climbs. */
+        rise = ease_out((int)(local * 256u / 1200u)) * 18 / 256;
         sway = kso_sin32(now_ms / 160u + i * 3u) * (2 + (int)i / 2) / 127;
         x = 32 + (int)(h % 5u) - 2 + sway;
         y = DP_GROUND_Y - 7 - (int)i * 6 - rise;
-        if (local < 500u || ((now_ms / 140u + i + (h & 1u)) & 1u) == 0u) {
+        /* Bayer fade with a density floor: the column never fully winks out. */
+        opacity = 16 - ease_in((int)(local * 256u / 1200u)) * 12 / 256;
+        if (bayer_lit(x, y, opacity)) {
             kso_px(c, x, y, true);
             if ((h & 0x80u) == 0u) kso_px(c, x + 1, y - 1, true);
         }
@@ -447,9 +512,16 @@ static void render_left(kso_canvas_t *c, const kso_state_t *s) {
     if (!dp_deployed) {
         dp_reticle(c, s->now_ms);
     } else if (age < DP_DESCENT_MS) {
-        int top = DP_POD_START_Y +
-                  (int)((uint32_t)(DP_POD_END_Y - DP_POD_START_Y) * age /
-                        DP_DESCENT_MS);
+        /* Ease-in descent: slow release, then gravity accelerates the pod
+         * (the ease-in curve is the anticipation beat). A 3 px pip on the
+         * ground anticipates the impact one frame early. */
+        int p = ease_in((int)(age * 256u / DP_DESCENT_MS));
+        int top = DP_POD_START_Y + (DP_POD_END_Y - DP_POD_START_Y) * p / 256;
+        if (age >= DP_DESCENT_MS - 100u) {
+            kso_px(c, 31, DP_GROUND_Y - 1, true);
+            kso_px(c, 32, DP_GROUND_Y - 1, true);
+            kso_px(c, 33, DP_GROUND_Y - 1, true);
+        }
         dp_trail(c, top, age, seed);
         dp_pod(c, 24, top);
     } else {
@@ -488,8 +560,10 @@ static void render_right(kso_canvas_t *c, const kso_state_t *s) {
 
     /* A small launch indicator sits above the rack while the pod is away. */
     if (dp_deployed && age < DP_DESCENT_MS) {
+        /* Support stagger: launch chevrons light 100 ms apart (400 ms cap). */
         for (int i = 0; i < 4; i++) {
             int y = 25 + i * 3;
+            if (age < (uint32_t)i * 100u) continue;
             kso_px(c, 30, y, true);
             kso_px(c, 34, y, true);
         }

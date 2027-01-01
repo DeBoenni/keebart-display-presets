@@ -11,13 +11,25 @@
  * Left:  8 x 15 grid of short arrows following the live field.
  * Right: three streamlines advected along the same field, plus a flow
  *        speed readout derived from WPM and typing recency.
+ *
+ * Motion: the field clock is quantized to 100 ms (one phase step per
+ * frame). Hero: the arrow wave (left) / the streamlines (right).
+ * Support: speed + WPM readouts. Texture: the grid itself. The arrows
+ * breathe with an ease-in-out length pulse (2 s cycle) staggered 100 ms
+ * per diagonal, capped at 500 ms — a slow wave travelling through the
+ * grid instead of robotic uniform motion. Streamlines fade in from their
+ * seed over the first 8 advection steps via Bayer dither (eased
+ * entrance). Restraint: the speed bars encode telemetry, so they keep
+ * exact heights — no overshoot on data.
  */
 #include "oled_canvas.h"
+#include "kso_motion.h"
 
-/* Curl field, integer only. t is ms; phases auto-wrap inside kso_sin32. */
+/* Curl field, integer only. t is ms; phases auto-wrap inside kso_sin32.
+ * The time term advances one phase step per 100 ms (quantized). */
 static void field(int xp, int yp, uint32_t t, int *vx, int *vy) {
-    *vx = kso_sin32((uint32_t)(yp * 3) + t / 40u);
-    *vy = kso_sin32((uint32_t)(xp * 5) + 8u + t / 40u);   /* +8 = cos */
+    *vx = kso_sin32((uint32_t)(yp * 3) + t / 100u);
+    *vy = kso_sin32((uint32_t)(xp * 5) + 8u + t / 100u);   /* +8 = cos */
 }
 
 static void draw_u32(kso_canvas_t *c, int x, int y, uint32_t v) {
@@ -32,12 +44,12 @@ static void draw_u32(kso_canvas_t *c, int x, int y, uint32_t v) {
     kso_draw_text(c, x, y, buf + i, true);
 }
 
-/* Flow speed 1..8 from WPM plus a typing-recency gust. */
+/* Flow speed 1..8 from WPM plus a typing-recency gust (500 ms steps). */
 static int flow_speed(const kso_state_t *s) {
     int spd = 1 + (int)s->wpm / 15;
     if (s->last_press_ms != 0u && s->now_ms >= s->last_press_ms) {
         uint32_t since = s->now_ms - s->last_press_ms;
-        if (since < 2000u) spd += (int)((2000u - since) / 400u);
+        if (since < 2000u) spd += (int)((2000u - since) / 500u);
     }
     if (spd > 8) spd = 8;
     return spd;
@@ -51,8 +63,14 @@ static void render_grid(kso_canvas_t *c, const kso_state_t *s) {
             int x = 4 + i * 8, y = 12 + j * 8;
             int vx, vy;
             field(x, y, t, &vx, &vy);
-            int dx = vx * 4 / 127;
-            int dy = vy * 4 / 127;
+            /* Eased breathing length (2 s cycle), staggered 100 ms per
+             * diagonal, capped at 500 ms — a wave through the grid. */
+            uint32_t cyc = (t + (uint32_t)((i + j) % 5) * 100u) % 2000u;
+            int pulse = cyc < 1000u ? kmo_ease_in_out(cyc, 1000u)
+                                    : kmo_ease_in_out(2000u - cyc, 1000u);
+            int len = 3 + pulse * 3 / 1000;              /* 3..6 px */
+            int dx = vx * len / 127;
+            int dy = vy * len / 127;
             kso_line(c, x, y, x + dx, y + dy, true);
             kso_px(c, x + dx, y + dy, true);                 /* head nub */
             kso_px(c, x + dx + (dy >= 0 ? 1 : -1), y + dy, true);
@@ -66,7 +84,8 @@ static void render_streams(kso_canvas_t *c, const kso_state_t *s) {
 
     kso_draw_text_centered(c, 32, 2, "FLOW", true);
 
-    /* three streamlines advected along the field, 1/8 px fixed point */
+    /* three streamlines advected along the field, 1/8 px fixed point;
+     * the first 8 steps fade in from the seed via Bayer dither. */
     for (int k = 0; k < 3; k++) {
         int x = seeds[k][0] * 8, y = seeds[k][1] * 8;
         for (int st = 0; st < 64; st++) {
@@ -74,7 +93,11 @@ static void render_streams(kso_canvas_t *c, const kso_state_t *s) {
             field(x >> 3, y >> 3, t, &vx, &vy);
             int nx = x + vx * 8 / 127;
             int ny = y + vy * 8 / 127;
-            kso_line(c, x >> 3, y >> 3, nx >> 3, ny >> 3, true);
+            if (st < 8) {
+                kmo_line_d(c, x >> 3, y >> 3, nx >> 3, ny >> 3, 4 + st * 12 / 8);
+            } else {
+                kso_line(c, x >> 3, y >> 3, nx >> 3, ny >> 3, true);
+            }
             x = nx;
             y = ny;
         }

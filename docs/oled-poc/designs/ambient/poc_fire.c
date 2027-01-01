@@ -4,8 +4,8 @@
  *
  * Classic doom-fire heat spread: a 32x48 grid of heat cells (2x2 px each)
  * fills the lower 96 px of the display; the top 32 px are the header.
- * Always-on: the grid only ever advances from now_ms — at most 8 passes of
- * 33 ms per render — and a back-jump or a gap over 2 s reseeds the grid
+ * Always-on: the grid only ever advances from now_ms — at most 4 passes of
+ * 100 ms per render — and a back-jump or a gap over 2 s reseeds the grid
  * from a now_ms hash, so the same now_ms always renders the same frame.
  *
  * Each pass, every cell becomes the average of the three cells below it
@@ -15,13 +15,24 @@
  *
  * Left:  "FIRE" title + layer name above the firebox.
  * Right: "WPM" + big 2x digits whose value feeds the flame height.
+ *
+ * Motion: (docs/oled-poc/MOTION_SPEC.md, "Premium Minimal")
+ *   Easing: the press flare stokes the ember line with an ease_out decay
+ *     (fast attack, gentle 700ms tail); press sparks rise on ease_out.
+ *   Layers: HERO = the flame body + press flare; SUPPORT = three press
+ *     sparks that leave the flame 100ms apart (stagger) and Bayer-fade as
+ *     they rise — the follow-through trailing the flare; TEXTURE = the
+ *     Bayer-dithered flame edge (pre-existing, kept).
+ *   Timing: simulation step quantized 33->100ms (one pass per frame at
+ *     10fps), catch-up cap 400ms, reseed gap 2000ms, flare 700ms, spark
+ *     life 600ms — all multiples of 100ms.
  */
 #include "oled_canvas.h"
 
 #define FIRE_COLS 32
 #define FIRE_ROWS 48
-#define FIRE_STEP_MS 33u      /* one propagation pass per 33 ms of now_ms */
-#define FIRE_MAX_PASSES 8u     /* catch-up cap per render */
+#define FIRE_STEP_MS 100u     /* one propagation pass per 100 ms of now_ms */
+#define FIRE_MAX_PASSES 4u     /* catch-up cap per render (400 ms) */
 #define FIRE_RESEED_MS 2000u   /* bigger gap (or any back-jump) => reseed */
 #define FIRE_TOP_PX 32         /* firebox starts right below the header */
 #define FIRE_SOLID 14          /* heat above this is always lit */
@@ -35,6 +46,24 @@ static const uint8_t FIRE_BAYER[16] = {
     0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5
 };
 
+/* Ordered-dither test: pixel (x,y) lights when its threshold < level (0..16). */
+static inline bool bayer_on(int x, int y, int level) {
+    if (level <= 0) return false;
+    if (level >= 16) return true;
+    return FIRE_BAYER[((y & 3) << 2) + (x & 3)] < (uint8_t)level;
+}
+
+/* Ease-out (decelerate into rest): t in [0,256] -> [0,256]. */
+static inline int ease_out(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    return (kso_sin32((uint32_t)((t * 8) / 256)) * 256) / 127;
+}
+
+/* Ease-in (accelerate away): t in [0,256] -> [0,256]. */
+
+/* Ease-in-out (symmetric): t in [0,256] -> [0,256]. */
+
 /* Deterministic integer hash. */
 static uint32_t fire_hash(uint32_t a, uint32_t b, uint32_t c) {
     uint32_t n = a * 2654435761u + b * 40503u + c * 9747u + 0x9e3779b9u;
@@ -44,15 +73,26 @@ static uint32_t fire_hash(uint32_t a, uint32_t b, uint32_t c) {
     return n;
 }
 
-/* Live ember temperature of column x: 30 + 0..(19 + wpm/4). */
-static uint32_t fire_ig(const kso_state_t *s, int x, uint32_t t60) {
-    return 30u + fire_hash((uint32_t)x, t60, 0x5bu) % (20u + (uint32_t)s->wpm / 4u);
+/* Press flare: recent keypresses stoke the ember line with an ease_out
+ * decay (fast attack, gentle 700ms tail). */
+static uint32_t fire_stoke(const kso_state_t *s) {
+    if (s->last_press_ms == 0u || s->now_ms < s->last_press_ms) return 0u;
+    uint32_t idle = s->now_ms - s->last_press_ms;
+    if (idle >= 700u) return 0u;
+    int p = (int)(idle * 256u / 700u);
+    return (uint32_t)(10 * (256 - ease_out(p)) / 256);   /* 10 -> 0 eased */
+}
+
+/* Live ember temperature of column x: 30 + flare + 0..(19 + wpm/4). */
+static uint32_t fire_ig(const kso_state_t *s, int x, uint32_t tk) {
+    return 30u + fire_stoke(s)
+         + fire_hash((uint32_t)x, tk, 0x5bu) % (20u + (uint32_t)s->wpm / 4u);
 }
 
 /* One propagation pass: refresh the embers, then heat rises one row. */
-static void fire_pass(const kso_state_t *s, uint32_t t60, uint32_t step) {
+static void fire_pass(const kso_state_t *s, uint32_t tk, uint32_t step) {
     for (int x = 0; x < FIRE_COLS; x++)
-        fire_heat[FIRE_ROWS - 1][x] = (uint8_t)fire_ig(s, x, t60);
+        fire_heat[FIRE_ROWS - 1][x] = (uint8_t)fire_ig(s, x, tk);
     for (int y = 0; y < FIRE_ROWS - 1; y++) {
         for (int x = 0; x < FIRE_COLS; x++) {
             int xl = x > 0 ? x - 1 : 0;
@@ -69,17 +109,17 @@ static void fire_pass(const kso_state_t *s, uint32_t t60, uint32_t step) {
 /* Rebuild a plausible fire from now_ms alone (first frame, back-jump, or a
  * 2 s+ gap): steady-state ramp + hash flicker + a slow traveling swell. */
 static void fire_reseed(const kso_state_t *s, uint32_t now_ms) {
-    uint32_t t60 = now_ms / 60u;
+    uint32_t tk = now_ms / 100u;
     uint32_t tick = now_ms / FIRE_STEP_MS;
     uint8_t ig[FIRE_COLS];
     int wide[FIRE_COLS];
-    for (int x = 0; x < FIRE_COLS; x++) ig[x] = (uint8_t)fire_ig(s, x, t60);
+    for (int x = 0; x < FIRE_COLS; x++) ig[x] = (uint8_t)fire_ig(s, x, tk);
     for (int x = 0; x < FIRE_COLS; x++) {
         int sum = 0, n = 0;
         for (int d = -2; d <= 2; d++) {
             if (x + d >= 0 && x + d < FIRE_COLS) { sum += ig[x + d]; n++; }
         }
-        wide[x] = sum / n + (kso_sin32(now_ms / 140u + (uint32_t)x * 3u) * 4) / 127;
+        wide[x] = sum / n + (kso_sin32(now_ms / 100u + (uint32_t)x * 3u) * 4) / 127;
     }
     for (int y = 0; y < FIRE_ROWS - 1; y++) {
         int rise = (FIRE_ROWS - 1 - y) * 11 / 5; /* ~2.2 heat lost per row */
@@ -101,7 +141,7 @@ static void fire_sim(const kso_state_t *s, uint32_t now_ms) {
     if (passes > FIRE_MAX_PASSES) passes = FIRE_MAX_PASSES;
     for (uint32_t i = 0; i < passes; i++) {
         fire_last_step += FIRE_STEP_MS;
-        fire_pass(s, now_ms / 60u, fire_last_step / FIRE_STEP_MS);
+        fire_pass(s, now_ms / 100u, fire_last_step / FIRE_STEP_MS);
     }
 }
 
@@ -120,6 +160,26 @@ static void fire_draw(kso_canvas_t *c) {
                 }
             }
         }
+    }
+}
+
+/* Press sparks (SUPPORT): three sparks leave the upper firebox 100ms apart
+ * after a keypress, rise on an ease_out curve with a sine wobble and
+ * Bayer-fade out — the follow-through that trails the flare. Pure function
+ * of now_ms, no extra state. */
+static void fire_sparks(kso_canvas_t *c, const kso_state_t *s) {
+    if (s->last_press_ms == 0u || s->now_ms < s->last_press_ms) return;
+    uint32_t since = s->now_ms - s->last_press_ms;
+    for (int i = 0; i < 3; i++) {
+        uint32_t t0 = (uint32_t)i * 100u;                 /* 100ms stagger */
+        if (since < t0 || since >= t0 + 600u) continue;
+        uint32_t local = since - t0;
+        int p = (int)(local * 256u / 600u);
+        int e = ease_out(p);
+        int x = 20 + i * 12 + kso_sin32(local / 100u + (uint32_t)i * 7u) * 3 / 127;
+        int y = FIRE_TOP_PX + 40 - 24 * e / 256;
+        int level = 16 - (int)(local * 16u / 600u);
+        if (bayer_on(x, y, level)) kso_px(c, x, y, true);
     }
 }
 
@@ -161,6 +221,7 @@ void kso_preset_render(kso_canvas_t *c, const kso_state_t *s) {
     kso_clear(c);
     fire_sim(s, s->now_ms);
     fire_draw(c);
+    fire_sparks(c, s);
     if (s->is_left) render_left(c, s);
     else render_right(c, s);
 }

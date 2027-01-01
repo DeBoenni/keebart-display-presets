@@ -13,8 +13,44 @@
  *        bottom hit line, newest-press flash, and a five-notch timing rail.
  * Right: circular timing dial with a tempo arc and early/late error needle,
  *        five streak pips, last_key hit token, WPM, and a cadence trace.
+ *
+ * Motion: easing family = ease-in (gravity) for the falling marker and notes,
+ *         ease-out for the hit flash and streak-pip settles. HERO = marker
+ *         sweep + hit flash; SUPPORT = error needle and streak pips
+ *         (staggered 100 ms per pip, capped at 500 ms); TEXTURE = cadence
+ *         trace and orbiting tempo arc (continuous loops, intentionally
+ *         linear). Anticipation: gate brackets pull in 1 px during the
+ *         100 ms before impact. Follow-through: the flash fades through 4x4
+ *         Bayer dither over 500 ms and the pips settle after it. All
+ *         durations are multiples of 100 ms.
  */
 #include "oled_canvas.h"
+
+/* --- Motion language (docs/oled-poc/MOTION_SPEC.md) -----------------------
+ * Ease-in (accelerating fall, like gravity) drives the marker and notes;
+ * ease-out drives the hit flash and streak-pip settles. Fades use 4x4 Bayer
+ * ordered dithering. All durations are multiples of 100 ms.
+ */
+static int ease_out(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    return (kso_sin32((uint32_t)((t * 8) / 256)) * 256) / 127;
+}
+
+static int ease_in(int t) {
+    return 256 - ease_out(256 - t);
+}
+
+static const uint8_t BAYER4[16] = {
+     0,  8,  2, 10,
+    12,  4, 14,  6,
+     3, 11,  1,  9,
+    15,  7, 13,  5
+};
+
+static bool dither_on(int x, int y, int opacity) {
+    return BAYER4[(y & 3) * 4 + (x & 3)] < opacity;
+}
 
 #define CADENCE_HISTORY 5u
 #define CADENCE_NOTES_PER_LANE 3
@@ -319,9 +355,11 @@ static void cadence_draw_notes(kso_canvas_t *c, const kso_state_t *s,
             uint32_t h = cadence_hash8(seed);
             uint32_t offset = (h * period) >> 8;
             uint32_t note_phase = (phase + offset) % period;
+            /* Ease-in fall: notes accelerate into the hit line like gravity
+             * instead of descending at constant speed. */
+            int fall = ease_in((int)(note_phase * 256u / period));
             int y = CADENCE_RUNWAY_TOP +
-                    (int)(note_phase * (uint32_t)(CADENCE_HIT_Y - CADENCE_RUNWAY_TOP - 4) /
-                          period);
+                    (CADENCE_HIT_Y - CADENCE_RUNWAY_TOP - 4) * fall / 256;
             int x = center - 4 + (int)(cadence_hash8(seed + 101u) % 5u);
             kso_fill_rect(c, x, y, 7, 3, true);
             kso_px(c, x + 3, y + 3, true);
@@ -330,13 +368,21 @@ static void cadence_draw_notes(kso_canvas_t *c, const kso_state_t *s,
 }
 
 static void cadence_draw_marker(kso_canvas_t *c, uint32_t period, uint32_t phase) {
+    /* Ease-in fall: the marker accelerates into the hit line. */
+    int fall = ease_in((int)(phase * 256u / period));
     int y = CADENCE_RUNWAY_TOP +
-            (int)(phase * (uint32_t)(CADENCE_HIT_Y - CADENCE_RUNWAY_TOP) / period);
+            (CADENCE_HIT_Y - CADENCE_RUNWAY_TOP) * fall / 256;
     kso_hline(c, 5, y, 54, true);
     kso_px(c, 3, y, true);
     kso_px(c, 60, y, true);
     kso_px(c, 62, y - 1, true);
     kso_px(c, 62, y + 1, true);
+    /* Anticipation: in the 100 ms before impact the gate brackets pull in
+     * 1 px, a counter-move that telegraphs the hit. */
+    if (phase + 100u > period) {
+        kso_px(c, 4, CADENCE_HIT_Y - 1, true);
+        kso_px(c, 59, CADENCE_HIT_Y - 1, true);
+    }
 }
 
 static void cadence_draw_flash(kso_canvas_t *c, const kso_state_t *s) {
@@ -345,16 +391,24 @@ static void cadence_draw_flash(kso_canvas_t *c, const kso_state_t *s) {
 
     int lane = (int)((cadence_key_hash(s->last_key) ^ cadence_total(s)) & 3u);
     int cx = 10 + lane * 14;
-    if (age < 140u) {
-        kso_fill_rect(c, cx - 6, CADENCE_HIT_Y - 5, 13, 11, true);
-        kso_fill_rect(c, cx - 4, CADENCE_HIT_Y - 3, 9, 7, false);
-    } else {
-        kso_round_rect(c, cx - 6, CADENCE_HIT_Y - 5, 13, 11, 2, true);
+    /* Follow-through: solid frame with a Bayer-dithered core whose density
+     * falls over 500 ms, so the flash melts away instead of snapping off. */
+    int opacity = (int)((CADENCE_FLASH_MS - age) * 16u / CADENCE_FLASH_MS);
+    kso_round_rect(c, cx - 6, CADENCE_HIT_Y - 5, 13, 11, 2, true);
+    for (int j = -3; j <= 3; j++) {
+        for (int i = -4; i <= 4; i++) {
+            if (dither_on(cx + i, CADENCE_HIT_Y + j, opacity)) {
+                kso_px(c, cx + i, CADENCE_HIT_Y + j, true);
+            }
+        }
     }
 
-    int spark = (kso_sin32(s->now_ms / 40u) * 3) / 127;
-    kso_line(c, cx - 9, CADENCE_HIT_Y + spark, cx - 7, CADENCE_HIT_Y + spark, true);
-    kso_line(c, cx + 7, CADENCE_HIT_Y - spark, cx + 9, CADENCE_HIT_Y - spark, true);
+    /* Side sparks settle 100 ms before the core has fully faded. */
+    if (age + 100u < CADENCE_FLASH_MS) {
+        int spark = (kso_sin32(s->now_ms / 40u) * 3) / 127;
+        kso_line(c, cx - 9, CADENCE_HIT_Y + spark, cx - 7, CADENCE_HIT_Y + spark, true);
+        kso_line(c, cx + 7, CADENCE_HIT_Y - spark, cx + 9, CADENCE_HIT_Y - spark, true);
+    }
 }
 
 /* Newest notch occupies the rightmost slot; early caps sit above the rail,
@@ -429,10 +483,18 @@ static void render_right(kso_canvas_t *c, const kso_state_t *s) {
 
     kso_draw_text_centered(c, 32, 84, "STREAK", true);
     uint8_t streak = cadence_visible_streak(s);
+    uint32_t page = cadence_press_age(s);
     for (int i = 0; i < 5; i++) {
         int x = 6 + i * 11;
         kso_rect(c, x, 94, 8, 6, true);
-        if (i < (int)streak) kso_fill_rect(c, x + 1, 95, 6, 4, true);
+        /* Stagger + follow-through: each pip settles 100 ms after the
+         * previous one, rippling out behind the hit flash (cap 500 ms). */
+        if (i < (int)streak && page != CADENCE_NO_AGE &&
+            page >= (uint32_t)(i + 1) * 100u) {
+            int grow = ease_out((int)((page - (uint32_t)(i + 1) * 100u) * 256u / 200u));
+            int fw = 6 * grow / 256;
+            if (fw > 0) kso_fill_rect(c, x + 1 + (6 - fw) / 2, 95, fw, 4, true);
+        }
     }
 
     const char *key = s->last_key[0] ? s->last_key : "-";

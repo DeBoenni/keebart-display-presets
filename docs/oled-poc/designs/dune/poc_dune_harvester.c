@@ -14,8 +14,62 @@
  * Right: a top-down helical auger feeds three collection bins. Left, total and
  *        right press counters fill separate batch bins; the crew layer name,
  *        exact WPM readout and throughput bar report the typing workload.
+ *
+ * Motion: ease-out family. HERO: the intake surge — a fresh press eases the
+ * energy up over 200 ms (ease_out) and releases over 300 ms (ease_in), and
+ * the whole harvester dips 1 px for one 100 ms frame first (anticipation).
+ * SUPPORT: spice motes rise on eased (ease_out) arcing paths into the
+ * hopper; drum, cutter, track and auger scroll at 100 ms-quantized rates;
+ * the YIELD pips re-light left-to-right on a 100 ms stagger (two pips per
+ * frame, 300 ms total, under the 500 ms cap) through the Bayer dither.
+ * FOLLOW-THROUGH: the exhaust puffs one 100 ms frame after the press dip,
+ * then the extra mote rises and fades on ease_in; the drum, cutter and
+ * tracks keep settling on the eased energy release after the surge peaks.
+ * TEXTURE: spice glints twinkle through a 4x4 Bayer dither; the dune ridges
+ * hold still as the anchor. All durations are multiples of 100 ms; exactly
+ * one hero per frame.
  */
 #include "oled_canvas.h"
+
+/* --- Motion helpers (docs/oled-poc/MOTION_SPEC.md) --- */
+
+/* 4x4 Bayer ordered-dither matrix; pixel painted if threshold < level. */
+static const uint8_t BAYER4[16] = {
+     0,  8,  2, 10,
+    12,  4, 14,  6,
+     3, 11,  1,  9,
+    15,  7, 13,  5
+};
+
+/* Ordered-dither pixel: level 0..16 simulates opacity on the 1-bit panel. */
+static inline void dither_px(kso_canvas_t *c, int x, int y, int level, bool on) {
+    if (level <= 0) return;
+    if (level >= 16 ||
+        BAYER4[((unsigned)y & 3u) * 4u + ((unsigned)x & 3u)] < (uint8_t)level)
+        kso_px(c, x, y, on);
+}
+
+/* t in [0,256] -> [0,256]: fast start, gentle settle (enters/landings). */
+static inline int ease_out(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    return (kso_sin32((uint32_t)((t * 8) / 256)) * 256) / 127;
+}
+
+/* t in [0,256] -> [0,256]: gentle start, fast end (exits). */
+static inline int ease_in(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    return 256 - ease_out(256 - t);
+}
+
+/* t in [0,256] -> [0,256]: symmetric S-curve (moves/repositions). */
+
+/* Elapsed time as 0..256 progress over a 100 ms-quantized duration. */
+static inline int progress256(uint32_t elapsed_ms, uint32_t duration_ms) {
+    if (duration_ms == 0u || elapsed_ms >= duration_ms) return 256;
+    return (int)(elapsed_ms * 256u / duration_ms);
+}
 
 /* Original 5x5 spice glint, 3x3 mote and 5x11 surveyor, row-major MSB-first. */
 static const uint8_t DH_GLINT[5] = {
@@ -42,17 +96,28 @@ static bool dh_recent_press(const kso_state_t *s) {
     return s->last_press_ms != 0u && s->now_ms - s->last_press_ms < 1400u;
 }
 
-/* Typing energy is 0..6: WPM supplies sustained speed, a recent press a boost. */
+/* Typing energy is 0..6: WPM supplies sustained speed, a recent press a
+ * boost. HERO: the press boost eases in over 200 ms (ease_out) and releases
+ * over 300 ms (ease_in) instead of a binary +3 jump. */
 static int dh_energy(const kso_state_t *s) {
     int energy = (int)(s->wpm / 18u);
     if (energy > 3) energy = 3;
-    if (dh_recent_press(s)) energy += 3;
+    if (s->last_press_ms != 0u) {
+        uint32_t age = s->now_ms - s->last_press_ms;
+        if (age < 1400u) {
+            int boost = ease_out(progress256(age < 200u ? age : 200u, 200u)) * 3 / 256;
+            if (age > 1100u)
+                boost = boost * (256 - ease_in(progress256(age - 1100u, 300u))) / 256;
+            energy += boost;
+        }
+    }
     if (energy > 6) energy = 6;
     return energy;
 }
 
+/* Quantized to 100 ms frames: 400/300/200/100 ms by energy band. */
 static uint32_t dh_drum_phase(const kso_state_t *s) {
-    uint32_t rate = 240u - (uint32_t)dh_energy(s) * 24u;
+    uint32_t rate = 400u - (uint32_t)(dh_energy(s) / 2) * 100u;
     return s->now_ms / rate;
 }
 
@@ -102,15 +167,26 @@ static void dh_dunes(kso_canvas_t *c, const kso_state_t *s, int energy) {
         if ((x & 1) == 0) kso_px(c, x, near_y + 1, true);
     }
 
-    /* Hash-placed spice twinkles; higher energy reveals a richer yield. */
+    /* Hash-placed spice twinkles; higher energy reveals a richer yield.
+     * TEXTURE: each glint fades through the Bayer dither on a quantized
+     * sine instead of switching binary on/off. */
     for (int i = 0; i < 4 + energy; i++) {
         uint32_t h = dh_hash((uint32_t)i * 2654435761u + 97u);
         int x = (int)(h % 59u);
         int y = 98 + (int)((h >> 8) % 11u);
-        uint32_t phase = s->now_ms / 220u + (uint32_t)i * 5u;
-        if (kso_sin32(phase) > -96) {
-            if ((i & 1) == 0) kso_blit_mask(c, x, y, 5, 5, DH_GLINT, true);
-            else kso_blit_mask(c, x, y, 3, 3, DH_MOTE, true);
+        uint32_t phase = s->now_ms / 200u + (uint32_t)i * 5u;
+        int level = (kso_sin32(phase) + 127) * 16 / 254;
+        if (level <= 0) continue;
+        if ((i & 1) == 0) {
+            for (int j = 0; j < 5; j++)
+                for (int k = 0; k < 5; k++)
+                    if (DH_GLINT[j] & (uint8_t)(0x80u >> k))
+                        dither_px(c, x + k, y + j, level, true);
+        } else {
+            for (int j = 0; j < 3; j++)
+                for (int k = 0; k < 3; k++)
+                    if (DH_MOTE[j] & (uint8_t)(0x80u >> k))
+                        dither_px(c, x + k, y + j, level, true);
         }
     }
 }
@@ -129,7 +205,7 @@ static void dh_furrow(kso_canvas_t *c) {
 static void dh_harvester(kso_canvas_t *c, const kso_state_t *s,
                          int ox, int oy, int energy) {
     uint32_t phase = dh_drum_phase(s);
-    uint32_t track_rate = 180u - (uint32_t)energy * 18u;
+    uint32_t track_rate = 400u - (uint32_t)(energy / 2) * 100u;
     uint32_t track = (s->now_ms / track_rate) % 4u;
 
     /* Open track belt, three hubs and scrolling dots on both belt runs. */
@@ -152,11 +228,22 @@ static void dh_harvester(kso_canvas_t *c, const kso_state_t *s,
     kso_hline(c, ox + 8, oy - 7, 4, false);
     kso_hline(c, ox + 8, oy + 2, 4, false);
     for (int i = 0; i < 3; i++) {
-        uint32_t age = (s->now_ms / 180u + (uint32_t)i * 5u) % 10u;
-        int x = ox + 10 + kso_sin32(s->now_ms / 350u + (uint32_t)i * 7u) * 3 / 127;
+        uint32_t age = (s->now_ms / 200u + (uint32_t)i * 5u) % 10u;
+        int x = ox + 10 + kso_sin32(s->now_ms / 400u + (uint32_t)i * 7u) * 3 / 127;
         int y = oy - 17 - (int)age;
         kso_px(c, x, y, true);
         if (i == 1) kso_px(c, x + 1, y, true);
+    }
+    /* Follow-through: the exhaust puffs one frame (100 ms) after the press
+     * dip; the extra mote then rises 1 px per frame and fades on ease_in. */
+    uint32_t page = s->last_press_ms != 0u ?
+                    s->now_ms - s->last_press_ms : 1000u;
+    if (page >= 100u && page < 500u) {
+        int level = 16 - (ease_in(progress256(page - 100u, 400u)) * 16) / 256;
+        int px = ox + 10 + kso_sin32(s->now_ms / 400u + 21u) * 3 / 127;
+        int py = oy - 17 - (int)((page - 100u) / 100u);
+        dither_px(c, px, py, level, true);
+        dither_px(c, px + 1, py, level, true);
     }
 
     /* Hopper fill rises with energy; cleared ribs keep its sections readable. */
@@ -213,13 +300,17 @@ static void dh_harvester(kso_canvas_t *c, const kso_state_t *s,
     }
     kso_fill_circle(c, cutter_x, cutter_y, 2, true);
 
-    /* Spice motes follow a deterministic rising path from ground to hopper. */
-    uint32_t mote_rate = 170u - (uint32_t)energy * 18u;
+    /* Spice motes rise from ground to hopper on an eased (ease_out) arc:
+     * fast off the ground, decelerating into the hopper, with a sine
+     * perpendicular offset so the path curves instead of running straight. */
+    uint32_t mote_rate = 400u - (uint32_t)(energy / 2) * 100u;
     for (int i = 0; i < 2 + energy / 2; i++) {
         uint32_t age = (s->now_ms / mote_rate + (uint32_t)i * 7u) % 20u;
-        int x = ox + 54 - (int)(age * 38u / 20u);
-        int y = oy + 54 - (int)(age * 43u / 20u);
+        int t = ease_out((int)(age * 256u / 20u));
+        int x = ox + 54 - t * 38 / 256;
+        int y = oy + 54 - t * 43 / 256;
         x += kso_sin32(age + (uint32_t)i * 3u) * 2 / 127;
+        y += kso_sin32(age * 2u + (uint32_t)i * 5u) * 3 / 127; /* arc */
         kso_px(c, x, y, true);
         if ((age & 3u) == 0u) kso_blit_mask(c, x - 1, y - 1, 3, 3, DH_MOTE, true);
     }
@@ -227,8 +318,11 @@ static void dh_harvester(kso_canvas_t *c, const kso_state_t *s,
 
 static void render_left(kso_canvas_t *c, const kso_state_t *s) {
     int energy = dh_energy(s);
+    uint32_t age = s->last_press_ms != 0u ?
+                   s->now_ms - s->last_press_ms : 1000u;
     int ox = 7 + kso_sin32(s->now_ms / 1100u) / 127;
-    int oy = 53 + kso_sin32(s->now_ms / 620u + 3u) * 2 / 127;
+    int oy = 53 + kso_sin32(s->now_ms / 600u + 3u) * 2 / 127;
+    if (age < 100u) oy += 1; /* anticipation: 1-frame dip before the surge */
 
     kso_draw_text_centered(c, 32, 2, "SPICE", true);
     kso_draw_text_centered(c, 32, 11, "HARVESTER", true);
@@ -243,10 +337,22 @@ static void render_left(kso_canvas_t *c, const kso_state_t *s) {
     kso_hline(c, 0, 108, 6, true);
 
     kso_draw_text(c, 2, 120, "YIELD", true);
+    /* SUPPORT stagger: lit pips re-light left-to-right on a 100 ms stagger
+     * (two pips per frame, 300 ms total — under the 500 ms cap), each
+     * fading in through the Bayer dither after a press. */
     for (int i = 0; i < 6; i++) {
         int x = 38 + i * 4;
         kso_rect(c, x, 121, 3, 5, true);
-        if (i < energy) kso_fill_rect(c, x + 1, 122, 1, 3, true);
+        if (i < energy) {
+            uint32_t done = (uint32_t)(i / 2) * 100u + 100u;
+            int level = 16;
+            if (age < done) {
+                level = (ease_out(progress256(age, done)) * 16) / 256;
+            }
+            for (int yy = 0; yy < 3; yy++) {
+                dither_px(c, x + 1, 122 + yy, level, true);
+            }
+        }
     }
 }
 
@@ -272,7 +378,7 @@ static void dh_auger(kso_canvas_t *c, const kso_state_t *s, int energy) {
     }
 
     /* More typing means more glints and a faster pass through the auger. */
-    uint32_t glint_rate = 100u - (uint32_t)energy * 10u;
+    uint32_t glint_rate = 300u - (uint32_t)(energy / 3) * 100u;
     for (int i = 0; i < 2 + energy / 2; i++) {
         int x = 5 + (int)((s->now_ms / glint_rate + (uint32_t)i * 11u) % 54u);
         int y = 40 + kso_sin32(phase + (uint32_t)i * 7u) * 9 / 127;

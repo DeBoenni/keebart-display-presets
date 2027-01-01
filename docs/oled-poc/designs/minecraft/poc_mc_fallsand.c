@@ -15,6 +15,8 @@
  * from the spout, fast impact) and bow sideways on a half-sine arc that
  * returns to zero at landing, alternating direction per grain. The pile
  * swell, speckle and bar chart keep their ambient sine drift (restraint).
+ * Grains fade in at the spout and the landing splash dissolves through the
+ * 4x4 Bayer matrix (kmo_dither_px) instead of popping on and off.
  */
 #include "oled_canvas.h"
 #include "kso_motion.h"
@@ -135,14 +137,19 @@ static void sd_grains(kso_canvas_t *c, uint32_t now_ms) {
         uint32_t q;
         sd_grain(i, now_ms, &x, &y, &q);
         if (q < 850u) {
-            kso_px(c, x, y, true);
-            kso_px(c, x + 1, y, true);
-            kso_px(c, x, y + 1, true);
-            if ((q & 1u) == 0u) kso_px(c, x + 1, y + 1, true);
+            /* grains fade in through the Bayer matrix at the spout, then
+               stay solid through the fall */
+            int lvl = q < 100u ? (int)(q * 16u / 100u) : 16;
+            kmo_dither_px(c, x, y, lvl);
+            kmo_dither_px(c, x + 1, y, lvl);
+            kmo_dither_px(c, x, y + 1, lvl);
+            if ((q & 1u) == 0u) kmo_dither_px(c, x + 1, y + 1, lvl);
         } else if (q < 950u) {
             int top = sd_surface_y(x, now_ms);
-            kso_px(c, x, top - 1, true);
-            kso_px(c, x + 1, top - 1, true);
+            /* landing splash dissolves through the Bayer matrix */
+            int lvl = (int)((950u - q) * 16u / 100u);
+            kmo_dither_px(c, x, top - 1, lvl);
+            kmo_dither_px(c, x + 1, top - 1, lvl);
         }
     }
 }

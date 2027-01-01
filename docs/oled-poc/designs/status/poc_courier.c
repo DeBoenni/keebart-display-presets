@@ -15,11 +15,28 @@
  * Right: the reverse conveyor descends toward the left-edge port. Incoming
  *        packets unfold column-by-column into a 2x-scaled 5x7 font glyph
  *        above eight deterministic delivered-packet pips.
+ *
+ * Motion: ease-in-out for the packet travel (a move that stays on screen),
+ *         ease-out for every entrance; linear only inside the ambient signal
+ *         dots (continuous loops, per spec).
+ *         Hero:    the packet — each launch takes a 100 ms anticipation
+ *                  hold-back 2 px behind the start, then travels 2400 ms on
+ *                  an ease-in-out curve along an arc (perpendicular sine
+ *                  offset, 2 px), Bayer-fading in over its first 200 ms.
+ *         Support: the decode — after a 100 ms docked hold (follow-through
+ *                  beat), the glyph unfolds column-by-column on an ease-out
+ *                  over 600 ms; the newest delivered pip pops 100 ms after
+ *                  the decode completes.
+ *         Texture: the sine signal dots beside the track (slow ambient loop).
+ *         All durations are multiples of 100 ms.
  */
 #include "oled_canvas.h"
 
-#define COURIER_TRAVEL_MS  2400u
+#define COURIER_ANTIC_MS   100u    /* anticipation hold-back */
+#define COURIER_TRAVEL_MS  2500u   /* 100 ms antic + 2400 ms eased move */
+#define COURIER_DOCK_MS    100u    /* docked hold before decoding */
 #define COURIER_DECODE_MS  600u
+#define COURIER_POP_MS     200u    /* delivered-pip pop after decode */
 #define COURIER_ACTIVE_MS  10000u
 #define COURIER_SLEEP_MS   60000u
 
@@ -33,6 +50,37 @@
 #define COURIER_RIGHT_X    4
 #define COURIER_RIGHT_TOP  62
 #define COURIER_RIGHT_BOT  108
+
+/* 4x4 Bayer matrix for 1-bit fades (MOTION_SPEC.md). */
+static const uint8_t BAYER4[16] = {
+     0,  8,  2, 10,
+    12,  4, 14,  6,
+     3, 11,  1,  9,
+    15,  7, 13,  5
+};
+
+/* Bayer-dithered pixel test for fade level 0..16 (16 = fully solid). */
+static bool fade_hit(int x, int y, int level) {
+    if (level <= 0) return false;
+    if (level >= 16) return true;
+    return BAYER4[((y & 3) << 2) + (x & 3)] < level;
+}
+
+/* t in [0,256] -> eased [0,256]: fast start, gentle settle (spec ease-out). */
+static int ease_out(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    int phase = (t * 8) / 256;
+    return (kso_sin32((uint32_t)phase) * 256) / 127;
+}
+
+/* Symmetric ease-in-out built on the half-sine. Maps [0,256] to [0,256]. */
+static int ease_in_out(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    int phase = (t * 16) / 256;
+    return 128 - (kso_sin32((uint32_t)(phase + 8)) * 128) / 127;
+}
 
 typedef struct {
     uint32_t left;
@@ -174,18 +222,31 @@ static void courier_track(kso_canvas_t *c, int base_x, int top, int bottom,
 }
 
 /* The core is always 2x2. CTRL/SHIFT/ALT/GUI add distinct left/right nubs,
- * giving all 16 modifier combinations a different silhouette. */
-static void courier_packet(kso_canvas_t *c, int x, int y, uint8_t mods) {
-    kso_fill_rect(c, x, y, 2, 2, true);
-    if ((mods & KSO_MOD_CTRL) != 0u) kso_px(c, x - 1, y, true);
-    if ((mods & KSO_MOD_SHIFT) != 0u) kso_px(c, x + 2, y, true);
-    if ((mods & KSO_MOD_ALT) != 0u) kso_px(c, x - 1, y + 1, true);
-    if ((mods & KSO_MOD_GUI) != 0u) kso_px(c, x + 2, y + 1, true);
+ * giving all 16 modifier combinations a different silhouette. level 0..16
+ * gates every pixel through the Bayer dither so the packet can fade in. */
+static void courier_packet(kso_canvas_t *c, int x, int y, uint8_t mods, int level) {
+    for (int dy = 0; dy < 2; dy++) {
+        for (int dx = 0; dx < 2; dx++) {
+            if (fade_hit(x + dx, y + dy, level)) kso_px(c, x + dx, y + dy, true);
+        }
+    }
+    if ((mods & KSO_MOD_CTRL) != 0u && fade_hit(x - 1, y, level)) {
+        kso_px(c, x - 1, y, true);
+    }
+    if ((mods & KSO_MOD_SHIFT) != 0u && fade_hit(x + 2, y, level)) {
+        kso_px(c, x + 2, y, true);
+    }
+    if ((mods & KSO_MOD_ALT) != 0u && fade_hit(x - 1, y + 1, level)) {
+        kso_px(c, x - 1, y + 1, true);
+    }
+    if ((mods & KSO_MOD_GUI) != 0u && fade_hit(x + 2, y + 1, level)) {
+        kso_px(c, x + 2, y + 1, true);
+    }
 }
 
 static void courier_signal(kso_canvas_t *c, int x, int y,
                            uint32_t clock, uint32_t phase) {
-    int dy = (kso_sin32(clock / 180u + phase) * 5) / 127;
+    int dy = (kso_sin32(clock / 200u + phase) * 5) / 127;
     kso_px(c, x, y + dy, true);
 }
 
@@ -215,6 +276,29 @@ static void courier_right_port(kso_canvas_t *c) {
     kso_line(c, 6, 117, 2, 114, true);
 }
 
+/* Hero travel: 100 ms anticipation hold-back, then an ease-in-out move along
+ * an arc (perpendicular sine offset), Bayer-fading in over the first 200 ms
+ * of the move. Returns the packet y; *out_x gets the arced lane x. */
+static int courier_travel_y(uint32_t age, int top, int bottom, bool upward,
+                            int lane_x, int *out_x, int *out_level) {
+    int travel = bottom - top;
+    int offset;
+    int arc = 0;
+    int level = 16;
+    if (age < COURIER_ANTIC_MS) {
+        offset = -2;                       /* anticipation: hold back 2 px */
+    } else {
+        uint32_t t = age - COURIER_ANTIC_MS;
+        int p = ease_in_out((int)(t * 256u / (COURIER_TRAVEL_MS - COURIER_ANTIC_MS)));
+        offset = (p * travel) / 256;
+        arc = (kso_sin32((uint32_t)((p * 16) / 256)) * 2) / 127;
+        if (t < 200u) level = (int)(t * 16u / 200u);
+    }
+    *out_x = lane_x + arc;
+    *out_level = level;
+    return upward ? bottom - offset : top + offset;
+}
+
 static void render_left(kso_canvas_t *c, const kso_state_t *s) {
     uint8_t sender = courier_sender(s);
     uint32_t clock = courier_clock(s);
@@ -234,19 +318,20 @@ static void render_left(kso_canvas_t *c, const kso_state_t *s) {
     kso_draw_text_centered(c, 20, 32, "L > R", true);
     kso_draw_text_centered(c, 20, 45, activity, true);
     kso_draw_text_centered(c, 20, 60, "PACKET", true);
-    courier_packet(c, 19, 72, s->mods);
+    courier_packet(c, 19, 72, s->mods, 16);
     courier_signal(c, 37, 52, clock, 0u);
 
     if (have_age && sender != COURIER_SENDER_NONE) {
         if (age < COURIER_TRAVEL_MS) {
-            int travel = COURIER_LEFT_BOT - COURIER_LEFT_TOP;
-            int offset = (int)(age * (uint32_t)travel / COURIER_TRAVEL_MS);
-            int y = sender == COURIER_SENDER_LEFT
-                  ? COURIER_LEFT_BOT - offset : COURIER_LEFT_TOP + offset;
-            courier_packet(c, lane_x, y, s->mods);
-        } else if (age < COURIER_TRAVEL_MS + COURIER_DECODE_MS) {
-            if (sender == COURIER_SENDER_LEFT) courier_packet(c, 60, 20, s->mods);
-            else courier_packet(c, 56, 92, s->mods);
+            int px, level;
+            int y = courier_travel_y(age, COURIER_LEFT_TOP, COURIER_LEFT_BOT,
+                                     sender == COURIER_SENDER_LEFT,
+                                     lane_x, &px, &level);
+            courier_packet(c, px, y, s->mods, level);
+        } else if (age < COURIER_TRAVEL_MS + COURIER_DOCK_MS + COURIER_DECODE_MS) {
+            /* Docked hold (100 ms follow-through beat) then the port rest. */
+            if (sender == COURIER_SENDER_LEFT) courier_packet(c, 60, 20, s->mods, 16);
+            else courier_packet(c, 56, 92, s->mods, 16);
         }
     }
 
@@ -269,29 +354,45 @@ static void render_right(kso_canvas_t *c, const kso_state_t *s) {
     courier_draw_mods(c, 12, s->mods);
     courier_brackets(c, 25, 20, 37, 35);
 
+    /* Decode: after the travel plus the 100 ms docked hold, the glyph
+     * unfolds column-by-column on an ease-out over 600 ms. */
     int reveal = 5;
     if (have_age) {
-        if (age < COURIER_TRAVEL_MS) {
+        if (age < COURIER_TRAVEL_MS + COURIER_DOCK_MS) {
             reveal = 0;
         } else {
-            uint32_t decode_age = age - COURIER_TRAVEL_MS;
+            uint32_t decode_age = age - COURIER_TRAVEL_MS - COURIER_DOCK_MS;
             if (decode_age >= COURIER_DECODE_MS) reveal = 5;
-            else reveal = (int)(decode_age * 5u / COURIER_DECODE_MS);
+            else reveal = (ease_out((int)(decode_age * 256u / COURIER_DECODE_MS)) * 5) / 256;
         }
     }
     char key = s->last_key[0] != '\0' ? s->last_key[0] : '-';
     if (reveal == 0) kso_draw_text_centered(c, 43, 27, "WAIT", true);
     else courier_glyph(c, 38, 23, key, reveal);
-    if (have_age && age >= COURIER_TRAVEL_MS && reveal < 5) {
+    if (have_age && age >= COURIER_TRAVEL_MS + COURIER_DOCK_MS &&
+        age < COURIER_TRAVEL_MS + COURIER_DOCK_MS + COURIER_DECODE_MS && reveal < 5) {
         kso_vline(c, 38 + reveal * 2, 22, 17, true);
     }
 
     kso_draw_text_centered(c, 43, 39, "DELIV", true);
+    /* Follow-through: the newest delivered pip pops 100 ms after the decode
+     * completes, growing on an ease-out over 200 ms. */
+    uint32_t cycle = COURIER_TRAVEL_MS + COURIER_DOCK_MS + COURIER_DECODE_MS;
+    bool popping = have_age && age >= cycle && age < cycle + COURIER_POP_MS;
+    uint32_t pop_age = popping ? age - cycle : 0u;
     for (int i = 0; i < 8; i++) {
         uint32_t sequence = s->left_presses - (uint32_t)i;
         bool on = (courier_hash(sequence) & 1u) != 0u;
-        if (on) kso_fill_rect(c, 27 + i * 4, 48, 2, 3, true);
-        else kso_rect(c, 27 + i * 4, 48, 2, 3, true);
+        if (i == 0 && on && popping) {
+            int p = ease_out((int)(pop_age * 256u / COURIER_POP_MS));
+            int w = (2 * p) / 256;
+            if (w < 1) w = 1;
+            kso_fill_rect(c, 27, 48, w, 3, true);
+        } else if (on) {
+            kso_fill_rect(c, 27 + i * 4, 48, 2, 3, true);
+        } else {
+            kso_rect(c, 27 + i * 4, 48, 2, 3, true);
+        }
     }
 
     courier_track(c, COURIER_RIGHT_X, COURIER_RIGHT_TOP, COURIER_RIGHT_BOT, s->layer);
@@ -300,14 +401,14 @@ static void render_right(kso_canvas_t *c, const kso_state_t *s) {
 
     if (have_age && sender != COURIER_SENDER_NONE) {
         if (age < COURIER_TRAVEL_MS) {
-            int travel = COURIER_RIGHT_BOT - COURIER_RIGHT_TOP;
-            int offset = (int)(age * (uint32_t)travel / COURIER_TRAVEL_MS);
-            int y = sender == COURIER_SENDER_RIGHT
-                  ? COURIER_RIGHT_TOP + offset : COURIER_RIGHT_BOT - offset;
-            courier_packet(c, lane_x, y, s->mods);
-        } else if (age < COURIER_TRAVEL_MS + COURIER_DECODE_MS) {
-            if (sender == COURIER_SENDER_RIGHT) courier_packet(c, 2, 112, s->mods);
-            else courier_packet(c, 56, 56, s->mods);
+            int px, level;
+            int y = courier_travel_y(age, COURIER_RIGHT_TOP, COURIER_RIGHT_BOT,
+                                     sender == COURIER_SENDER_RIGHT,
+                                     lane_x, &px, &level);
+            courier_packet(c, px, y, s->mods, level);
+        } else if (age < COURIER_TRAVEL_MS + COURIER_DOCK_MS + COURIER_DECODE_MS) {
+            if (sender == COURIER_SENDER_RIGHT) courier_packet(c, 2, 112, s->mods, 16);
+            else courier_packet(c, 56, 56, s->mods, 16);
         }
     }
 

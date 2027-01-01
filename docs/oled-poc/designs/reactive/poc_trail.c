@@ -20,8 +20,50 @@
  *
  * Pure function of now_ms / last_press_ms / wpm / press counters — reproducible
  * previews, no static state, no floats, no heap.
+ *
+ * Motion: HERO = the comet head + last-key glyph. SUPPORT = trail dots,
+ *   telemetry, energy bar. TEXTURE = the orbiting mini comet and cursor
+ *   blink (ambient loops).
+ *   Easing: the head-glyph bounce and the energy recency bonus decay on
+ *   ease-out curves (fast hit, gentle settle) instead of linear ramps.
+ *   Anticipation + follow-through: on each press the hero glyph crouches to
+ *   2x for 100 ms, overshoots to 4x for 100 ms, then settles at 3x.
+ *   Bayer dithering: the comet halo fades by density over 500 ms, tail
+ *   pixels fade along the tail, and older press dots fade by density over
+ *   their whole life instead of binary age thresholds.
+ *   Stagger: energy-bar segments react 100 ms apart (capped at 500 ms).
+ *   All durations are multiples of 100 ms.
  */
 #include "oled_canvas.h"
+
+/* ---------- motion helpers (docs/oled-poc/MOTION_SPEC.md) ---------- */
+
+/* t in [0,256] -> [0,256]. Quarter-sine decelerate, linearly interpolated
+ * between kso_sin32 table entries for full 256-step resolution. */
+static int ease_out(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    uint32_t ph = (uint32_t)t / 32u;
+    uint32_t frac = (uint32_t)t % 32u;
+    int a = kso_sin32(ph);
+    int b = kso_sin32(ph + 1u);
+    int s = a + ((b - a) * (int)frac) / 32;
+    return (s * 256) / 127;
+}
+
+/* 4x4 Bayer ordered dither: simulates opacity levels 0..16 on a 1-bit panel. */
+static const uint8_t BAYER4[16] = {
+     0,  8,  2, 10,
+    12,  4, 14,  6,
+     3, 11,  1,  9,
+    15,  7, 13,  5
+};
+
+static bool dither_on(int x, int y, int level) {
+    if (level <= 0) return false;
+    if (level >= 16) return true;
+    return (int)BAYER4[((unsigned)y & 3u) * 4u + ((unsigned)x & 3u)] < level;
+}
 
 #define TRAIL_N    14       /* max presses shown in the trail */
 #define TRAIL_LIFE 2400u    /* ms a press stays visible */
@@ -49,11 +91,15 @@ static uint32_t press_interval(const kso_state_t *s) {
     return iv;
 }
 
-/* typing energy 0..10: wpm plus a recency bonus that decays while idle */
-static int energy_of(const kso_state_t *s) {
+/* typing energy 0..10: wpm plus a recency bonus that decays while idle.
+ * `delay_ms` staggers the reaction (used per bar segment, 100 ms steps). */
+static int energy_of(const kso_state_t *s, uint32_t delay_ms) {
     int e = (int)s->wpm / 12;
     uint32_t since = since_press(s);
-    if (since < 3000u) e += (int)((3000u - since) / 500u);   /* +0..6 */
+    if (since != 0xFFFFFFFFu && since >= delay_ms) {
+        uint32_t t = since - delay_ms;
+        if (t < 3000u) e += (int)((3000u - t) / 500u);   /* +0..6 */
+    }
     if (e > 10) e = 10;
     return e;
 }
@@ -70,12 +116,27 @@ static void draw_u32(kso_canvas_t *c, int x, int y, uint32_t v) {
     kso_draw_text(c, x, y, buf + i, true);
 }
 
-/* 10-segment energy bar. */
+/* 10-segment energy bar. Segments react with a 100 ms stagger each (capped
+ * at 500 ms) so the bar fills as a wave; the frontier segment is
+ * Bayer-softened for a soft leading edge. */
 static void energy_bar(kso_canvas_t *c, const kso_state_t *s, int y) {
-    int e = energy_of(s);
     for (int i = 0; i < 10; i++) {
-        if (i < e) kso_fill_rect(c, 2 + i * 6, y, 5, 5, true);
-        else kso_rect(c, 2 + i * 6, y, 5, 5, true);
+        uint32_t delay = (uint32_t)(i < 5 ? i : 5) * 100u;
+        int e = energy_of(s, delay);
+        if (i < e) {
+            kso_fill_rect(c, 2 + i * 6, y, 5, 5, true);
+        } else {
+            kso_rect(c, 2 + i * 6, y, 5, 5, true);
+            if (i == e) {
+                for (int j = 0; j < 5; j++) {
+                    for (int k = 0; k < 5; k++) {
+                        if (dither_on(2 + i * 6 + k, y + j, 8)) {
+                            kso_px(c, 2 + i * 6 + k, y + j, true);
+                        }
+                    }
+                }
+            }
+        }
     }
     kso_hline(c, 2, y + 6, 60, true);
 }
@@ -103,28 +164,53 @@ static void trail_field(kso_canvas_t *c, const kso_state_t *s, int y0, int y1) {
         int x, y;
         press_pos(idx, y0, y1, &x, &y);
         if (i == 0) {
-            /* comet head: brighter and bigger while fresh */
-            kso_fill_circle(c, x, y, age < 500u ? 2 : 1, true);
-            /* tail: 3 fading pixels back along the motion vector */
+            /* comet head: solid core + Bayer-dithered halo fading over
+             * 500 ms (density fade, not a binary radius step) */
+            kso_fill_circle(c, x, y, 1, true);
+            if (age < 500u) {
+                int level = 16 - (int)(age * 16u / 500u);
+                for (int dy = -2; dy <= 2; dy++) {
+                    for (int dx = -2; dx <= 2; dx++) {
+                        int d2 = dx * dx + dy * dy;
+                        if (d2 <= 4 && d2 > 1 && dither_on(x + dx, y + dy, level)) {
+                            kso_px(c, x + dx, y + dy, true);
+                        }
+                    }
+                }
+            }
+            /* tail: 3 pixels back along the motion vector, fading by Bayer
+             * density along the tail (follow-through) */
             if (age < 1200u) {
                 int px, py;
                 press_pos(idx + 1u, y0, y1, &px, &py);
                 int dx = x - px, dy = y - py;
                 for (int j = 1; j <= 3; j++) {
-                    kso_px(c, x - dx * j / 4, y - dy * j / 4, true);
+                    int level = 14 - j * 4;      /* 10, 6, 2 */
+                    int tx = x - dx * j / 4, ty = y - dy * j / 4;
+                    if (dither_on(tx, ty, level)) kso_px(c, tx, ty, true);
                 }
             }
-            /* bouncing last-key glyph on the head; bounce decays with age */
-            int amp = age < 600u ? (int)((600u - age) / 100u) : 0;   /* 0..6 */
-            int bounce = (kso_sin32(s->now_ms / 60u) * amp) / 127;
+            /* bouncing last-key glyph on the head; the bounce decays on an
+             * ease-out curve (fast hit, gentle settle) over 600 ms */
+            int amp = 0;
+            if (age < 600u) {
+                amp = (256 - ease_out((int)(age * 256u / 600u))) * 6 / 256;
+            }
+            int bounce = (kso_sin32(s->now_ms / 100u) * amp) / 127;
             char ch = s->last_key[0] ? s->last_key[0] : '-';
             int gx = x - 3; if (gx < 2) gx = 2;  if (gx > 57) gx = 57;
             int gy = y - 3 + bounce; if (gy < 20) gy = 20; if (gy > 110) gy = 110;
             kso_draw_char(c, gx, gy, ch, true);
-        } else if (age < 1800u) {
-            /* older presses: fading dots */
-            kso_px(c, x, y, true);
-            if (age < 900u) { kso_px(c, x + 1, y, true); kso_px(c, x, y + 1, true); }
+        } else {
+            /* older presses: dots fading by Bayer density over their whole
+             * life (follow-through ghosts instead of binary cutoffs) */
+            int level = (int)((TRAIL_LIFE - age) * 16u / TRAIL_LIFE);
+            if (dither_on(x, y, level)) kso_px(c, x, y, true);
+            if (age < 900u) {
+                int level2 = level / 2;
+                if (dither_on(x + 1, y, level2)) kso_px(c, x + 1, y, true);
+                if (dither_on(x, y + 1, level2)) kso_px(c, x, y + 1, true);
+            }
         }
     }
 }
@@ -176,9 +262,12 @@ static void render_right(kso_canvas_t *c, const kso_state_t *s) {
     if (((s->now_ms / 100u) & 1u) != 0u) kso_fill_rect(c, 50, 2, 5, 7, true);
     kso_hline(c, 2, 12, 60, true);
 
-    /* hero last-key glyph: pops to 4x for the first 150 ms after a press */
+    /* hero last-key glyph press pop: 100 ms anticipation crouch (2x),
+     * 100 ms overshoot (4x), then settle at 3x (follow-through) */
     uint32_t since = since_press(s);
-    int scale = (since != 0xFFFFFFFFu && since < 150u) ? 4 : 3;
+    int scale = 3;
+    if (since < 100u) scale = 2;
+    else if (since < 200u) scale = 4;
     const char *key = s->last_key[0] ? s->last_key : "-";
     while (scale > 1 && (int)strlen(key) * 6 * scale - scale > 62) scale--;
     draw_text_scaled(c, 32, 58, key, scale);

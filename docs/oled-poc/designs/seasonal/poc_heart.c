@@ -3,32 +3,112 @@
  * PoC 210 — "Valentine Heart" (OLED 64x128, Sofle Choc Pro).
  *
  * Balanced mode: every pixel derives from now_ms; the heartbeat rate is
- * BPM = 45 + wpm, so the scene beats slowly while idle and races while
- * typing. No persistent state, no heap, integer math only. Distinct from
- * poc_valentine.c (fixed-rate heart + ECG traces) and poc_hearts.c
- * (free-floating heart sprites): here the beat rate itself follows wpm,
- * the heart is wedge-built with a cleared notch, and the right half is
- * an arrow-pierced pair with a segmented BEATS bar.
+ * BPM = 45 + wpm (period quantized to 100 ms), so the scene beats slowly
+ * while idle and races while typing. No persistent state, no heap,
+ * integer math only. Distinct from poc_valentine.c (fixed-rate heart +
+ * ECG traces) and poc_hearts.c (free-floating heart sprites): here the
+ * beat rate itself follows wpm, the heart is wedge-built with a cleared
+ * notch, and the right half is an arrow-pierced pair with a segmented
+ * BEATS bar.
  *
  * Left:  big scanline heart pulsing on the beat, small hearts rising
  *        along the side rails, layer marquee up top, BPM tag below.
  * Right: two overlapping hearts pierced by a fletched arrow, a 2x LOVE
  *        wordmark, 8 micro hearts drifting on sine paths, and a BEATS
  *        bar that fills with wpm.
+ *
+ * Motion: decelerate family (ease_out/ease_in/ease_in_out on kso_sin32 per
+ *   MOTION_SPEC.md); every duration is a multiple of 100 ms.
+ *   HERO:    the heartbeat — each beat period is shaped as a 25% ease_in_out
+ *            anticipation dip (100->94%), a 25% ease_out expansion
+ *            (94->108%), a 25% ease_in_out settle (108->100%) and a 25%
+ *            hold, replacing the old 4-step table.
+ *   SUPPORT: keypress flutter — micro hearts stay hidden for 100 ms
+ *            (anticipation), pop up 2px on ease_out, then fade out on an
+ *            ease_in dithered ramp (follow-through); rising rail hearts
+ *            dissolve at the top via Bayer dither instead of popping.
+ *   TEXTURE: micro hearts drift on sine arcs with 100 ms phase stagger
+ *            (cap 400 ms) and Bayer-dithered wrap fades.
+ *   Anchor:  arrow, LOVE wordmark, BEATS bar and BPM digits hold still
+ *            (telemetry restraint).
  */
 #include "oled_canvas.h"
+
+/* --- Motion helpers (docs/oled-poc/MOTION_SPEC.md) --- */
+
+/* 4x4 Bayer threshold matrix for 1-bit dithered fades (level 0..16). */
+static const uint8_t BAYER4[16] = {
+     0,  8,  2, 10,
+    12,  4, 14,  6,
+     3, 11,  1,  9,
+    15,  7, 13,  5
+};
+
+/* Dithered pixel: lit when the Bayer threshold is below `level` (0..16). */
+static void dpx(kso_canvas_t *c, int x, int y, int level) {
+    if (level <= 0) return;
+    if (level >= 16) { kso_px(c, x, y, true); return; }
+    if (BAYER4[((y & 3) << 2) | (x & 3)] < level) kso_px(c, x, y, true);
+}
+
+/* Ease-out (decelerate into rest): t in [0,256] -> [0,256]. */
+static int ease_out(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    return (kso_sin32((uint32_t)((t * 8) / 256)) * 256) / 127;
+}
+
+/* Ease-in (accelerate away): mirror of ease_out. */
+static int ease_in(int t) {
+    return 256 - ease_out(256 - t);
+}
+
+/* Ease-in-out (symmetric, slow ends): t in [0,256] -> [0,256]. */
+static int ease_in_out(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    return 128 - (kso_sin32((uint32_t)(t / 16) + 8u) * 128) / 127;
+}
+
+/* Dithered sprite blit: mask pixels lit via the Bayer level (0..16). */
+static void blit_dither(kso_canvas_t *c, int x, int y, int w, int h,
+                        const uint8_t *rows, int level) {
+    int stride = (w + 7) / 8;
+    for (int j = 0; j < h; j++) {
+        for (int i = 0; i < w; i++) {
+            if (rows[j * stride + (i >> 3)] & (uint8_t)(0x80u >> (i & 7)))
+                dpx(c, x + i, y + j, level);
+        }
+    }
+}
 
 /* Heart sprites, row-major MSB-first 1bpp. */
 static const uint8_t HEART5[4] = {0x50, 0xF8, 0x70, 0x20};             /* 5x4 */
 static const uint8_t HEART7[6] = {0x6C, 0xFE, 0xFE, 0x7C, 0x38, 0x10}; /* 7x6 */
 
-/* Beat: BPM = 45 + wpm; each beat splits into quarters mapped to the
-   pulse scale steps 100 / 108 / 100 / 94 percent. */
-static int beat_pct(const kso_state_t *s) {
-    uint32_t period = 60000u / (45u + (uint32_t)s->wpm);
-    uint32_t phase = s->now_ms % period;
-    static const int8_t PCT[4] = {100, 108, 100, 94};
-    return PCT[(phase * 4u) / period];
+/* Beat period in ms, quantized to 100 ms: BPM = 45 + wpm. */
+static uint32_t beat_period(const kso_state_t *s) {
+    uint32_t bpm = 45u + (uint32_t)s->wpm;
+    uint32_t period = (60000u / bpm + 50u) / 100u * 100u;
+    if (period < 300u) period = 300u;
+    return period;
+}
+
+/* Eased heartbeat scale percent over one period: anticipation dip
+ * (100->94), ease_out expansion (94->108), ease_in_out settle (108->100),
+ * then a hold at 100 for the final quarter. */
+static int beat_scale(uint32_t now, uint32_t period) {
+    uint32_t ph = now % period;
+    uint32_t p1 = period / 4u;
+    uint32_t p2 = period / 2u;
+    uint32_t p3 = (period * 3u) / 4u;
+    if (ph < p1)
+        return 100 - (ease_in_out((int)(ph * 256u / p1)) * 6) / 256;
+    if (ph < p2)
+        return 94 + (ease_out((int)((ph - p1) * 256u / (p2 - p1))) * 14) / 256;
+    if (ph < p3)
+        return 108 - (ease_in_out((int)((ph - p2) * 256u / (p3 - p2))) * 8) / 256;
+    return 100;
 }
 
 /* Per-index pseudo-random byte, stable across frames. */
@@ -107,23 +187,43 @@ static void arrow(kso_canvas_t *c) {
 }
 
 static void render_left(kso_canvas_t *c, const kso_state_t *s) {
-    /* small hearts rising along the side rails */
-    uint32_t t = (s->now_ms / 30u) % 134u;
+    uint32_t period = beat_period(s);
+
+    /* small hearts rising along the side rails; each dissolves into the
+     * top edge on a Bayer dither instead of popping at the wrap */
     for (int i = 0; i < 6; i++) {
         uint8_t sd = hseed(i);
+        uint32_t dur = 4000u + (uint32_t)(sd % 5u) * 500u;   /* 4000..6000 ms */
+        uint32_t ph = (s->now_ms + (uint32_t)sd * 7u) % dur;
+        int prog = (int)(ph * 256u / dur);
+        int y = 128 - (prog * 134) / 256;                    /* 128..-6 */
         int x = ((i & 1) ? 54 : 2) + (int)(sd % ((i & 1) ? 2u : 3u));
-        x += (kso_sin32(s->now_ms / 400u + (uint32_t)i * 11u) * 2) / 127;
-        int y = (int)(((uint32_t)sd * 7u + 134u - t) % 134u) - 6;
-        kso_blit_mask(c, x, y, 7, 6, HEART7, true);
+        x += (kso_sin32((s->now_ms + (uint32_t)(i % 5) * 100u) / 400u +
+                        (uint32_t)i * 11u) * 2) / 127;
+        int level = 16;
+        if (y < 20) level = (y + 6) * 16 / 26;
+        if (level < 0) level = 0;
+        blit_dither(c, x, y, 7, 6, HEART7, level);
     }
 
-    /* the big beating heart */
-    heart(c, 32, 58, 9, beat_pct(s), true);
+    /* the big beating heart (hero) */
+    heart(c, 32, 58, 9, beat_scale(s->now_ms, period), true);
 
-    /* keypress flutter: fresh presses pop two micro hearts */
-    if (s->now_ms - s->last_press_ms < 600u) {
-        kso_blit_mask(c, 12, 41, 5, 4, HEART5, true);
-        kso_blit_mask(c, 51, 45, 5, 4, HEART5, true);
+    /* keypress flutter: hidden 100 ms (anticipation), pop up on ease_out,
+     * then settle on an ease_in dithered fade (follow-through) */
+    uint32_t age = s->now_ms - s->last_press_ms;
+    if (age >= 100u && age < 500u) {
+        int dy, level;
+        if (age < 300u) {
+            int p = ease_out((int)((age - 100u) * 256u / 200u));
+            dy = 2 - (p * 2) / 256;
+            level = 16;
+        } else {
+            dy = 0;
+            level = 16 - (ease_in((int)((age - 300u) * 256u / 200u)) * 16) / 256;
+        }
+        blit_dither(c, 12, 41 + dy, 5, 4, HEART5, level);
+        blit_dither(c, 51, 45 + dy, 5, 4, HEART5, level);
     }
 
     /* layer name marquee, kept clear of the rails */
@@ -144,15 +244,14 @@ static void render_left(kso_canvas_t *c, const kso_state_t *s) {
 }
 
 static void render_right(kso_canvas_t *c, const kso_state_t *s) {
-    int pct = beat_pct(s);
-    int grow = pct >= 108 ? 1 : (pct <= 94 ? -1 : 0);
+    int pct = beat_scale(s->now_ms, beat_period(s));
 
-    /* two overlapping hearts beating together */
-    heart(c, 25, 22, 6 + grow, 100, true);
-    heart(c, 39, 26, 6 + grow, 100, true);
+    /* two overlapping hearts beating together on the eased curve */
+    heart(c, 25, 22, 6, pct, true);
+    heart(c, 39, 26, 6, pct, true);
     arrow(c);
 
-    /* LOVE wordmark, 2x font scale */
+    /* LOVE wordmark, 2x font scale (static anchor) */
     const char *msg = "LOVE";
     int x0 = 32 - kso_text_width(msg);
     for (int i = 0; msg[i]; i++) {
@@ -167,14 +266,23 @@ static void render_right(kso_canvas_t *c, const kso_state_t *s) {
         }
     }
 
-    /* 8 micro hearts drifting on sine paths */
+    /* 8 micro hearts drifting on sine arcs, 100 ms phase stagger (cap
+     * 400 ms), Bayer-dithered fades at both ends of their band */
     for (int i = 0; i < 8; i++) {
         uint8_t sd = hseed(i + 40);
+        uint32_t dur = 3000u + (uint32_t)(sd % 4u) * 500u;
+        uint32_t ph = (s->now_ms + (uint32_t)sd * 5u) % dur;
+        int prog = (int)(ph * 256u / dur);
+        int y = 105 - (prog * 35) / 256;                 /* 105..70 */
         int x = 6 + (int)(sd % 42u) +
-                (kso_sin32(s->now_ms / 700u + (uint32_t)i * 4u) * 6) / 127;
-        uint32_t t = (s->now_ms / 55u) % 35u;
-        int y = 70 + (int)(((uint32_t)sd * 5u + 35u - t) % 35u);
-        kso_blit_mask(c, x, y, 5, 4, HEART5, true);
+                (kso_sin32((s->now_ms + (uint32_t)(i % 5) * 100u) / 700u +
+                           (uint32_t)i * 4u) * 6) / 127;
+        int level = 16;
+        if (y > 100) level = (105 - y) * 16 / 5;
+        else if (y < 75) level = (y - 70) * 16 / 5;
+        if (level > 16) level = 16;
+        if (level < 0) level = 0;
+        blit_dither(c, x, y, 5, 4, HEART5, level);
     }
 
     /* BEATS readout: label, wpm digits, beat pip, segmented bar */
@@ -186,7 +294,7 @@ static void render_right(kso_canvas_t *c, const kso_state_t *s) {
         '\0'
     };
     kso_draw_text(c, 34, 111, n, true);
-    if (grow > 0) kso_blit_mask(c, 54, 112, 5, 4, HEART5, true);
+    if (pct > 104) kso_blit_mask(c, 54, 112, 5, 4, HEART5, true);
 
     uint32_t lit = ((uint32_t)s->wpm * 12u + 119u) / 120u;
     if (lit > 12u) lit = 12u;

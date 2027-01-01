@@ -13,6 +13,9 @@
  * ease-out-back pop-in, while the name label follows one frame later
  * (stagger) on an ease-out slide. Ambient layers (clouds, spin ring,
  * marquee) keep their constant drift so the eye has static anchors.
+ * The starfield twinkles, the PRESS KEY prompt breathes and the slot pips
+ * crossfade through the 4x4 Bayer matrix (kmo_dither_px / kmo_fade_*_level)
+ * instead of hard on/off blinks.
  */
 #include "oled_canvas.h"
 #include "kso_motion.h"
@@ -102,14 +105,33 @@ static void ms_blit16(kso_canvas_t *c, int x, int y, const uint8_t *rows, bool f
     }
 }
 
+/* Text drawn through the Bayer matrix so it can fade (1-bit "opacity"). */
+static void ms_dither_text_centered(kso_canvas_t *c, int cx, int y, const char *text, int level) {
+    int x = cx - kso_text_width(text) / 2;
+    for (; *text; text++, x += 6) {
+        unsigned char u = (unsigned char)*text;
+        if (u < 32u || u > 126u) u = '?';
+        const uint8_t *cols = KSO_FONT_5X7[u - 32u];
+        for (int col = 0; col < 5; col++) {
+            uint8_t bits = cols[col];
+            for (int row = 0; row < 7; row++) {
+                if (bits & (uint8_t)(1u << row)) kmo_dither_px(c, x + col, y + row, level);
+            }
+        }
+    }
+}
+
 static void ms_render_left(kso_canvas_t *c, const kso_state_t *s) {
     uint32_t now = s->now_ms;
 
-    /* twinkling stars behind everything */
+    /* twinkling stars behind everything, Bayer-dithered density fades
+       (was a random hard on/off blink) */
     for (uint32_t i = 0; i < 24u; i++) {
         int x = (int)(ms_hash(i * 2u) & 63u);
         int y = 2 + (int)(ms_hash(i * 2u + 1u) % 42u);
-        if ((ms_hash(i * 3u + now / 400u) & 3u) != 0u) kso_px(c, x, y, true);
+        uint32_t tw = (now / 100u + i * 7u) % 32u;
+        int lvl = tw < 16u ? 16 - (int)tw : (int)tw - 16;
+        kmo_dither_px(c, x, y, lvl);
     }
 
     /* big blocky logo */
@@ -131,10 +153,14 @@ static void ms_render_left(kso_canvas_t *c, const kso_state_t *s) {
         }
     }
 
-    /* blinking prompt panel */
+    /* prompt panel; the PRESS KEY text breathes through the Bayer matrix
+       (1000 ms cycle) instead of a hard on/off blink */
     kso_fill_rect(c, 4, 110, 56, 11, false);
     kso_rect(c, 4, 110, 56, 11, true);
-    if ((now / 500u) % 2u == 0u) kso_draw_text_centered(c, 32, 112, "PRESS KEY", true);
+    uint32_t bt = now % 1000u;
+    int lvl = bt < 500u ? kmo_fade_in_level(bt, 500u)
+                        : kmo_fade_out_level(bt - 500u, 500u);
+    ms_dither_text_centered(c, 32, 112, "PRESS KEY", lvl);
 }
 
 static void ms_render_right(kso_canvas_t *c, const kso_state_t *s) {
@@ -180,9 +206,23 @@ static void ms_render_right(kso_canvas_t *c, const kso_state_t *s) {
     }
     kso_draw_text_centered(c, 32, ny, MS_ITEM_NAMES[slot], true);
 
-    /* slot pips */
+    /* slot pips; the active pip crossfades through the Bayer matrix over
+       the first 100 ms after a swap (was a binary on/off switch) */
     for (uint32_t i = 0; i < MS_ITEM_COUNT; i++) {
-        kso_fill_rect(c, 8 + (int)i * 10, 104, 6, 4, i == slot);
+        int pip_lvl;
+        if (slot_t < 100u) {
+            uint32_t prev = (slot + MS_ITEM_COUNT - 1u) % MS_ITEM_COUNT;
+            if (i == slot) pip_lvl = kmo_fade_in_level(slot_t, 100u);
+            else if (i == prev) pip_lvl = kmo_fade_out_level(slot_t, 100u);
+            else pip_lvl = 0;
+        } else {
+            pip_lvl = i == slot ? 16 : 0;
+        }
+        for (int yy = 104; yy < 108; yy++) {
+            for (int xx = 8 + (int)i * 10; xx < 14 + (int)i * 10; xx++) {
+                kmo_dither_px(c, xx, yy, pip_lvl);
+            }
+        }
     }
 
     kso_draw_marquee_centered(c, 0, 64, 118, "100% original!", now, true);

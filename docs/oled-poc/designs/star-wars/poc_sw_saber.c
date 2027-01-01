@@ -14,11 +14,41 @@
  *        last_press_ms; the win tally is driven by right_presses.
  * Both:  deterministic starfield, slow sine sway, horizon, and WPM readout.
  *
+ * Motion: ease-out on clash sparks (burst fast, decelerate under gravity)
+ * with 100ms follow-through — outer sparks linger one frame after the core
+ * flare fades. Hero = blade clash on press (anticipation: both blades pull
+ * back 1px for 100ms before impact). Support = blade sway (continuous sine
+ * arcs). Texture = starfield twinkle (slow sine). Spark fade uses Bayer
+ * dither over the final 100ms. All durations quantized to 100ms.
+ *
  * The mask and all other artwork are original geometric pixel art.
  */
 #include "oled_canvas.h"
 
 #define CLASH_MS 300u
+#define CLASH_ANTIC_MS 100u
+#define CLASH_FOLLOW_MS 100u
+
+/* ---- Motion utilities (MOTION_SPEC.md): easing + Bayer dither ---- */
+
+static const uint8_t BAYER4[16] = {
+     0,  8,  2, 10,
+    12,  4, 14,  6,
+     3, 11,  1,  9,
+    15,  7, 13,  5
+};
+
+/* t in [0,256] -> [0,256]: fast start, gentle settle (enters/landings). */
+static int ease_out(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    return (kso_sin32((uint32_t)((t * 8) / 256)) * 256) / 127;
+}
+
+/* Bayer-dithered pixel test: on if threshold < opacity (0..16). */
+static bool dither_px(int x, int y, int opacity) {
+    return (int)BAYER4[(y & 3) * 4 + (x & 3)] < opacity;
+}
 
 typedef struct {
     int x0;
@@ -186,10 +216,12 @@ static point_t blade_crossing(const blade_t *a, const blade_t *b) {
     return p;
 }
 
-/* Twelve deterministic radial dots, downward gravity, and a short flare. */
+/* Twelve deterministic radial dots, downward gravity, and a short flare.
+ * Motion: sparks ease-out (fast burst, gentle dispersal) with Bayer-dithered
+ * fade over the final 100ms; outer sparks follow through 100ms past the core. */
 static void draw_clash(kso_canvas_t *c, const kso_state_t *s, point_t at) {
     uint32_t age = s->now_ms - s->last_press_ms;
-    if (age >= CLASH_MS) return;
+    if (age >= CLASH_MS + CLASH_FOLLOW_MS) return;
     if (s->left_presses == 0u && s->right_presses == 0u) return;
 
     uint32_t seed = s->last_press_ms ^ (s->left_presses * 2654435761u) ^
@@ -200,15 +232,25 @@ static void draw_clash(kso_canvas_t *c, const kso_state_t *s, point_t at) {
         int dx = kso_sin32(phase);
         int dy = kso_sin32(phase + 8u);
         int speed = 20 + (int)((h >> 24) % 18u);
-        int dist = (int)(age * (uint32_t)speed / CLASH_MS);
+        /* Ease-out on distance: fast burst, decelerating dispersal. */
+        int p = age >= CLASH_MS ? 256 : (int)(age * 256u / CLASH_MS);
+        int dist = (ease_out(p) * speed) / 256;
         int drop = (int)(age * age / 16000u);
         int x = at.x + dx * dist / 127;
         int y = at.y + dy * dist / 127 + drop;
-        bool visible = age < 190u || (((age / 50u) + i) & 1u) == 0u;
-        if (visible) {
-            kso_px(c, x, y, true);
-            if (age < 120u) kso_px(c, x + 1, y, true);
+        /* Bayer fade over the follow-through window; alternate sparks drop
+         * first so the burst thins from the outside in. */
+        int opacity = 16;
+        if (age >= CLASH_MS) {
+            opacity = 16 - (int)((age - CLASH_MS) * 16u / CLASH_FOLLOW_MS);
+            if ((i & 1u) != 0u) opacity -= 4;
         }
+        bool visible = age < 190u || (((age / 50u) + i) & 1u) == 0u;
+        if (age >= CLASH_MS && (i & 1u) != 0u) visible = false;
+
+        if (!visible) continue;
+        if (dither_px(x, y, opacity)) kso_px(c, x, y, true);
+        if (age < 120u) kso_px(c, x + 1, y, true);
     }
 
     if (age < 100u) {
@@ -225,8 +267,13 @@ static void draw_duel(kso_canvas_t *c, const kso_state_t *s, bool mirror) {
     int local_lift = kso_sin32(s->now_ms / 160u + 7u) * 3 / 127;
     int remote_sway = kso_sin32(s->now_ms / 170u + 11u) * 5 / 127;
     int remote_lift = kso_sin32(s->now_ms / 200u + 3u) * 3 / 127;
-    blade_t local = {22, 98, 50 + local_sway, 24 + local_lift};
-    blade_t remote = {60, 94, 28 + remote_sway, 22 + remote_lift};
+
+    /* Anticipation: both blades pull back 1px during the 100ms pre-clash. */
+    uint32_t age = s->now_ms - s->last_press_ms;
+    int antic = (age < CLASH_ANTIC_MS && s->last_press_ms != 0u) ? 1 : 0;
+
+    blade_t local = {22, 98 + antic, 50 + local_sway, 24 + local_lift + antic};
+    blade_t remote = {60, 94 + antic, 28 + remote_sway, 22 + remote_lift + antic};
     if (mirror) {
         mirror_blade(&local);
         mirror_blade(&remote);

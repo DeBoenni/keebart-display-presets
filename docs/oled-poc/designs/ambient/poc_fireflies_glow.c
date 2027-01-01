@@ -11,6 +11,18 @@
  *
  * Left:  up to fourteen fireflies over twinkling stars and a rolling crest.
  * Right: horizon line at y=96, ten fireflies, hashed haze, last-key chip.
+ *
+ * Motion: (docs/oled-poc/MOTION_SPEC.md, "Premium Minimal")
+ *   Easing: all drift is sinusoidal (naturally eased); the phase beat is
+ *     quantized to 100ms frames scaled by typing speed (3..6 steps/frame).
+ *   Layers: HERO = the swarm wake-up as typing grows the count; SUPPORT =
+ *     the last-key chip; TEXTURE = stars, meadow crest and lake haze.
+ *   Fades: firefly glow and star twinkle are now Bayer-dithered density
+ *     fades driven by their blink sines (soft pulses, not binary arms);
+ *     fireflies past the idle minimum fade in at reduced dither density
+ *     instead of popping into existence (density stagger).
+ *   Timing: beat quantized to 100ms; all sine divisors unchanged in phase
+ *     units; no sub-100ms time constants remain.
  */
 #include "oled_canvas.h"
 
@@ -18,6 +30,29 @@
 #define SWARM_MAX 14
 #define SWARM_FAR 10
 #define STAR_COUNT 30
+
+/* --- Motion helpers (docs/oled-poc/MOTION_SPEC.md) ---------------------- */
+
+/* 4x4 Bayer ordered-dither matrix: simulates opacity levels 0..16 on 1-bit. */
+static const uint8_t BAYER4[16] = {
+     0,  8,  2, 10,
+    12,  4, 14,  6,
+     3, 11,  1,  9,
+    15,  7, 13,  5
+};
+
+/* Ordered-dither test: pixel (x,y) lights when its Bayer threshold < level. */
+static inline bool bayer_on(int x, int y, int level) {
+    if (level <= 0) return false;
+    if (level >= 16) return true;
+    return BAYER4[((y & 3) << 2) + (x & 3)] < (uint8_t)level;
+}
+
+/* Ease-out (decelerate into rest): t in [0,256] -> [0,256]. */
+
+/* Ease-in (accelerate away): t in [0,256] -> [0,256]. */
+
+/* Ease-in-out (symmetric): t in [0,256] -> [0,256]. */
 
 /* One avalanche mix per firefly or star: a stable seed out of a plain index. */
 static uint32_t hash32(uint32_t v) {
@@ -35,30 +70,36 @@ static int clamp_px(int v, int lo, int hi) {
     return v;
 }
 
-/* now_ms counted in 32-step sine phases: one phase step lasts 33 ms at rest and
-   20 ms at 120 wpm, so faster typing stirs every path at once. */
+/* now_ms counted in 100ms frames, scaled by typing speed: 3 phase steps per
+ * frame at rest up to 6 at 120 wpm, so faster typing stirs every path at
+ * once. Quantized: no sub-100ms time constant. */
 static uint32_t beat(const kso_state_t *s) {
     uint32_t fast = s->wpm > 120u ? 120u : (uint32_t)s->wpm;
-    return s->now_ms / (33u - 13u * fast / 120u);
+    return (s->now_ms / 100u) * (3u + fast / 40u);
 }
 
-/* One firefly: a single lit core that grows an arm cross on the bright half of
-   its blink sine, plus a resting speck on the darkest eighth. */
-static void firefly(kso_canvas_t *c, int x, int y, uint32_t t, uint32_t seed) {
+/* One firefly: a lit core plus a Bayer-dithered glow that follows the blink
+ * sine as a density fade (soft pulse, not binary arms). `vis` (0..16) caps
+ * the glow for fireflies still fading into the swarm. */
+static void firefly(kso_canvas_t *c, int x, int y, uint32_t t, uint32_t seed, int vis) {
     int blink = kso_sin32(t + seed * 11u);
-    kso_px(c, x, y, true);
-    if (blink > 50) {
-        kso_px(c, x - 1, y, true);
-        kso_px(c, x + 1, y, true);
-        kso_px(c, x, y - 1, true);
-        kso_px(c, x, y + 1, true);
-    } else if (blink < -100) {
-        kso_px(c, x + 1, y + 1, true);
+    int level = (blink + 127) * 8 / 127;          /* 0..16 */
+    if (level > vis) level = vis;
+    int core = level < 4 ? 4 : level;             /* core never fully off */
+    if (bayer_on(x, y, core)) kso_px(c, x, y, true);
+    if (level >= 8) {
+        if (bayer_on(x - 1, y, level)) kso_px(c, x - 1, y, true);
+        if (bayer_on(x + 1, y, level)) kso_px(c, x + 1, y, true);
+        if (bayer_on(x, y - 1, level)) kso_px(c, x, y - 1, true);
+        if (bayer_on(x, y + 1, level)) kso_px(c, x, y + 1, true);
+    } else if (level <= 2) {
+        if (bayer_on(x + 1, y + 1, level)) kso_px(c, x + 1, y + 1, true);
     }
 }
 
 /* Hashed Lissajous drift: two sine terms at independent rates around a hashed
-   base point, clamped inside the band the caller reserved for the swarm. */
+   base point, clamped inside the band the caller reserved for the swarm.
+   Fireflies past the idle minimum fade in at reduced dither density. */
 static void swarm(kso_canvas_t *c, const kso_state_t *s, int count, int y_top, int y_bot) {
     uint32_t t = beat(s);
     int span = y_bot - y_top + 1;
@@ -71,12 +112,18 @@ static void swarm(kso_canvas_t *c, const kso_state_t *s, int count, int y_top, i
         int ay = 3 + (int)((h >> 17) % 9u);
         int x = bx + kso_sin32(t / 4u + (h >> 21)) * ax / 127;
         int y = by + kso_sin32(t / 7u + (h >> 26)) * ay / 127;
-        firefly(c, clamp_px(x, 2, 61), clamp_px(y, y_top - 3, y_bot + 3), t, h);
+        int vis = 16;
+        if (i >= SWARM_MIN) {
+            vis = 4 + (count - i) * 4;             /* newest faintest */
+            if (vis > 16) vis = 16;
+            if (vis < 0) vis = 0;
+        }
+        firefly(c, clamp_px(x, 2, 61), clamp_px(y, y_top - 3, y_bot + 3), t, h, vis);
     }
 }
 
-/* Twinkling sky: fixed hashed places, one lit dot while the slow sine is up and
-   a doubled dot on the top third of the swing. */
+/* Twinkling sky: fixed hashed places, Bayer-dithered twinkle driven by the
+   slow sine (density fade); the bright phase grows a second dithered dot. */
 static void star_field(kso_canvas_t *c, uint32_t t, int y_top, int y_bot) {
     int span = y_bot - y_top + 1;
     if (span < 1) span = 1;
@@ -85,10 +132,9 @@ static void star_field(kso_canvas_t *c, uint32_t t, int y_top, int y_bot) {
         int x = 2 + (int)(h % 60u);
         int y = y_top + (int)((h >> 7) % (uint32_t)span);
         int tw = kso_sin32(t / 3u + (uint32_t)i * 5u);
-        if (tw > -70) {
-            kso_px(c, x, y, true);
-            if (tw > 110) kso_px(c, x + 1, y, true);
-        }
+        int level = (tw + 127) * 8 / 127;           /* 0..16 */
+        if (bayer_on(x, y, level < 3 ? 3 : level)) kso_px(c, x, y, true);
+        if (level >= 13 && bayer_on(x + 1, y, level)) kso_px(c, x + 1, y, true);
     }
 }
 

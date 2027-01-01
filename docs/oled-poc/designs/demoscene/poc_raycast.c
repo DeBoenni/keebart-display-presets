@@ -3,7 +3,7 @@
  * PoC 222 — "Raycast Corridor" (OLED 64x128, Sofle Choc Pro).
  *
  * Wolfenstein-style raycaster: 64 wall columns cast by DDA over a 16x16
- * torus map, checker-dither shading on y-side walls and on far walls,
+ * torus map, Bayer-dither shading on y-side walls and on far walls,
  * horizon line, dithered floor. A tiny sim (position + heading, fixed
  * point) advances only when now_ms is strictly greater than the stored
  * last-seen timestamp (wrap-safe). wpm is forward speed; the L/R press
@@ -12,8 +12,19 @@
  * Left:  first-person corridor view (64 raycast columns + horizon).
  * Right: 16x16 mini-map with player dot and heading ray, heading in
  *        degrees, steer hint, WPM readout, speed bar.
+ *
+ * Motion: the sim is physics-based; the craft is in how forces ease.
+ * Steering kick decays on an ease-out curve over 1500ms (kmo_ease_out)
+ * instead of cutting out. Organic arc: a head-bob (±2px sine tied to the
+ * distance travelled) rocks the horizon and wall slices as the player
+ * moves. Follow-through: the map drags Bayer-dithered ghosts one frame
+ * behind — the heading ray (kmo_line_d level 8) and the player dot
+ * (kmo_dither_px level 6). Texture: wall shading
+ * uses the 4x4 Bayer matrix (y-side level 10, far walls level 6) instead
+ * of ad-hoc checker parity. All UI timings are multiples of 100ms.
  */
 #include "oled_canvas.h"
+#include "kso_motion.h"
 
 /* 16x16 torus map, bit x set = wall. */
 static const uint16_t MAP[16] = {
@@ -37,7 +48,8 @@ static const uint16_t MAP[16] = {
 
 /* sim state: pos in 1/1024 cells, ang in 1/32768 turn */
 static uint8_t rc_init;
-static int32_t rc_x, rc_y, rc_ang;
+static int32_t rc_x, rc_y, rc_ang, rc_ang_prev;
+static int32_t rc_px, rc_py;   /* previous player position (follow-through) */
 static uint32_t rc_last;
 
 static int32_t steer_of(const kso_state_t *s, uint32_t now, int *recent) {
@@ -55,16 +67,28 @@ static void rc_advance(const kso_state_t *s) {
         rc_x = 8 * 1024 + 512;
         rc_y = 8 * 1024 + 512;
         rc_ang = 0;
+        rc_ang_prev = 0;
+        rc_px = rc_x;
+        rc_py = rc_y;
         rc_last = 0u;
     }
     if (now <= rc_last) { rc_last = now; return; }   /* wrap-safe skip */
     uint32_t dt = now - rc_last;
+    rc_ang_prev = rc_ang;                            /* one frame behind */
+    rc_px = rc_x;
+    rc_py = rc_y;
     rc_last = now;
 
     int recent;
     int32_t delta = steer_of(s, now, &recent);
     int32_t omega = delta;                            /* sub-turn per ms */
-    if (recent) omega += (delta >= 0) ? 12 : -12;
+    if (recent) {
+        /* Eased steering kick: full on the press, decaying over 1500ms
+         * on an ease-out curve instead of cutting out. */
+        uint32_t since = now - s->last_press_ms;
+        int32_t kick = 12 - (int32_t)kmo_ease_out(since, 1500u) * 12 / 1000;
+        omega += (delta >= 0) ? kick : -kick;
+    }
     int32_t v = (int32_t)s->wpm * 1024 / 12000;        /* 1/1024 cell per ms */
 
     uint32_t guard = 0u;
@@ -116,9 +140,11 @@ static void render_view(kso_canvas_t *c, const kso_state_t *s) {
     int diry = (kso_sin32(ph) * 1024) / 127;           /* sin */
     int plx = (-diry * 66) / 100;                      /* camera plane 0.66 */
     int ply = (dirx * 66) / 100;
+    /* Organic arc: head-bob tied to distance travelled (±2px). */
+    int bob = kso_sin32(((uint32_t)(rc_x + rc_y) >> 6) & 31u) * 2 / 127;
 
-    kso_hline(c, 0, 63, 64, true);                     /* horizon */
-    for (int y = 64; y < 128; y++) {                   /* dithered floor */
+    kso_hline(c, 0, 63 + bob, 64, true);               /* horizon */
+    for (int y = 64 + bob; y < 128; y++) {             /* dithered floor */
         for (int x = 0; x < 64; x++) {
             if (((x + y) & 7) == 0) kso_px(c, x, y, true);
         }
@@ -154,14 +180,17 @@ static void render_view(kso_canvas_t *c, const kso_state_t *s) {
         if (perp256 > 16384) perp256 = 16384;
         int lh = (128 * 256) / perp256;                /* wall slice height */
         if (lh > 512) lh = 512;
-        int y0 = 64 - lh / 2;
-        int y1 = 64 + lh / 2;
+        int y0 = 64 + bob - lh / 2;
+        int y1 = 64 + bob + lh / 2;
+        /* Texture: Bayer-dither shading — y-side walls level 10, far
+         * walls fade to level 6. */
+        int level = 16;
+        if (side == 1) level = 10;
+        if (perp256 > 2048 && level > 6) level = 6;
         for (int y = y0; y < y1; y++) {
             if (y < 0 || y >= 128) continue;
-            bool on = true;
-            if (side == 1) on = ((x + y) & 1) == 0;    /* checker dither */
-            if (perp256 > 2048) on = on && (((x + y) & 3) == 0);
-            if (on) kso_px(c, x, y, true);
+            if (level >= 16) kso_px(c, x, y, true);
+            else kmo_dither_px(c, x, y, level);
         }
     }
 }
@@ -182,9 +211,15 @@ static void render_map(kso_canvas_t *c, const kso_state_t *s) {
     }
     int pxx = 4 + rc_x / 512;
     int pyy = 12 + rc_y / 512;
+    /* Follow-through: dithered ghost of the previous player position. */
+    kmo_dither_px(c, 4 + rc_px / 512, 12 + rc_py / 512, 6);
     uint32_t ph = ((uint32_t)rc_ang >> 10) & 31u;
     int dx = kso_sin32(ph + 8u);
     int dy = kso_sin32(ph);
+    /* Follow-through: dithered ghost heading ray one frame behind. */
+    uint32_t phl = ((uint32_t)rc_ang_prev >> 10) & 31u;
+    kmo_line_d(c, pxx, pyy, pxx + kso_sin32(phl + 8u) * 5 / 127,
+               pyy + kso_sin32(phl) * 5 / 127, 8);
     kso_line(c, pxx, pyy, pxx + dx * 5 / 127, pyy + dy * 5 / 127, true);
     kso_fill_circle(c, pxx, pyy, 1, true);
 
@@ -202,8 +237,16 @@ static void render_map(kso_canvas_t *c, const kso_state_t *s) {
     if (delta > 2) st = "LEFT";
     else if (delta < -2) st = "RIGHT";
     kso_draw_text(c, 40, 32, st, true);
-    if (recent && ((now / 200u) & 1u) == 0u) kso_fill_circle(c, 58, 36, 3, true);
-    if (recent) kso_draw_text(c, 40, 44, "STEER", true);
+    if (recent) {
+        /* Eased Bayer pulse (400 ms cycle) instead of a binary blink. */
+        uint32_t bp = now % 400u;
+        int level = bp < 200u ? (int)(bp * 16u / 200u)
+                              : (int)((400u - bp) * 16u / 200u);
+        for (int dy = -3; dy <= 3; dy++)
+            for (int dx = -3; dx <= 3; dx++)
+                if (dx * dx + dy * dy <= 9) kmo_plot(c, 58 + dx, 36 + dy, level);
+        kso_draw_text(c, 40, 44, "STEER", true);
+    }
 
     kso_draw_text(c, 2, 50, "WPM", true);
     char wb[4] = {

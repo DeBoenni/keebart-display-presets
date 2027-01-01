@@ -13,6 +13,15 @@
  * Right: three basalt coupons show current, cooling and cold cuts beside an
  *        emitter schematic. WPM sets beam power, mods select focus tabs, and
  *        the last key and layer name provide short diagnostics.
+ *
+ * Motion: ease-out family. HERO: the beam strike — a 100 ms anticipation
+ * (the cutter recoils 1 px and the beam holds as a dotted guide), then the
+ * beam head travels on an ease_in_out curve and sparks lift on an eased
+ * (ease_out) decelerating rise, fading through a 4x4 Bayer dither as heat
+ * decays. SUPPORT: the emitter glow lags the strike by one frame
+ * (follow-through); the three test coupons stagger their sparks by 100 ms
+ * each. TEXTURE: rock flecks and facets hold still as the anchor. All
+ * durations are multiples of 100 ms; exactly one hero per frame.
  */
 #include "oled_canvas.h"
 
@@ -20,6 +29,47 @@
 #define STONE_CUT_N 16
 #define STONE_MINI_N 7
 #define STONE_FLECK_N 14
+
+/* --- Motion helpers (docs/oled-poc/MOTION_SPEC.md) --- */
+
+/* 4x4 Bayer ordered-dither matrix; pixel painted if threshold < level. */
+static const uint8_t BAYER4[16] = {
+     0,  8,  2, 10,
+    12,  4, 14,  6,
+     3, 11,  1,  9,
+    15,  7, 13,  5
+};
+
+/* Ordered-dither pixel: level 0..16 simulates opacity on the 1-bit panel. */
+static inline void dither_px(kso_canvas_t *c, int x, int y, int level, bool on) {
+    if (level <= 0) return;
+    if (level >= 16 ||
+        BAYER4[((unsigned)y & 3u) * 4u + ((unsigned)x & 3u)] < (uint8_t)level)
+        kso_px(c, x, y, on);
+}
+
+/* t in [0,256] -> [0,256]: fast start, gentle settle (enters/landings). */
+static inline int ease_out(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    return (kso_sin32((uint32_t)((t * 8) / 256)) * 256) / 127;
+}
+
+/* t in [0,256] -> [0,256]: gentle start, fast end (exits). */
+
+/* t in [0,256] -> [0,256]: symmetric S-curve (moves/repositions). */
+static inline int ease_in_out(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    int c = kso_sin32((uint32_t)((t * 16) / 256) + 8u); /* cos: 127 -> -127 */
+    return (127 - c) * 128 / 127;
+}
+
+/* Elapsed time as 0..256 progress over a 100 ms-quantized duration. */
+static inline int progress256(uint32_t elapsed_ms, uint32_t duration_ms) {
+    if (duration_ms == 0u || elapsed_ms >= duration_ms) return 256;
+    return (int)(elapsed_ms * 256u / duration_ms);
+}
 
 typedef struct {
     int8_t x;
@@ -146,32 +196,39 @@ static void stone_beam(kso_canvas_t *c, int x0, int y0, int x1, int y1,
         if (heat > 0 && power >= 4 && step % 3 == 0) kso_px(c, x + 1, y, true);
     }
     if (heat > 0) {
-        int pulse = (kso_sin32(now_ms / 90u) + 127) * steps / 254;
-        int hx = x0 + dx * pulse / steps;
-        int hy = y0 + dy * pulse / steps;
+        /* The beam head travels on an ease_in_out curve, not linearly. */
+        int t = ease_in_out((kso_sin32(now_ms / 100u) + 127) * 256 / 254);
+        int hx = x0 + dx * t / 256;
+        int hy = y0 + dy * t / 256;
         kso_fill_rect(c, hx - 1, hy - 1, 2, 2, true);
     }
 }
 
 static void stone_sparks(kso_canvas_t *c, int cx, int cy, int heat,
                          uint32_t now_ms, uint32_t age, uint32_t seed, int count) {
-    int lift = (int)(age / 170u);
+    uint32_t lift_ms;
+    int lift;
+    int level;
     if (heat <= 0) return;
-    if (lift > 7) lift = 7;
+    /* Eased lift: sparks decelerate as they rise (ease_out over 1400 ms). */
+    lift_ms = age > 1400u ? 1400u : age;
+    lift = ease_out(progress256(lift_ms, 1400u)) * 7 / 256;
+    /* Bayer fade: spark density thins as the heat level decays. */
+    level = heat * 4;
     for (int i = 0; i < count; i++) {
         uint32_t h = stone_hash(seed * 19u + (uint32_t)i * 11u);
         int range = heat + 1;
         int dx = (int)(h & 7u) - 4;
         int dy = (int)((h >> 3) & 7u) - 4;
-        dx += kso_sin32(now_ms / 160u + (uint32_t)i * 5u) * range / 127;
-        dy += kso_sin32(now_ms / 210u + (uint32_t)i * 3u + 8u) * range / 127;
+        dx += kso_sin32(now_ms / 200u + (uint32_t)i * 5u) * range / 127;
+        dy += kso_sin32(now_ms / 200u + (uint32_t)i * 3u + 8u) * range / 127;
         if (heat >= 2 || (h & 1u) == 0u) {
             int x = cx + dx;
             int y = cy + dy - lift;
-            kso_px(c, x, y, true);
+            dither_px(c, x, y, level, true);
             if (heat >= 4 && (i & 1) == 0) {
-                kso_px(c, x + 1, y, true);
-                kso_px(c, x, y - 1, true);
+                dither_px(c, x + 1, y, level, true);
+                dither_px(c, x, y - 1, level, true);
             }
         }
     }
@@ -273,8 +330,11 @@ static void test_tile(kso_canvas_t *c, int x, int y, const char *label,
     stone_fissure(c, path, STONE_MINI_N, mini_cut, heat);
     head = path[mini_cut];
     if (heat > 0) {
+        /* Stagger: each coupon's sparks start 100 ms after the previous. */
+        uint32_t tile_ms = now_ms >= (uint32_t)index * 100u ?
+                           now_ms - (uint32_t)index * 100u : 0u;
         kso_fill_circle(c, head.x, head.y, heat >= 3 ? 1 : 0, true);
-        stone_sparks(c, head.x, head.y, heat, now_ms, age,
+        stone_sparks(c, head.x, head.y, heat, tile_ms, age,
                      seed + (uint32_t)index * 31u, 2);
     }
 }
@@ -303,8 +363,10 @@ static void emitter_schematic(kso_canvas_t *c, const kso_state_t *s, int power) 
             if (i == power / 2 || ((x + i) & 1) == 0) kso_px(c, x, yy, true);
         }
     }
-    int pulse = (kso_sin32(s->now_ms / 110u) + 127) * 8 / 254;
-    int glow = (kso_sin32(s->now_ms / 170u + 8u) + 127) / 127;
+    /* Follow-through: the emitter glow lags the strike by one frame. */
+    uint32_t lag_ms = s->now_ms >= 100u ? s->now_ms - 100u : 0u;
+    int pulse = (kso_sin32(lag_ms / 100u) + 127) * 8 / 254;
+    int glow = (kso_sin32(lag_ms / 200u + 8u) + 127) / 127;
     kso_vline(c, 36 + pulse, 54, 3, true);
     kso_px(c, 47 + 4 + glow, 55, true);
     kso_px(c, 47 - 4 - glow, 55, true);
@@ -320,22 +382,26 @@ static void render_left(kso_canvas_t *c, const kso_state_t *s) {
     uint32_t seed = s->left_presses + s->right_presses;
     stone_point_t head = STONE_CUT[cut];
     const char *heat_name = heat == 0 ? "COLD" : (heat <= 2 ? "WARM" : "HOT");
+    /* Anticipation: for one frame (100 ms) after a press the cutter recoils
+     * 1 px and the beam holds as a dotted guide before the strike lands. */
+    int strike = (s->last_press_ms != 0u && age < 100u) ? 0 : heat;
+    int recoil = strike == 0 && heat > 0 ? 1 : 0;
 
     kso_draw_text_centered(c, 32, 1, "STONE", true);
     kso_draw_text(c, 2, 10, "BURNER", true);
     rock_outline(c);
-    stone_beam(c, 49, 18, head.x, head.y, power, heat, s->now_ms);
+    stone_beam(c, 49, 18, head.x, head.y, power, strike, s->now_ms);
     stone_fissure(c, STONE_CUT, STONE_CUT_N, cut, heat);
-    kso_blit_mask(c, 49, 12, 12, 14, STONE_TOOL, true);
+    kso_blit_mask(c, 49 - recoil, 12 - recoil, 12, 14, STONE_TOOL, true);
 
-    if (heat > 0) {
-        kso_fill_circle(c, head.x, head.y, heat >= 3 ? 2 : 1, true);
-        if (heat >= 4) {
+    if (strike > 0) {
+        kso_fill_circle(c, head.x, head.y, strike >= 3 ? 2 : 1, true);
+        if (strike >= 4) {
             kso_hline(c, head.x - 3, head.y, 7, true);
             kso_vline(c, head.x, head.y - 3, 7, true);
         }
     }
-    stone_sparks(c, head.x, head.y, heat, s->now_ms, age, seed, 7);
+    stone_sparks(c, head.x, head.y, strike, s->now_ms, age, seed, 7);
 
     kso_draw_text(c, 2, 112, "CUT", true);
     draw_u32(c, 25, 112, (uint32_t)cut);

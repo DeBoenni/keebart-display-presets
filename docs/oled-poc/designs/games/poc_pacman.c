@@ -18,8 +18,37 @@
  * Right: SCORE, HI, life dots, CHASE/SCATTER label (blinking just before a
  *        switch), fright countdown, WPM readout and a mini pac patrolling
  *        the bottom strip.
+ *
+ * Motion: hero = pac + ghosts on the maze sim; the bottom-strip mini pac
+ *   now patrols on an ease_in_out ping-pong (no teleport wrap) and the
+ *   frightened ghosts flash via Bayer dither in the last second of fright
+ *   (100 ms toggle). Mouth and skirt frames quantized to 100 ms. The 30 ms
+ *   sim tick is sub-frame physics granularity, invisible at 10 fps; every
+ *   render-visible duration is a multiple of 100 ms.
  */
 #include "oled_canvas.h"
+
+/* --- Motion kit (docs/oled-poc/MOTION_SPEC.md): easing + Bayer dither --- */
+static const uint8_t BAYER4[16] = {
+     0,  8,  2, 10,
+    12,  4, 14,  6,
+     3, 11,  1,  9,
+    15,  7, 13,  5
+};
+
+/* t in [0,256] -> [0,256]; symmetric ease (patrol ping-pong). */
+static int ease_in_out(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    int c = kso_sin32((uint32_t)((t * 16) / 256 + 8));   /* cos: 127 -> -127 */
+    return 128 - (c * 128) / 127;
+}
+
+/* Ordered-dither pixel: lit when the Bayer threshold is below `level` (0..16). */
+static void dither_px(kso_canvas_t *c, int x, int y, int level) {
+    if (level <= 0) return;
+    if (level >= 16 || BAYER4[(y & 3) * 4 + (x & 3)] < level) kso_px(c, x, y, true);
+}
 
 #define MCOLS 15
 #define MROWS 13
@@ -336,7 +365,7 @@ static void draw_ghost_sprite(kso_canvas_t *c, int x, int y, int scared,
     kso_fill_rect(c, x, y, 4, 4, true);
     kso_px(c, x + 1, y + 1, false);
     kso_px(c, x + 2, y + 1, false);
-    if (((now / 150u) & 1u) == 0u) {
+    if (((now / 100u) & 1u) == 0u) {
         kso_px(c, x, y + 3, false);
         kso_px(c, x + 2, y + 3, false);
     } else {
@@ -366,12 +395,20 @@ static void render_left(kso_canvas_t *c, const kso_state_t *s) {
     }
 
     int frightened = is_frightened();
-    int frame = (int)((s->now_ms / 120u) & 3u);
+    int frame = (int)((s->now_ms / 100u) & 3u);
     draw_pac_sprite(c, FIELD_X + G.px / 4 - 2, FIELD_Y + G.py / 4 - 2,
                     G.pdir, frame);
     for (int g = 0; g < 2; g++) {
-        draw_ghost_sprite(c, FIELD_X + G.gx[g] / 4 - 2, FIELD_Y + G.gy[g] / 4 - 2,
-                          frightened, s->now_ms);
+        int sx2 = FIELD_X + G.gx[g] / 4 - 2;
+        int sy2 = FIELD_Y + G.gy[g] / 4 - 2;
+        draw_ghost_sprite(c, sx2, sy2, frightened, s->now_ms);
+        /* classic end-of-fright flash: Bayer dither, 100 ms toggle, last second */
+        if (frightened && G.fright_until > G.rtick && G.fright_until - G.rtick < 33u) {
+            int lvl = ((s->now_ms / 100u) & 1u) ? 16 : 6;
+            for (int j = 0; j < 4; j++)
+                for (int i = 0; i < 4; i++)
+                    dither_px(c, sx2 + i, sy2 + j, lvl);
+        }
     }
 
     kso_hline(c, 0, 66, 64, true);
@@ -432,11 +469,14 @@ static void render_right(kso_canvas_t *c, const kso_state_t *s) {
         kso_draw_text(c, 2, 90, "CALM", true);
     }
 
-    /* bottom strip: a mini pac patrols — guaranteed motion */
+    /* bottom strip: mini pac patrols on an eased ping-pong (no teleport wrap) */
     kso_hline(c, 0, 106, 64, true);
-    int mx = 2 + (int)((s->now_ms / 40u) % 58u);
-    int frame = (int)((s->now_ms / 120u) & 3u);
-    draw_pac_sprite(c, mx, 110, 1, frame);
+    uint32_t pp = s->now_ms % 2000u;
+    int pe = (pp < 1000u) ? ease_in_out((int)(pp * 256u / 1000u))
+                          : ease_in_out((int)((2000u - pp) * 256u / 1000u));
+    int mx = 2 + 56 * pe / 256;
+    int frame = (int)((s->now_ms / 100u) & 3u);
+    draw_pac_sprite(c, mx, 110, (pp < 1000u) ? 1 : 3, frame);
 
     kso_draw_text(c, 2, 120, "WPM", true);
     draw_u32(c, 26, 120, s->wpm);

@@ -17,6 +17,9 @@
  * icon dips 2 px in the 100 ms before each toast (anticipation) and takes a
  * bumped ease-out settle starting 100 ms after the card lands (follow-through).
  * The queue progress bar stays linear — it is a progress indicator.
+ * The starfield twinkle is a Bayer-dithered density fade (KMO_BAYER4 via
+ * kmo_dither_px) instead of a hard on/off blink: each star's dither density
+ * ramps 16->0->16 on its own 100 ms-quantized phase (ambient texture layer).
  */
 #include "oled_canvas.h"
 #include "kso_motion.h"
@@ -150,7 +153,11 @@ static void ad_stars(kso_canvas_t *c, uint32_t now_ms) {
         uint32_t h = ad_hash(i * 3u + 7u);
         int x = (int)(h % 64u);
         int y = 24 + (int)((h >> 8u) % 92u);
-        if (((now_ms / 300u + i) % 5u) != 0u) kso_px(c, x, y, true);
+        /* Bayer-dithered twinkle: density ramps 16->0->16 per star on its
+           own phase instead of a binary on/off blink (100 ms steps). */
+        uint32_t tw = (now_ms / 100u + i * 5u + (h & 7u)) % 32u;
+        int lvl = tw < 16u ? 16 - (int)tw : (int)tw - 16;
+        kmo_dither_px(c, x, y, lvl);
     }
 }
 

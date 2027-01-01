@@ -18,7 +18,10 @@
  * surface refill staggers the air pips in one per 100 ms, the post-dive sonar
  * ping eases out over a 1200 ms cycle, and all blinks are quantized to
  * 100 ms-multiple cycles. Surface, micro-bubbles and caustics keep their
- * slow sine drift (ambient layer).
+ * slow sine drift (ambient layer). The drowning warnings are Bayer-dithered
+ * density fades (kmo_dither_px / kmo_fade_*_level) instead of hard on/off
+ * blinks: the vignette border pulses and the DROWNING text fades through
+ * the 4x4 Bayer matrix so the alarm breathes rather than strobes.
  */
 #include "oled_canvas.h"
 #include "kso_motion.h"
@@ -69,6 +72,22 @@ static void br_draw_u32(kso_canvas_t *c, int x, int y, uint32_t v) {
     kso_draw_text(c, x, y, buf + i, true);
 }
 
+/* Text drawn through the Bayer matrix so it can fade (1-bit "opacity"). */
+static void br_dither_text_centered(kso_canvas_t *c, int cx, int y, const char *text, int level) {
+    int x = cx - kso_text_width(text) / 2;
+    for (; *text; text++, x += 6) {
+        unsigned char u = (unsigned char)*text;
+        if (u < 32u || u > 126u) u = '?';
+        const uint8_t *cols = KSO_FONT_5X7[u - 32u];
+        for (int col = 0; col < 5; col++) {
+            uint8_t bits = cols[col];
+            for (int row = 0; row < 7; row++) {
+                if (bits & (uint8_t)(1u << row)) kmo_dither_px(c, x + col, y + row, level);
+            }
+        }
+    }
+}
+
 static void br_render_left(kso_canvas_t *c, const kso_state_t *s) {
     br_model_t m = br_model_of(s);
 
@@ -111,8 +130,13 @@ static void br_render_left(kso_canvas_t *c, const kso_state_t *s) {
         int yo = (1000 - p) * 4 / 1000;
         kso_draw_text_centered(c, 32, 42 + yo, "SURFACED", true);
     }
-    if (m.air == 0u && ((s->now_ms / 300u) & 1u) == 0u) {
-        kso_draw_text_centered(c, 32, 52, "DROWNING", true);
+    if (m.air == 0u) {
+        /* DROWNING fades through the Bayer matrix (800 ms cycle) instead of
+           a hard on/off blink. */
+        uint32_t bt = s->now_ms % 800u;
+        int lvl = bt < 400u ? kmo_fade_in_level(bt, 400u)
+                            : kmo_fade_out_level(bt - 400u, 400u);
+        br_dither_text_centered(c, 32, 52, "DROWNING", lvl);
     }
 
     /* Rising micro-bubbles in the water column. */
@@ -164,11 +188,23 @@ static void br_render_right(kso_canvas_t *c, const kso_state_t *s) {
         else kso_rect(c, x, 40, 3, 3, true);
     }
 
-    /* Drowning warning vignette, blinking when air runs low. */
-    if (m.air <= 3u && ((s->now_ms / 300u) & 1u) == 0u) {
-        kso_rect(c, 0, 0, 64, 128, true);
-        kso_fill_rect(c, 2, 2, 60, 124, false);
-        kso_draw_text_centered(c, 32, 60, "DROWNING", true);
+    /* Drowning warning vignette: Bayer-dithered border pulse (1000 ms
+     * cycle) instead of a hard blink; the text fades with the same level. */
+    if (m.air <= 3u) {
+        uint32_t bt = s->now_ms % 1000u;
+        int lvl = bt < 500u ? kmo_fade_in_level(bt, 500u)
+                            : kmo_fade_out_level(bt - 500u, 500u);
+        kmo_dither_hline(c, 0, 0, 64, lvl);
+        kmo_dither_hline(c, 0, 127, 64, lvl);
+        kmo_dither_hline(c, 1, 1, 62, lvl / 2);
+        kmo_dither_hline(c, 1, 126, 62, lvl / 2);
+        for (int y = 0; y < 128; y++) {
+            kmo_dither_px(c, 0, y, lvl);
+            kmo_dither_px(c, 63, y, lvl);
+            kmo_dither_px(c, 1, y, lvl / 2);
+            kmo_dither_px(c, 62, y, lvl / 2);
+        }
+        br_dither_text_centered(c, 32, 60, "DROWNING", lvl);
     }
 
     /* Expanding sonar ping once the last bubble has popped (eased cycle). */

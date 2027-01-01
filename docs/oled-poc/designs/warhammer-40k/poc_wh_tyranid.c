@@ -7,6 +7,17 @@
  * static data. WPM changes the crawling clock; right presses are biomass.
  * All creature and terrain shapes are original geometric pixel art.
  *
+ * Motion: ease-out on the scuttle sub-steps, gap widening and spawn
+ * emergence; ease-in on the emergence-pip fade; Bayer dither for twinkles
+ * and pips. HERO: the brood cycle — the sac contracts 1 px in the frame
+ * before each spawn (anticipation), then the spawn pushes out on an eased
+ * curve with a Bayer-fading emergence pip (follow-through). SUPPORT: the
+ * crawling column — each bug eases into every scuttle step instead of
+ * teleporting on the clock edge, and the devoured gap widens on an eased
+ * curve. Stagger: spawns emerge 800 ms apart on independent cycles.
+ * TEXTURE: spores (Bayer twinkle), tendrils and orbiters (continuous loops).
+ * Beat durations are multiples of 100 ms.
+ *
  * Left:  nine tiny six-pixel bugs crawl right-to-left over a ruined
  *        terrain line. Their legs alternate between two masks, their
  *        bodies wobble on sin32, and a jagged devoured gap widens behind
@@ -23,6 +34,41 @@
 #define TY_GROUND_Y        96
 #define TY_SPAWN_CYCLE     2400u
 #define TY_SPAWN_ACTIVE    1200u
+
+/* --- Motion language (docs/oled-poc/MOTION_SPEC.md) --------------------
+ * Easing helpers on the integer sine, 4x4 Bayer dither for 1-bit fades.
+ * All beat durations are multiples of 100 ms (one frame at 10 fps).
+ * -------------------------------------------------------------------- */
+
+/* 4x4 Bayer matrix: simulated opacity 0..16 on a 1-bit panel. */
+static const uint8_t BAYER4[16] = {
+     0,  8,  2, 10,
+    12,  4, 14,  6,
+     3, 11,  1,  9,
+    15,  7, 13,  5
+};
+
+/* True when pixel (x, y) lights at the given dither opacity (0..16). */
+static bool bayer_lit(int x, int y, int opacity) {
+    if (opacity <= 0) return false;
+    if (opacity >= 16) return true;
+    return BAYER4[(y & 3) * 4 + (x & 3)] < opacity;
+}
+
+/* Ease-out (decelerate into rest): t in [0, 256] -> [0, 256]. */
+static int ease_out(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    int phase = (t * 8) / 256;  /* first quarter of the sine table */
+    return (kso_sin32((uint32_t)phase) * 256) / 127;
+}
+
+/* Ease-in (accelerate away): for exits and fade-outs. */
+static int ease_in(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    return 256 - ease_out(256 - t);
+}
 
 /* Original 6x6 left-facing bug: tail at upper right, body, then two legs.
  * The first four rows are shared; only the last two rows change gait. */
@@ -66,11 +112,18 @@ static const char *ty_format_u32(char *buf, uint32_t value) {
     return buf + i;
 }
 
-/* Each index owns one deterministic position on a wrapping 88-step track. */
-static int ty_bug_x(uint32_t step, int i) {
+/* Each index owns one deterministic position on a wrapping 88-step track.
+ * Within each step the bug eases into place (ease-out scuttle) instead of
+ * jumping on the clock edge — organic insect motion. */
+static int ty_bug_x(const kso_state_t *s, uint32_t step, int i) {
     uint32_t jitter = (ty_hash((uint32_t)i + 19u) >> 24) & 3u;
+    uint32_t rate = ty_step_rate(s->wpm);
+    uint32_t frac = s->now_ms % rate;
+    int eased = ease_out((int)(frac * 256u / rate));
     uint32_t travel = (step + 12u + (uint32_t)i * 9u + jitter) % TY_TRAVEL;
-    return 70 - (int)travel;
+    int pos = (int)travel * 256 - 256 + eased;
+    if (pos < 0) pos = 0;
+    return 70 - pos / 256;
 }
 
 static int ty_bug_y(uint32_t now_ms, int i) {
@@ -98,7 +151,9 @@ static void ty_spores(kso_canvas_t *c, uint32_t now_ms,
         int x = (int)((h >> 24) & 63u);
         int y = top + (int)((h >> 16) % (uint32_t)span);
         int twinkle = kso_sin32(now_ms / 230u + (uint32_t)i * 3u + seed);
-        if (twinkle > -105) {
+        /* Bayer twinkle: brightness fades through the dither matrix. */
+        int opacity = (twinkle + 127) * 16 / 254;
+        if (bayer_lit(x, y, opacity)) {
             kso_px(c, x, y, true);
             if (twinkle > 112) {
                 kso_px(c, x - 1, y, true);
@@ -194,10 +249,11 @@ static void ty_tendrils(kso_canvas_t *c, uint32_t now_ms) {
     }
 }
 
-/* Lobed brood sac with a pulsing crown and a dark geometric brood opening. */
-static void ty_synapse(kso_canvas_t *c, uint32_t now_ms) {
+/* Lobed brood sac with a pulsing crown and a dark geometric brood opening.
+ * contract is the 1-frame anticipation squeeze before a spawn emerges. */
+static void ty_synapse(kso_canvas_t *c, uint32_t now_ms, int contract) {
     int pulse = kso_sin32(now_ms / 210u);
-    int radius = 18 + pulse * 2 / 127;
+    int radius = 18 + pulse * 2 / 127 - contract;
     int lobe = 7 + (pulse + 127) / 254;
     int side = radius - 2;
 
@@ -231,19 +287,24 @@ static void ty_orbiters(kso_canvas_t *c, uint32_t now_ms) {
     }
 }
 
-/* Staggered young bugs leave the lower sac on independent 2.4 s cycles. */
+/* Staggered young bugs leave the lower sac on independent 2.4 s cycles,
+ * 800 ms apart. Emergence eases out; the pip Bayer-fades over 300 ms
+ * (follow-through). */
 static void ty_spawns(kso_canvas_t *c, uint32_t now_ms) {
     for (int i = 0; i < 3; i++) {
         uint32_t age = (now_ms + (uint32_t)i * 800u) % TY_SPAWN_CYCLE;
         if (age >= TY_SPAWN_ACTIVE) continue;
         int sway = kso_sin32(age / 90u + (uint32_t)i * 5u) * (int)age / 12000;
         int x = 32 + (i - 1) * 10 + sway;
-        int y = 64 + (int)(age * 26u / TY_SPAWN_ACTIVE);
+        /* Ease-out emergence: the spawn pushes out quickly, then slows. */
+        int y = 64 + ease_out((int)(age * 256u / TY_SPAWN_ACTIVE)) * 26 / 256;
         ty_draw_bug(c, x - 3, y, now_ms, i + 21);
-        if (age < 180u) {
-            kso_px(c, 32 + (i - 1) * 10, 63, true);
-            kso_px(c, 32 + (i - 1) * 10 - 1, 64, true);
-            kso_px(c, 32 + (i - 1) * 10 + 1, 64, true);
+        if (age < 300u) {
+            int opacity = 16 - ease_in((int)(age * 256u / 300u)) * 16 / 256;
+            int px = 32 + (i - 1) * 10;
+            if (bayer_lit(px, 63, opacity)) kso_px(c, px, 63, true);
+            if (bayer_lit(px - 1, 64, opacity)) kso_px(c, px - 1, 64, true);
+            if (bayer_lit(px + 1, 64, opacity)) kso_px(c, px + 1, 64, true);
         }
     }
 }
@@ -265,8 +326,9 @@ static void ty_biomass(kso_canvas_t *c, uint32_t presses) {
 static void render_left(kso_canvas_t *c, const kso_state_t *s) {
     uint32_t step = s->now_ms / ty_step_rate(s->wpm);
     uint32_t feed = step % TY_GAP_CYCLE;
-    int gap_x = ty_bug_x(step, 4) + 5;
-    int gap_w = 5 + (int)(feed * 20u / TY_GAP_CYCLE);
+    int gap_x = ty_bug_x(s, step, 4) + 5;
+    /* Ease-out widening: the devoured gap opens quickly, then slows. */
+    int gap_w = 5 + ease_out((int)(feed * 256u / TY_GAP_CYCLE)) * 20 / 256;
     char number[11];
 
     if (gap_x < 0) gap_x = 0;
@@ -280,7 +342,7 @@ static void render_left(kso_canvas_t *c, const kso_state_t *s) {
     ty_carve_gap(c, gap_x, gap_w);
 
     for (int i = 0; i < TY_BUG_COUNT; i++) {
-        ty_draw_bug(c, ty_bug_x(step, i), ty_bug_y(s->now_ms, i), s->now_ms, i);
+        ty_draw_bug(c, ty_bug_x(s, step, i), ty_bug_y(s->now_ms, i), s->now_ms, i);
     }
 
     kso_hline(c, 2, 106, 60, true);
@@ -289,10 +351,16 @@ static void render_left(kso_canvas_t *c, const kso_state_t *s) {
 }
 
 static void render_right(kso_canvas_t *c, const kso_state_t *s) {
+    /* Anticipation: the sac contracts 1 px in the frame before a spawn. */
+    bool due = false;
+    for (int i = 0; i < 3; i++) {
+        uint32_t a = (s->now_ms + (uint32_t)i * 800u) % TY_SPAWN_CYCLE;
+        if (a >= TY_SPAWN_CYCLE - 100u) due = true;
+    }
     kso_draw_text_centered(c, 32, 2, "SYNAPSE", true);
     kso_draw_text_centered(c, 32, 11, "BROOD", true);
     ty_spores(c, s->now_ms, 20, 31, 71u);
-    ty_synapse(c, s->now_ms);
+    ty_synapse(c, s->now_ms, due ? 1 : 0);
     ty_orbiters(c, s->now_ms);
     ty_spawns(c, s->now_ms);
     ty_biomass(c, s->right_presses);

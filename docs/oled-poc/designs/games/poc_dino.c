@@ -15,13 +15,48 @@
  * Right: the same world re-seeded, HI score (total presses) + big WPM digits;
  *        after 5 s idle the runner gives way to a GAME OVER box blinking
  *        every 500 ms. Footer: lock flags + held modifier letters.
+ *
+ * Motion: the jump keeps its parabolic arc (physical), quantized to a
+ *   400 ms window. Hero = dino jump on key press, support = scrolling world,
+ *   texture = clouds + dashed ground. Follow-through: Bayer-dithered landing
+ *   dust decays with ease_out over 100 ms after each landing. Restraint:
+ *   the GAME OVER box fades in once over 100 ms (Bayer) and holds steady
+ *   instead of blinking forever. All durations multiples of 100 ms.
  */
 #include "oled_canvas.h"
+
+/* --- Motion kit (docs/oled-poc/MOTION_SPEC.md): easing + Bayer dither --- */
+static const uint8_t BAYER4[16] = {
+     0,  8,  2, 10,
+    12,  4, 14,  6,
+     3, 11,  1,  9,
+    15,  7, 13,  5
+};
+
+/* t in [0,256] -> [0,256]; decelerate into rest (settles, fade decays). */
+static int ease_out(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    return (kso_sin32((uint32_t)((t * 8) / 256)) * 256) / 127;
+}
+
+/* Ordered-dither pixel: lit when the Bayer threshold is below `level` (0..16). */
+static void dither_px(kso_canvas_t *c, int x, int y, int level) {
+    if (level <= 0) return;
+    if (level >= 16 || BAYER4[(y & 3) * 4 + (x & 3)] < level) kso_px(c, x, y, true);
+}
+
+/* Ordered-dither filled rect (Bayer fade for 1-bit "opacity"). */
+static void dither_fill(kso_canvas_t *c, int x, int y, int w, int h, int level) {
+    for (int j = 0; j < h; j++)
+        for (int i = 0; i < w; i++)
+            dither_px(c, x + i, y + j, level);
+}
 
 #define GROUND_Y 106
 #define DINO_X    8
 #define LAP_MS    2400u                  /* cactus lap; positions re-hash */
-#define JUMP_MS   450u                   /* airborne window after a press  */
+#define JUMP_MS   400u                   /* airborne window after a press (quantized) */
 
 /* 10x12 dino, row-major MSB-first, 2 bytes per row. */
 static const uint8_t DINO_A[24] = {      /* run frame A: legs wide */
@@ -99,7 +134,7 @@ static int jump_height(const kso_state_t *s) {
 /* ground + scrolling dashes + cacti; seed shifts the whole world per half */
 static void draw_world(kso_canvas_t *c, const kso_state_t *s, uint32_t seed) {
     kso_hline(c, 0, GROUND_Y, 64, true);
-    int off = (int)((s->now_ms / 30u) % 12u);
+    int off = (int)(((s->now_ms / 100u) * 4u) % 12u);   /* 4 px per 100 ms, quantized */
     for (int x = 0; x < 64; x++) {
         if (((x + off) % 12) < 6) kso_px(c, x, GROUND_Y + 2, true);
     }
@@ -114,16 +149,26 @@ static void draw_world(kso_canvas_t *c, const kso_state_t *s, uint32_t seed) {
 }
 
 static void draw_dino(kso_canvas_t *c, const kso_state_t *s) {
-    const uint8_t *spr = ((s->now_ms / 120u) & 1u) ? DINO_B : DINO_A;
+    const uint8_t *spr = ((s->now_ms / 100u) & 1u) ? DINO_B : DINO_A;
     kso_blit_mask(c, DINO_X, GROUND_Y - 12 - jump_height(s), 10, 12, spr, true);
+    /* follow-through: Bayer-dithered landing dust decays over 100 ms */
+    if (s->last_press_ms != 0u) {
+        uint32_t t = s->now_ms - s->last_press_ms;
+        if (t >= JUMP_MS && t < JUMP_MS + 100u) {
+            int lvl = 16 - ease_out((int)((t - JUMP_MS) * 256u / 100u)) * 16 / 256;
+            dither_px(c, DINO_X + 2, GROUND_Y - 1, lvl);
+            dither_px(c, DINO_X + 6, GROUND_Y - 1, lvl);
+            dither_px(c, DINO_X + 9, GROUND_Y - 2, lvl / 2);
+        }
+    }
 }
 
 static void render_left(kso_canvas_t *c, const kso_state_t *s) {
     kso_draw_text(c, 2, 3, "SCORE", true);
     draw_num(c, 38, 3, (s->left_presses + s->right_presses) % 10000u, 4);
 
-    draw_cloud(c, 62 - (int)((s->now_ms / 120u) % 76u), 24);
-    draw_cloud(c, 62 - (int)(((s->now_ms / 120u) + 39u) % 76u), 40);
+    draw_cloud(c, 62 - (int)((s->now_ms / 100u) % 76u), 24);
+    draw_cloud(c, 62 - (int)(((s->now_ms / 100u) + 39u) % 76u), 40);
 
     draw_world(c, s, 0u);
     draw_dino(c, s);
@@ -155,22 +200,20 @@ static void render_right(kso_canvas_t *c, const kso_state_t *s) {
         }
     }
 
-    draw_cloud(c, 62 - (int)((s->now_ms / 120u) % 76u), 44);
-    draw_cloud(c, 62 - (int)(((s->now_ms / 120u) + 39u) % 76u), 56);
+    draw_cloud(c, 62 - (int)((s->now_ms / 100u) % 76u), 44);
+    draw_cloud(c, 62 - (int)(((s->now_ms / 100u) + 39u) % 76u), 56);
 
     draw_world(c, s, 0x5BD1u);
 
     bool idle = s->last_press_ms != 0u && (s->now_ms - s->last_press_ms) > 5000u;
     if (idle) {
-        if (((s->now_ms / 500u) & 1u) != 0u) {
-            kso_fill_round_rect(c, 9, 60, 46, 26, 4, true);
-            kso_draw_text_centered(c, 32, 65, "GAME", false);
-            kso_draw_text_centered(c, 32, 76, "OVER", false);
-        } else {
-            kso_round_rect(c, 9, 60, 46, 26, 4, true);
-            kso_draw_text_centered(c, 32, 65, "GAME", true);
-            kso_draw_text_centered(c, 32, 76, "OVER", true);
-        }
+        /* restraint: 100 ms Bayer fade-in, then hold steady (no blink loop) */
+        uint32_t age = s->now_ms - s->last_press_ms - 5000u;
+        int lvl = age < 100u ? (int)(age * 16u / 100u) : 16;
+        dither_fill(c, 9, 60, 46, 26, lvl);
+        kso_round_rect(c, 9, 60, 46, 26, 4, true);
+        kso_draw_text_centered(c, 32, 65, "GAME", false);
+        kso_draw_text_centered(c, 32, 76, "OVER", false);
     } else {
         draw_dino(c, s);
     }

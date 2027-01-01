@@ -11,14 +11,46 @@
  *        (now_ms % 2400) * 360 / 2400) carrying a wedge plus a dotted
  *        trailing arc. Five contacts are hashed from the total press count
  *        (so they relocate whenever keys are pressed): each lights when the
- *        beam crosses it, then decays 9 -> 3 -> 1 px over the next 1.5 s.
+ *        beam crosses it, then decays through Bayer dither over the next
+ *        1.5 s.
  *        Below: CONTACTS count (total presses % 10) and a matching pip row.
  * Right: a bigger 30 px-radius scope with the same sweep and one tracked
  *        contact, boxed and labeled with the last key, filling briefly when
  *        the beam crosses it. Readouts: DEPTH (total keys), KTS (wpm), BRG
  *        (the contact's bearing) and the layer name.
+ *
+ * Motion: the beam rotation is a continuous loop and stays linear per spec
+ *         (sonar_sin_deg already interpolates for smooth arcs). HERO = beam
+ *         + fresh contact ping; SUPPORT = contact decay (Bayer-dithered
+ *         density falloff over 1500 ms) and the tracked-contact label
+ *         (settles 100 ms after the ping); TEXTURE = trailing arc dots.
+ *         Follow-through: an ease-out ping ripple expands and fades over
+ *         300 ms after each beam crossing. All durations are multiples of
+ *         100 ms.
  */
 #include "oled_canvas.h"
+
+/* --- Motion language (docs/oled-poc/MOTION_SPEC.md) -----------------------
+ * Contact decay and ping ripples fade via 4x4 Bayer ordered dithering; the
+ * ripple radius eases out. The beam rotation is a continuous loop and stays
+ * linear per spec. All durations are multiples of 100 ms.
+ */
+static int ease_out(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    return (kso_sin32((uint32_t)((t * 8) / 256)) * 256) / 127;
+}
+
+static const uint8_t BAYER4[16] = {
+     0,  8,  2, 10,
+    12,  4, 14,  6,
+     3, 11,  1,  9,
+    15,  7, 13,  5
+};
+
+static bool dither_on(int x, int y, int opacity) {
+    return BAYER4[(y & 3) * 4 + (x & 3)] < opacity;
+}
 
 #define SONAR_PERIOD_MS 2400u   /* one full sweep rotation */
 #define SONAR_FADE_MS   1500u    /* contacts stay lit this long behind the beam */
@@ -134,9 +166,28 @@ static void render_left(kso_canvas_t *c, const kso_state_t *s) {
         sonar_polar(32, 60, (int)(cross_ms * 360u / SONAR_PERIOD_MS), r, &x, &y);
         uint32_t age = (sweep_ms + SONAR_PERIOD_MS - cross_ms) % SONAR_PERIOD_MS;
         if (age > SONAR_FADE_MS) continue;      /* the beam has not come back yet */
-        if (age < 400u) kso_fill_rect(c, x - 1, y - 1, 3, 3, true);
-        else if (age < 900u) kso_hline(c, x - 1, y, 3, true);
-        else kso_px(c, x, y, true);
+        /* Bayer-dithered decay: density falls smoothly over 1500 ms instead
+         * of three binary tiers. */
+        int op = (int)((SONAR_FADE_MS - age) * 16u / SONAR_FADE_MS);
+        for (int dy = -1; dy <= 1; dy++) {
+            for (int dx = -1; dx <= 1; dx++) {
+                if (dither_on(x + dx, y + dy, op)) kso_px(c, x + dx, y + dy, true);
+            }
+        }
+        if (age < 300u) {
+            /* follow-through: a dithered ping ripple expands with ease-out
+             * and fades over 300 ms after the beam crosses */
+            int r = 1 + ease_out((int)(age * 256u / 300u)) * 3 / 256;
+            int rop = (int)((300u - age) * 16u / 300u);
+            for (int dy = -r; dy <= r; dy++) {
+                for (int dx = -r; dx <= r; dx++) {
+                    int d2 = dx * dx + dy * dy;
+                    if (d2 <= r * r && d2 >= r * r - r && dither_on(x + dx, y + dy, rop)) {
+                        kso_px(c, x + dx, y + dy, true);
+                    }
+                }
+            }
+        }
     }
 
     unsigned count = total % 10u;
@@ -174,9 +225,19 @@ static void render_right(kso_canvas_t *c, const kso_state_t *s) {
     kso_rect(c, x - 2, y - 2, 5, 5, true);
     kso_px(c, x, y, true);
     uint32_t age = (sweep_ms + SONAR_PERIOD_MS - cross_ms) % SONAR_PERIOD_MS;
-    if (age < 400u) kso_fill_rect(c, x - 1, y - 1, 3, 3, true);   /* fresh ping */
+    if (age < 300u) {
+        /* fresh ping: Bayer-dithered fill fading over 300 ms */
+        int op = (int)((300u - age) * 16u / 300u);
+        for (int j = -1; j <= 1; j++) {
+            for (int i = -1; i <= 1; i++) {
+                if (dither_on(x + i, y + j, op)) kso_px(c, x + i, y + j, true);
+            }
+        }
+    }
 
+    /* Follow-through: the key label settles 100 ms after the ping. */
     const char *label = s->last_key[0] ? s->last_key : "-";
+    if (age < 100u) label = "";
     int lw = kso_text_width(label);
     int lx = x + 4;
     if (lx + lw > 63) lx = x - 4 - lw;

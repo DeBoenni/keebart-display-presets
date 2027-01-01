@@ -16,12 +16,82 @@
  *        and separate L/R rows report the full press totals.
  *
  * All artwork is original geometric pixel art, not a copied sprite or logo.
+ *
+ * Motion: (docs/oled-poc/MOTION_SPEC.md, "Premium Minimal")
+ * - Easing family: decelerate. Sluice irises open and the reservoir surge
+ *   rise on ease_out; the bubble rise-trail fades on ease_in; sluice irises
+ *   close on a symmetric ease_in_out. Linear motion remains only on
+ *   continuous loops (droplet flow, walker pace, drifting motes), which the
+ *   spec allows for ambient loops.
+ * - Layers: HERO left = the walker: 100ms anticipation dip then a 400ms
+ *   parabolic arc on each press (the sentry holds still as anchor). HERO
+ *   right = the reservoir surge: the waterline dips 1px for 100ms
+ *   (anticipation) then rises on a 400ms ease_out. SUPPORT = sluice irises
+ *   that ease open in a 100ms-staggered sequence (gate 1 trails gate 0) and
+ *   close symmetrically, hatch rows wetting in a 100ms-staggered Bayer
+ *   ripple capped at 500ms, and bubble rise-trails that fade for 200ms
+ *   after the surge lands (follow-through). TEXTURE = droplet flow, sky
+ *   motes, sand drift, waterline sine, bubbles.
+ * - Timing: every duration and phase divisor is a multiple of 100ms
+ *   (100/200/400/500/600/1500/1700/2000ms; flow steps from a quantized
+ *   table). Binary on/off transitions (gate sparkle, alarm) became Bayer
+ *   dithered pulses.
  */
 #include "oled_canvas.h"
 
 #define DC_ARRAY_COUNT(a) ((uint32_t)(sizeof(a) / sizeof((a)[0])))
 #define DC_WATER_BOTTOM 79
 #define DC_WATER_RANGE 50
+
+/* --- Motion toolkit (see docs/oled-poc/MOTION_SPEC.md) --- */
+
+/* 4x4 Bayer matrix: a pixel is on when BAYER4[(y&3)*4+(x&3)] < level. */
+static const uint8_t BAYER4[16] = {
+     0,  8,  2, 10,
+    12,  4, 14,  6,
+     3, 11,  1,  9,
+    15,  7, 13,  5
+};
+
+/* Ordered-dither "opacity" test, level 0..16 (16 = fully on). */
+static bool dither_hit(int x, int y, int level) {
+    if (level <= 0) return false;
+    if (level >= 16) return true;
+    return BAYER4[(y & 3) * 4 + (x & 3)] < (uint8_t)level;
+}
+
+static void dither_px(kso_canvas_t *c, int x, int y, int level) {
+    kso_px(c, x, y, dither_hit(x, y, level));
+}
+
+/* Ease-out (decelerate into rest): t in [0,256] -> [0,256]. */
+static int ease_out(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    int phase = (t * 8) / 256;  /* first quarter of the sine table */
+    return (kso_sin32((uint32_t)phase) * 256) / 127;
+}
+
+/* Ease-in (accelerate away): mirror of ease_out. */
+static int ease_in(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    return 256 - ease_out(256 - t);
+}
+
+/* Ease-in-out (symmetric): t in [0,256] -> [0,256]. */
+static int ease_in_out(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    if (t < 128) return ease_in(t * 2) / 2;
+    return 128 + ease_out((t - 128) * 2) / 2;
+}
+
+/* Elapsed ms -> fixed-point progress [0,256] over duration_ms. */
+static int progress256(uint32_t elapsed_ms, uint32_t duration_ms) {
+    if (elapsed_ms >= duration_ms) return 256;
+    return (int)(elapsed_ms * 256u / duration_ms);
+}
 
 typedef struct {
     int8_t x;
@@ -75,6 +145,11 @@ static const uint8_t DC_INHABITANT_B[7] = {
     0xA0u  /* #.#.. */
 };
 
+/* Flow step per energy level — every entry a multiple of 100ms. */
+static const uint32_t DC_FLOW_STEPS[9] = {
+    600u, 500u, 400u, 400u, 300u, 300u, 200u, 200u, 100u
+};
+
 static uint32_t dc_hash(uint32_t i, uint32_t salt) {
     return (i * 2654435761u + 97u + salt) >> 24;
 }
@@ -89,16 +164,28 @@ static uint32_t dc_press_age(const kso_state_t *s) {
 }
 
 static bool dc_recent_press(const kso_state_t *s) {
-    return s->last_press_ms != 0u && dc_press_age(s) < 1400u;
+    return s->last_press_ms != 0u && dc_press_age(s) < 1500u;
 }
 
-/* A recent press opens both gates; modifiers can hold either one open. */
-static bool dc_gate_open(const kso_state_t *s, int gate) {
-    if (dc_recent_press(s)) return true;
+/* Sluice iris position 0..256 (0 closed, 256 open). A press eases both
+ * gates open in a 100ms-staggered sequence (gate 1 trails gate 0 by one
+ * frame); modifiers hold their gate fully open with no animation; when
+ * the press window expires the iris closes on a symmetric ease_in_out. */
+static int dc_gate_amount(const kso_state_t *s, int gate) {
     if (gate == 0) {
-        return (s->mods & (KSO_MOD_CTRL | KSO_MOD_ALT)) != 0;
+        if ((s->mods & (KSO_MOD_CTRL | KSO_MOD_ALT)) != 0) return 256;
+    } else if ((s->mods & (KSO_MOD_SHIFT | KSO_MOD_GUI)) != 0) {
+        return 256;
     }
-    return (s->mods & (KSO_MOD_SHIFT | KSO_MOD_GUI)) != 0;
+    if (s->last_press_ms == 0u) return 0;
+    uint32_t age = dc_press_age(s);
+    uint32_t delay = (uint32_t)gate * 100u;  /* 1-frame stagger */
+    if (age < delay) return 0;
+    uint32_t t = age - delay;
+    if (t < 200u) return ease_out(progress256(t, 200u));
+    if (t < 1500u) return 256;
+    if (t < 1700u) return 256 - ease_in_out(progress256(t - 1500u, 200u));
+    return 0;
 }
 
 /* Bounded 0..8 intensity keeps all flow divisors and geometry small. */
@@ -110,7 +197,9 @@ static int dc_flow_intensity(const kso_state_t *s) {
 }
 
 static uint32_t dc_flow_step_ms(int energy) {
-    return 240u - (uint32_t)energy * 22u;
+    if (energy < 0) energy = 0;
+    if (energy > 8) energy = 8;
+    return DC_FLOW_STEPS[energy];
 }
 
 /* Demo reserve model: typing replenishes, then idle slowly drains the tank. */
@@ -123,7 +212,7 @@ static uint8_t dc_water_level(const kso_state_t *s) {
     if (dc_recent_press(s)) level += 12u;
     if (level > 96u) level = 96u;
     if (idle > 120000u) idle = 120000u;
-    decay = idle > 2000u ? (idle - 2000u) / 1500u : 0u;
+    decay = idle > 2000u ? (idle - 2000u) / 2000u : 0u;
     if (decay + 6u >= level) return 6u;
     return (uint8_t)(level - decay);
 }
@@ -232,7 +321,9 @@ static void dc_pipe_path(kso_canvas_t *c, const dc_point_t *path, uint32_t count
     }
 }
 
-/* Press count offsets every route, so a key event visibly advances the flow. */
+/* Press count offsets every route, so a key event visibly advances the flow.
+ * Droplets run at constant speed: this is a continuous ambient loop, where
+ * the spec permits linear motion. */
 static void dc_flow_on_path(kso_canvas_t *c, const kso_state_t *s,
                             const dc_point_t *path, uint32_t count, int drops,
                             uint32_t salt, const uint8_t *mask, int mask_h) {
@@ -251,22 +342,30 @@ static void dc_flow_on_path(kso_canvas_t *c, const kso_state_t *s,
     }
 }
 
-/* A dark open gate passes droplets; a filled closed gate blocks them. */
-static void dc_gate(kso_canvas_t *c, int x, int y, bool open, bool active,
+/* A dark open gate passes droplets; a filled closed gate blocks them.
+ * `amount` (0..256) is the eased iris position: the blocker shrinks from
+ * both ends as the sluice opens. The active sparkle is a Bayer-dithered
+ * pulse on a 100ms-quantized sine instead of a binary blink. */
+static void dc_gate(kso_canvas_t *c, int x, int y, int amount, bool active,
                     uint32_t now_ms) {
     kso_fill_rect(c, x - 3, y - 3, 7, 7, false);
     kso_rect(c, x - 3, y - 3, 7, 7, true);
-    if (open) {
+    if (amount >= 256) {
         kso_vline(c, x - 2, y - 2, 5, true);
         kso_vline(c, x + 2, y - 2, 5, true);
-    } else {
+    } else if (amount <= 0) {
         kso_fill_rect(c, x - 2, y - 2, 5, 5, true);
+    } else {
+        int h = 5 - (5 * amount) / 256;
+        kso_fill_rect(c, x - 2, y - 2, 5, h, true);
+        kso_fill_rect(c, x - 2, y + 3 - h, 5, h, true);
     }
-    if (active && kso_sin32(now_ms / 120u) > 60) {
-        kso_px(c, x - 4, y - 4, true);
-        kso_px(c, x + 4, y - 4, true);
-        kso_px(c, x - 4, y + 4, true);
-        kso_px(c, x + 4, y + 4, true);
+    if (active) {
+        int level = 8 + (kso_sin32(now_ms / 200u) * 8) / 127;
+        dither_px(c, x - 4, y - 4, level);
+        dither_px(c, x + 4, y - 4, level);
+        dither_px(c, x - 4, y + 4, level);
+        dither_px(c, x + 4, y + 4, level);
     }
 }
 
@@ -308,11 +407,22 @@ static void dc_inhabitant(kso_canvas_t *c, int x, int y, bool step_b) {
     kso_px(c, x + 2, y + 2, false); /* narrow dark face opening */
 }
 
+/* HERO hop envelope for the walker: 100ms anticipation dip (1px down),
+ * then a 400ms parabolic arc (sine half-period, 3px up) landing at zero. */
+static int dc_hop_offset(uint32_t age) {
+    if (age >= 500u) return 0;
+    if (age < 100u) return 1;  /* anticipation dip */
+    int p = progress256(age - 100u, 400u);
+    return -(kso_sin32((uint32_t)(p / 16)) * 3) / 127;
+}
+
 static void dc_surface(kso_canvas_t *c, const kso_state_t *s) {
     uint32_t total = dc_press_total(s);
+    uint32_t age = dc_press_age(s);
     int old_y = dc_surface_y(0);
 
-    /* An angular sun and hashed, slowly drifting sky motes. */
+    /* An angular sun and hashed, slowly drifting sky motes. Mote divisors
+     * are quantized to 100ms multiples (100/200/300ms). */
     kso_line(c, 52, 11, 56, 15, true);
     kso_line(c, 56, 15, 52, 19, true);
     kso_line(c, 52, 19, 48, 15, true);
@@ -321,7 +431,7 @@ static void dc_surface(kso_canvas_t *c, const kso_state_t *s) {
     kso_vline(c, 52, 9, 2, true);
     for (uint32_t i = 0u; i < 10u; i++) {
         uint32_t h = dc_hash(i + 11u, 23u);
-        int x = (int)((h + s->now_ms / (90u + i * 7u)) % 64u);
+        int x = (int)((h + s->now_ms / (100u + (i % 3u) * 100u)) % 64u);
         int y = 11 + (int)((h * 7u + i * 13u) % 17u);
         if (x > 45 && y < 22) continue;
         kso_px(c, x, y, true);
@@ -334,16 +444,19 @@ static void dc_surface(kso_canvas_t *c, const kso_state_t *s) {
     }
     for (uint32_t i = 0u; i < 7u; i++) {
         uint32_t h = dc_hash(i + 31u, 9u);
-        int x = (int)((h + s->now_ms / (65u + i * 5u)) % 64u);
+        int x = (int)((h + s->now_ms / (100u + (i & 1u) * 100u)) % 64u);
         int y = dc_surface_y(x) - 1 - (int)(i & 1u);
         kso_px(c, x, y, true);
     }
 
-    /* One walker and one sentry are original geometric robed figures. */
+    /* One walker and one sentry are original geometric robed figures. The
+     * walker is the HERO: it dips for 100ms (anticipation) then rides a
+     * 400ms arc on each press; the sentry holds still as the anchor. */
     int walker_x = 2 + (int)((s->now_ms / 300u + total * 3u) % 36u);
     int walker_y = dc_surface_y(walker_x + 2) - 7;
+    if (s->last_press_ms != 0u) walker_y += dc_hop_offset(age);
     int sentry_y = dc_surface_y(51) - 7;
-    bool step_b = ((s->now_ms / 280u) & 1u) != 0u;
+    bool step_b = ((s->now_ms / 300u) & 1u) != 0u;
     dc_inhabitant(c, walker_x, walker_y, step_b);
     dc_inhabitant(c, 49, sentry_y, !step_b);
     kso_vline(c, 55, sentry_y + 1, 7, true); /* sentry staff */
@@ -364,8 +477,8 @@ static void render_left(kso_canvas_t *c, const kso_state_t *s) {
     uint32_t total = dc_press_total(s);
     uint32_t salt = (total % 251u) + (uint32_t)s->layer * 17u;
     const char *lname = s->layer_name[0] ? s->layer_name : "BASE";
-    bool gate_a = dc_gate_open(s, 0);
-    bool gate_b = dc_gate_open(s, 1);
+    int gate_a = dc_gate_amount(s, 0);
+    int gate_b = dc_gate_amount(s, 1);
 
     kso_draw_text_centered(c, 32, 1, "SIETCH", true);
     dc_surface(c, s);
@@ -391,8 +504,27 @@ static void render_left(kso_canvas_t *c, const kso_state_t *s) {
 static void dc_reservoir(kso_canvas_t *c, const kso_state_t *s, int energy,
                          uint32_t salt) {
     uint8_t level = dc_water_level(s);
-    int surface = DC_WATER_BOTTOM - (int)((uint32_t)DC_WATER_RANGE * level / 100u);
+    uint32_t age = dc_press_age(s);
+    int surface_target =
+        DC_WATER_BOTTOM - (int)((uint32_t)DC_WATER_RANGE * level / 100u);
     uint32_t step = dc_flow_step_ms(energy);
+
+    /* HERO: the surge. For 100ms after a press the waterline dips 1px
+     * (anticipation), then rises to the new level on a 400ms ease_out. */
+    int surface = surface_target;
+    if (s->last_press_ms != 0u && age < 500u && level > 6u) {
+        int old_level = (int)level - 12;  /* strip the recent-press bonus */
+        if (old_level < 6) old_level = 6;
+        int old_surface =
+            DC_WATER_BOTTOM - (int)((uint32_t)DC_WATER_RANGE *
+                                    (uint32_t)old_level / 100u);
+        if (age < 100u) {
+            surface = old_surface + 1;  /* anticipation dip */
+        } else {
+            int e = ease_out(progress256(age - 100u, 400u));
+            surface = old_surface + (surface_target - old_surface) * e / 256;
+        }
+    }
 
     kso_rect(c, 7, 23, 50, 60, true);
     kso_fill_rect(c, 10, 26, 44, 54, false);
@@ -403,37 +535,62 @@ static void dc_reservoir(kso_canvas_t *c, const kso_state_t *s, int energy,
     kso_line(c, 10, 75, 15, 79, true);
     kso_line(c, 53, 75, 48, 79, true);
 
-    /* Sparse horizontal water hatching leaves the monochrome scene readable. */
-    for (int y = surface + 4; y <= DC_WATER_BOTTOM; y += 3) {
+    /* Sparse horizontal water hatching leaves the monochrome scene readable.
+     * SUPPORT: the five rows under the waterline wet in a 100ms-staggered
+     * Bayer ripple (500ms cap) as the surge lands. */
+    int row_idx = 0;
+    for (int y = surface + 4; y <= DC_WATER_BOTTOM; y += 3, row_idx++) {
+        int hatch = 16;
+        if (s->last_press_ms != 0u && age < 600u && row_idx < 5) {
+            uint32_t done = (uint32_t)(row_idx + 1) * 100u;
+            if (age < done) {
+                hatch = (ease_out(progress256(age, done)) * 16) / 256;
+            }
+        }
         int start = 11 + ((y / 3) & 1) * 2;
         for (int x = start; x < 53; x += 5) {
-            kso_hline(c, x, y, 2, true);
+            if (hatch >= 16) {
+                kso_hline(c, x, y, 2, true);
+            } else {
+                dither_px(c, x, y, hatch);
+                dither_px(c, x + 1, y, hatch);
+            }
         }
     }
 
     /* A continuous integer-sine waterline, with a dotted second crest. */
     int old_x = 10;
-    int old_y = surface + (kso_sin32(s->now_ms / 160u + 3u) * 2) / 127;
+    int old_y = surface + (kso_sin32(s->now_ms / 200u + 3u) * 2) / 127;
     for (int x = 11; x <= 53; x++) {
         int y = surface +
-                (kso_sin32(s->now_ms / 160u + (uint32_t)x / 3u) * 2) / 127;
+                (kso_sin32(s->now_ms / 200u + (uint32_t)x / 3u) * 2) / 127;
         kso_line(c, old_x, old_y, x, y, true);
         if ((x & 3) == 0) kso_px(c, x, y + 2, true);
         old_x = x;
         old_y = y;
     }
 
-    /* WPM-driven bubbles rise only when enough water covers them. */
+    /* WPM-driven bubbles rise only when enough water covers them.
+     * Follow-through: for 200ms after the surge lands, each bubble keeps a
+     * dithered rise-trail that fades on ease_in (trailing elements settle
+     * one frame after the hero stops). */
     int span = DC_WATER_BOTTOM - surface - 4;
     if (span > 4) {
         for (int i = 0; i < 1 + energy / 2; i++) {
             uint32_t h = dc_hash((uint32_t)i + 71u, salt);
             int y = DC_WATER_BOTTOM -
-                    (int)((s->now_ms / (step + 30u) + (uint32_t)i * 7u + h) %
+                    (int)((s->now_ms / step + (uint32_t)i * 7u + h) %
                           (uint32_t)span);
             int x = 14 + (int)(h % 36u) +
-                    (kso_sin32(s->now_ms / 150u + (uint32_t)i * 7u) * 2) / 127;
-            if (y > surface + 2) kso_fill_circle(c, x, y, 1, true);
+                    (kso_sin32(s->now_ms / 200u + (uint32_t)i * 7u) * 2) / 127;
+            if (y > surface + 2) {
+                kso_fill_circle(c, x, y, 1, true);
+                if (s->last_press_ms != 0u && age >= 500u && age < 700u) {
+                    int trail =
+                        16 - (ease_in(progress256(age - 500u, 200u)) * 16) / 256;
+                    dither_px(c, x, y + 2, trail);
+                }
+            }
         }
     }
 
@@ -444,12 +601,21 @@ static void dc_reservoir(kso_canvas_t *c, const kso_state_t *s, int energy,
     }
 }
 
-static void dc_alarm_diamond(kso_canvas_t *c, int cx, int cy) {
-    kso_px(c, cx, cy - 2, true);
-    kso_hline(c, cx - 1, cy - 1, 3, true);
-    kso_hline(c, cx - 2, cy, 5, true);
-    kso_hline(c, cx - 1, cy + 1, 3, true);
-    kso_px(c, cx, cy + 2, true);
+/* Bayer-dithered alarm diamond: `level` 0..16 simulates the pulse. */
+static void dc_alarm_diamond(kso_canvas_t *c, int cx, int cy, int level) {
+    dither_px(c, cx, cy - 2, level);
+    dither_px(c, cx - 1, cy - 1, level);
+    dither_px(c, cx, cy - 1, level);
+    dither_px(c, cx + 1, cy - 1, level);
+    dither_px(c, cx - 2, cy, level);
+    dither_px(c, cx - 1, cy, level);
+    dither_px(c, cx, cy, level);
+    dither_px(c, cx + 1, cy, level);
+    dither_px(c, cx + 2, cy, level);
+    dither_px(c, cx - 1, cy + 1, level);
+    dither_px(c, cx, cy + 1, level);
+    dither_px(c, cx + 1, cy + 1, level);
+    dither_px(c, cx, cy + 2, level);
 }
 
 static void render_right(kso_canvas_t *c, const kso_state_t *s) {
@@ -457,8 +623,10 @@ static void render_right(kso_canvas_t *c, const kso_state_t *s) {
     uint32_t total = dc_press_total(s);
     uint32_t salt = (total % 251u) + (uint32_t)s->layer * 17u;
     const char *lname = s->layer_name[0] ? s->layer_name : "BASE";
-    bool inlet_open = dc_gate_open(s, 0);
-    bool outlet_open = dc_gate_open(s, 1);
+    int inlet_amount = dc_gate_amount(s, 0);
+    int outlet_amount = dc_gate_amount(s, 1);
+    bool inlet_open = inlet_amount > 128;
+    bool outlet_open = outlet_amount > 128;
 
     kso_draw_text_centered(c, 32, 1, "CISTERN", true);
     kso_draw_marquee_centered(c, 1, 62, 10, lname, s->now_ms, true);
@@ -466,8 +634,8 @@ static void render_right(kso_canvas_t *c, const kso_state_t *s) {
     dc_pipe_path(c, DC_INLET_PATH, DC_ARRAY_COUNT(DC_INLET_PATH));
     dc_pipe_path(c, DC_OUTLET_PATH, DC_ARRAY_COUNT(DC_OUTLET_PATH));
     dc_reservoir(c, s, energy, salt);
-    dc_gate(c, 7, 52, inlet_open, (s->layer & 1u) == 0u, s->now_ms);
-    dc_gate(c, 56, 60, outlet_open, (s->layer & 1u) != 0u, s->now_ms);
+    dc_gate(c, 7, 52, inlet_amount, (s->layer & 1u) == 0u, s->now_ms);
+    dc_gate(c, 56, 60, outlet_amount, (s->layer & 1u) != 0u, s->now_ms);
 
     dc_flow_on_path(c, s, DC_INLET_PATH, DC_ARRAY_COUNT(DC_INLET_PATH),
                     1 + energy / 3, salt + 53u, DC_PIPE_DROP, 3);
@@ -496,10 +664,11 @@ static void render_right(kso_canvas_t *c, const kso_state_t *s) {
     dc_status_cell(c, 55, 94, 'G', (s->mods & KSO_MOD_GUI) != 0);
     if (inlet_open || outlet_open) kso_hline(c, 7, 101, 18, true);
 
-    /* Lock cells and a blinking geometric alarm when any lock is active. */
+    /* Lock cells and a Bayer-pulsed geometric alarm when any lock is active. */
     kso_draw_text(c, 0, 103, "ALM", true);
-    if (s->locks != 0u && kso_sin32(s->now_ms / 130u) > -30) {
-        dc_alarm_diamond(c, 21, 106);
+    if (s->locks != 0u) {
+        int level = 8 + (kso_sin32(s->now_ms / 200u) * 8) / 127;
+        dc_alarm_diamond(c, 21, 106, level);
     }
     dc_status_cell(c, 27, 103, 'N', (s->locks & KSO_LOCK_NUM) != 0);
     dc_status_cell(c, 36, 103, 'C', (s->locks & KSO_LOCK_CAPS) != 0);

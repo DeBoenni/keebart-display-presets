@@ -7,6 +7,16 @@
  * simulation state is retained. This is an original geometric homage with
  * no copied sprites, logos, character designs, or trade dress.
  *
+ * Motion: ease-out on the spark throw and rev surge; ease-in on the spark
+ * and exhaust fades; Bayer dither for all fade-outs. HERO: the press burst
+ * — tip flash (100 ms) then ballistic sparks on eased arcs with integer
+ * gravity. SUPPORT: exhaust puffs stagger 100 ms apart (400 ms cap) and
+ * outlive the sparks (follow-through); the REV surge decays on an eased
+ * 1400 ms curve. TEXTURE: tooth scroll and sprocket spin are continuous
+ * loops (linear per spec). Anticipation: the chain catches for one frame
+ * (100 ms) on the press before surging. Beat durations are multiples of
+ * 100 ms.
+ *
  * Left:  a stubby upright chainsword with a pointed blade, a scrolling tooth
  *        strip, a vented motor housing, an angular guard and a ribbed grip.
  *        Tooth speed rises with WPM. Presses throw sparks from the tip and
@@ -18,9 +28,44 @@
 
 #define CS_SPARK_MS     700u
 #define CS_EXHAUST_MS   1200u
-#define CS_PUFF_MS      720u
+#define CS_PUFF_MS      700u
 #define CS_TOOTH_Y      27
 #define CS_TOOTH_SPAN   28u
+
+/* --- Motion language (docs/oled-poc/MOTION_SPEC.md) --------------------
+ * Easing helpers on the integer sine, 4x4 Bayer dither for 1-bit fades.
+ * All beat durations are multiples of 100 ms (one frame at 10 fps).
+ * -------------------------------------------------------------------- */
+
+/* 4x4 Bayer matrix: simulated opacity 0..16 on a 1-bit panel. */
+static const uint8_t BAYER4[16] = {
+     0,  8,  2, 10,
+    12,  4, 14,  6,
+     3, 11,  1,  9,
+    15,  7, 13,  5
+};
+
+/* True when pixel (x, y) lights at the given dither opacity (0..16). */
+static bool bayer_lit(int x, int y, int opacity) {
+    if (opacity <= 0) return false;
+    if (opacity >= 16) return true;
+    return BAYER4[(y & 3) * 4 + (x & 3)] < opacity;
+}
+
+/* Ease-out (decelerate into rest): t in [0, 256] -> [0, 256]. */
+static int ease_out(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    int phase = (t * 8) / 256;  /* first quarter of the sine table */
+    return (kso_sin32((uint32_t)phase) * 256) / 127;
+}
+
+/* Ease-in (accelerate away): for exits and fade-outs. */
+static int ease_in(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    return 256 - ease_out(256 - t);
+}
 
 /* Original 8x8 spark flash, row-major and MSB-first. */
 static const uint8_t CS_SPARK_MASK[8] = {
@@ -45,13 +90,14 @@ static uint32_t cs_step_ms(uint8_t wpm) {
     return 120u - (uint32_t)wpm;
 }
 
-/* Rev level 0..8: WPM sets the baseline and a recent press adds a surge. */
-static int cs_rev_level(const kso_state_t *s) {
+/* Rev level 0..8: WPM sets the baseline and a recent press adds a surge.
+ * The surge decays on an ease-out curve; lag_ms samples it late so trailing
+ * layers can settle one frame after the hero (follow-through). */
+static int cs_rev_level(const kso_state_t *s, uint32_t lag_ms) {
     int level = (int)(s->wpm / 18u);
-    uint32_t age = s->now_ms - s->last_press_ms;
-    if (s->last_press_ms != 0u) {
-        if (age < 450u) level += 3;
-        else if (age < 1400u) level += 1;
+    uint32_t age = s->now_ms - s->last_press_ms - lag_ms;
+    if (s->last_press_ms != 0u && age < 1400u) {
+        level += 1 + ease_out((int)((1400u - age) * 256u / 1400u)) / 128;
     }
     if (level > 8) level = 8;
     return level;
@@ -73,24 +119,31 @@ static void cs_draw_u8(kso_canvas_t *c, int x, int y, uint8_t value) {
     kso_draw_text(c, x, y, buf + i, true);
 }
 
-/* A press produces ten deterministic ballistic sparks and a brief tip flash. */
+/* A press produces ten deterministic ballistic sparks and a brief tip flash.
+ * Ease-out throw: sparks fly fast off the tip, then decelerate against
+ * integer gravity — a ballistic arc, not a linear radial. The last 200 ms
+ * fade through the Bayer matrix instead of a hard blink. */
 static void cs_sparks(kso_canvas_t *c, int tip_x, int tip_y,
                       uint32_t age, uint32_t seed) {
     if (age >= CS_SPARK_MS) return;
-    if (age < 130u) {
+    if (age < 100u) {
         kso_blit_mask(c, tip_x - 4, tip_y - 4, 8, 8, CS_SPARK_MASK, true);
+    }
+    int opacity = 16;
+    if (age >= 500u) {
+        opacity = 16 - ease_in((int)((age - 500u) * 256u / 200u)) * 16 / 256;
     }
     for (int i = 0; i < 10; i++) {
         uint32_t h = cs_hash((uint32_t)i, seed);
         uint32_t phase = 8u + (h & 15u);       /* upward semicircle */
         uint32_t speed = 18u + ((h >> 3) & 15u);
-        int dist = (int)(age * speed / CS_SPARK_MS);
+        int dist = ease_out((int)(age * 256u / CS_SPARK_MS)) * (int)speed / 256;
         int x = tip_x + kso_sin32(phase) * dist / 127;
         int y = tip_y + kso_sin32(phase + 8u) * dist / 127;
         y += (int)(age * age / 18000u);        /* integer gravity */
-        if (age > 450u && (((age / 70u) + (uint32_t)i) & 1u) != 0u) continue;
+        if (!bayer_lit(x, y, opacity)) continue;
         kso_px(c, x, y, true);
-        if (age < 360u) {
+        if (age < 400u) {
             kso_px(c, x + 1, y, true);
             kso_px(c, x, y + 1, true);
             kso_px(c, x + 1, y + 1, true);
@@ -98,35 +151,55 @@ static void cs_sparks(kso_canvas_t *c, int tip_x, int tip_y,
     }
 }
 
-/* Four staggered hollow puffs rise, wobble and twinkle out after a press. */
+/* Four staggered hollow puffs rise, wobble and Bayer-fade out after a press.
+ * Support stagger: puffs leave the port 100 ms apart (400 ms cap) and each
+ * fades per-pixel through the Bayer matrix over its last 200 ms. */
 static void cs_exhaust(kso_canvas_t *c, int origin_x, int origin_y, int direction,
                        uint32_t age, uint32_t seed) {
     if (age >= CS_EXHAUST_MS) return;
     for (int i = 0; i < 4; i++) {
-        uint32_t start = (uint32_t)i * 120u;
+        uint32_t start = (uint32_t)i * 100u;
         uint32_t t;
         uint32_t h;
         int x;
         int y;
+        int opacity = 16;
         if (age < start) continue;
         t = age - start;
         if (t >= CS_PUFF_MS) continue;
-        if (t > 480u && (((t / 90u) + (uint32_t)i) & 1u) != 0u) continue;
+        if (t >= 500u) {
+            opacity = 16 - ease_in((int)((t - 500u) * 256u / 200u)) * 16 / 256;
+        }
         h = cs_hash((uint32_t)i, seed);
         x = origin_x + direction * (1 + (int)(t / 250u) + (int)(h & 1u));
         y = origin_y - (int)(t / 45u) - i * 2;
         x += kso_sin32(age / 160u + (uint32_t)i * 7u + (seed & 7u)) * 2 / 127;
-        if (t < 140u) {
-            kso_fill_circle(c, x, y, 1, true);
+        if (t < 100u) {
+            if (bayer_lit(x, y, opacity)) kso_fill_circle(c, x, y, 1, true);
         } else {
-            kso_blit_mask(c, x - 4, y - 4, 8, 8, CS_PUFF_MASK, true);
+            for (int r = 0; r < 8; r++) {
+                for (int col = 0; col < 8; col++) {
+                    if ((CS_PUFF_MASK[r] & (uint8_t)(0x80u >> col)) == 0) continue;
+                    int px = x - 4 + col;
+                    int py = y - 4 + r;
+                    if (bayer_lit(px, py, opacity)) kso_px(c, px, py, true);
+                }
+            }
         }
     }
 }
 
 /* Teeth move down the right blade edge through a 28-pixel repeating strip. */
 static void cs_teeth(kso_canvas_t *c, const kso_state_t *s) {
-    uint32_t scroll = (s->now_ms / cs_step_ms(s->wpm)) % CS_TOOTH_SPAN;
+    uint32_t age = s->now_ms - s->last_press_ms;
+    uint32_t scroll;
+    if (s->last_press_ms != 0u && age < 100u) {
+        /* Anticipation: the chain catches for one frame on the press before
+         * the rev surge carries it — a counter-move, not a jump. */
+        scroll = (s->last_press_ms / cs_step_ms(s->wpm)) % CS_TOOTH_SPAN;
+    } else {
+        scroll = (s->now_ms / cs_step_ms(s->wpm)) % CS_TOOTH_SPAN;
+    }
     kso_vline(c, 41, 26, 32, true);
     kso_vline(c, 48, 27, 30, true);
     for (int i = 0; i < 7; i++) {
@@ -210,7 +283,7 @@ static void render_left(kso_canvas_t *c, const kso_state_t *s) {
 
 static void render_right(kso_canvas_t *c, const kso_state_t *s) {
     uint32_t age = s->now_ms - s->last_press_ms;
-    int level = cs_rev_level(s);
+    int level = cs_rev_level(s, 0u);
     kso_draw_text_centered(c, 32, 2, "MOTOR", true);
     kso_round_rect(c, 3, 13, 58, 78, 7, true);
     kso_fill_rect(c, 6, 16, 2, 2, true);

@@ -5,17 +5,29 @@
  * Fractal-plant L-system grown with integer turtle steps, inspired by
  * TurtleAnimations core/fractal_engine.py (l_system / draw_l_system):
  * axiom X, X -> F+[[X]-X]-F[-FX]+X, F -> FF, turn 25 deg. The depth cycles
- * 2..4 with now_ms, the plant grows progressively, and the root heading sways
- * (rotation phase, one full sway period = 32*20 = 640 ms) so the plant
- * visibly rotates within any 300 ms window. The expansion is
+ * 2..4 with now_ms (3000 ms per depth), the plant grows progressively, and
+ * the root heading sways (one full sway period = 32*100 = 3200 ms) so the
+ * plant visibly rotates within any 300 ms window. The expansion is
  * walked recursively twice per frame with zero stored state: pass 1 takes
  * the bounding box, pass 2 auto-fits scale/offset and draws the first k
  * segments, so the plant always stays on the panel while it grows.
  * Left:  the growing plant, auto-fitted into the panel, with a tip dot.
  * Right: depth, drawn/total segment count, rule label, angle and a
  *         progress bar for the current growth cycle.
+ *
+ * Motion: all beat timers quantized to 100 ms (3000 ms growth cycle,
+ * 100 ms sway steps). Hero: the growing plant + tip dot. Support: depth /
+ * segment readouts, progress bar, depth pips. Texture: frame border.
+ * The linear growth is replaced by an ease-out curve (kmo_ease_out_long
+ * over 3000 ms) — the plant shoots up and gently completes its bloom.
+ * Each depth change is the "wow" beat: the new plant fades in over
+ * 100 ms via Bayer dither (eased entrance), the tip dot pulls 1 px toward
+ * the root during the 100 ms before the change (anticipation), and the
+ * active depth pip pops with ease-out-back for 200 ms after (follow-
+ * through). The sway stays a continuous ambient loop (linear per spec).
  */
 #include "oled_canvas.h"
+#include "kso_motion.h"
 
 #define TURN 18    /* 25 deg in 1/256-circle units (18 * 360 / 256 = 25.3) */
 
@@ -28,6 +40,7 @@ static kso_canvas_t *walk_c;
 static int32_t bminx, bmaxx, bminy, bmaxy;
 static int draw_limit, drawn;
 static int g_step, g_ox, g_oy, g_tx, g_ty;
+static int g_level = 16;     /* Bayer density for the draw pass (fade-in) */
 
 /* Sine at 1/256-circle resolution, linear-interpolated from kso_sin32. */
 static int sin256(uint32_t p) {
@@ -57,7 +70,8 @@ static void step_seg(int *x, int *y, int h) {
             int sy = g_oy + *y * g_step / 127;
             int nx = g_ox + (*x + dx) * g_step / 127;
             int ny = g_oy + (*y + dy) * g_step / 127;
-            kso_line(walk_c, sx, sy, nx, ny, true);
+            if (g_level >= 16) kso_line(walk_c, sx, sy, nx, ny, true);
+            else kmo_line_d(walk_c, sx, sy, nx, ny, g_level);
             g_tx = nx;
             g_ty = ny;
             drawn++;
@@ -108,7 +122,7 @@ static void draw_u32(kso_canvas_t *c, int x, int y, uint32_t v) {
     buf[i] = '\0';
     if (v == 0u) { kso_draw_text(c, x, y, "0", true); return; }
     while (v > 0u && i > 0) {
-        buf[--i] = (char)('0' + v % 10u);
+        buf[--i] = (char)('0' + (v % 10u));
         v /= 10u;
     }
     kso_draw_text(c, x, y, buf + i, true);
@@ -118,8 +132,10 @@ static int depth_of(uint32_t now) {
     return 2 + (int)((now / 3000u) % 3u);
 }
 
+/* Eased growth: ease-out over the 3000 ms cycle — fast sprout, gentle
+ * completion (replaces the old linear ramp). */
 static int grown_of(uint32_t now, int total) {
-    return total * (int)(now % 3000u) / 3000;
+    return total * kmo_ease_out_long(now % 3000u, 3000u) / 1000;
 }
 
 static void render_left(kso_canvas_t *c, const kso_state_t *s) {
@@ -127,11 +143,15 @@ static void render_left(kso_canvas_t *c, const kso_state_t *s) {
     int depth = depth_of(now);
     int total = segtot[depth];
     int k = grown_of(now, total);
+    uint32_t age = now % 3000u;               /* time since the depth changed */
     int x, y, h, step;
     /* rotation phase: root heading oscillates by +/-10/256 turn (~14 deg);
-     * phase = now/20 advances 15 of 32 steps per 300 ms, so the sway value
-     * always changes within 300 ms */
-    int sway = (kso_sin32(now / 20u) * 10) / 127;
+     * one phase step per 100 ms (quantized), so the sway value always
+     * changes within 300 ms */
+    int sway = (kso_sin32(now / 100u) * 10) / 127;
+    /* Eased entrance: the first 100 ms after a depth change fades the
+     * new plant in via Bayer dither. */
+    g_level = age < 100u ? 2 + (int)(age * 14u / 100u) : 16;
     /* pass 1: bounding box of the full plant, in direction units */
     walk_draw = 0;
     bminx = 0; bmaxx = 0; bminy = 0; bmaxy = 0;
@@ -161,7 +181,14 @@ static void render_left(kso_canvas_t *c, const kso_state_t *s) {
     kso_draw_text(c, 48, 2, "D", true);
     draw_u32(c, 56, 2, (uint32_t)depth);
     kso_hline(c, 1, 124, 62, true);
-    kso_fill_circle(c, g_tx, g_ty, 2, true);   /* growing tip */
+    /* Growing tip; anticipation: pull 1 px toward the root during the
+     * 100 ms before the depth changes and the plant regrows. */
+    int tx = g_tx, ty = g_ty;
+    if (age >= 2900u && drawn > 0) {
+        if (g_ox > tx) tx++; else if (g_ox < tx) tx--;
+        if (g_oy > ty) ty++; else if (g_oy < ty) ty--;
+    }
+    kso_fill_circle(c, tx, ty, 2, true);
 }
 
 static void render_right(kso_canvas_t *c, const kso_state_t *s) {
@@ -169,6 +196,7 @@ static void render_right(kso_canvas_t *c, const kso_state_t *s) {
     int depth = depth_of(now);
     int total = segtot[depth];
     int k = grown_of(now, total);
+    uint32_t age = now % 3000u;
     int fw, i;
     kso_rect(c, 0, 0, 64, 128, true);
     kso_draw_text_centered(c, 32, 2, "L-SYSTEM", true);
@@ -183,13 +211,19 @@ static void render_right(kso_canvas_t *c, const kso_state_t *s) {
     kso_draw_text(c, 2, 60, "-X]-F[-FX]", true);
     kso_draw_text(c, 2, 70, "+X F->FF", true);
     kso_draw_text(c, 2, 82, "ANG 25", true);
-    /* growth progress bar for the current 3 s cycle */
+    /* growth progress bar for the current 3 s cycle (follows the eased k) */
     kso_rect(c, 2, 94, 60, 9, true);
     fw = 58 * k / total;
     if (fw > 0) kso_fill_rect(c, 3, 95, fw, 7, true);
-    /* depth pips for 2..4 */
+    /* depth pips for 2..4; the active pip pops with ease-out-back for
+     * 200 ms after each depth change (follow-through). */
+    int pop = 0;
+    if (age < 200u) {
+        pop = (1000 - kmo_ease_out_back(age, 200u)) * 2 / 1000;
+        if (pop < 0) pop = 0;
+    }
     for (i = 0; i < 3; i++) {
-        if (i == depth - 2) kso_fill_rect(c, 8 + i * 16, 112, 12, 8, true);
+        if (i == depth - 2) kso_fill_rect(c, 8 + i * 16, 112 - pop, 12, 8, true);
         else kso_rect(c, 8 + i * 16, 112, 12, 8, true);
     }
 }

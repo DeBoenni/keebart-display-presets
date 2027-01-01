@@ -16,11 +16,51 @@
  *
  * Inspired by TurtleAnimations physics/particles.py (drifting glow
  * particles) and legacy/aurora_dots.py (hashed twinkling dots on a dark sky).
+ *
+ * Motion: (docs/oled-poc/MOTION_SPEC.md, "Premium Minimal")
+ *   Easing: typing energy decays on an ease_out curve (fast initial drop,
+ *     gentle 4s tail) so the field settles softly instead of stepping down.
+ *   Layers: HERO = the swarm wake-up (eased energy + staggered appearances);
+ *     SUPPORT = the GLOW meter and counter (telemetry, linear on purpose);
+ *     TEXTURE = the drifting fireflies (Lissajous sines), stars and moon.
+ *   Fades: glow is now a Bayer-dithered density fade driven by the blink
+ *     sine (soft pulse, not a binary blink); fireflies past the idle count
+ *     fade in at reduced dither density instead of popping into existence.
+ *   Timing: drift periods quantized to 100ms steps (400..1900 / 500..2000ms),
+ *     blink periods 100..1600ms, energy window 4000ms.
  */
 #include "oled_canvas.h"
 
 #define FF_MAX 20
 #define FF_HORIZON 96
+
+/* --- Motion helpers (docs/oled-poc/MOTION_SPEC.md) ---------------------- */
+
+/* 4x4 Bayer ordered-dither matrix: simulates opacity levels 0..16 on 1-bit. */
+static const uint8_t BAYER4[16] = {
+     0,  8,  2, 10,
+    12,  4, 14,  6,
+     3, 11,  1,  9,
+    15,  7, 13,  5
+};
+
+/* Ordered-dither test: pixel (x,y) lights when its Bayer threshold < level. */
+static inline bool bayer_on(int x, int y, int level) {
+    if (level <= 0) return false;
+    if (level >= 16) return true;
+    return BAYER4[((y & 3) << 2) + (x & 3)] < (uint8_t)level;
+}
+
+/* Ease-out (decelerate into rest): t in [0,256] -> [0,256]. */
+static inline int ease_out(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    return (kso_sin32((uint32_t)((t * 8) / 256)) * 256) / 127;
+}
+
+/* Ease-in (accelerate away): t in [0,256] -> [0,256]. */
+
+/* Ease-in-out (symmetric): t in [0,256] -> [0,256]. */
 
 static uint32_t hash32(uint32_t n) {
     n ^= n >> 16;
@@ -61,12 +101,14 @@ static void ring(kso_canvas_t *c, int cx, int cy, int r, bool on) {
     }
 }
 
-/* Recent-typing energy 0..8: full right after a press, gone after 4 s. */
+/* Recent-typing energy 0..8: full right after a press, then an ease_out
+ * decay (fast initial drop, gentle 4s tail) so the field settles softly. */
 static uint32_t ff_energy(const kso_state_t *s) {
     if (s->last_press_ms == 0u) return 0u;
     uint32_t since = s->now_ms - s->last_press_ms;   /* wrap-safe */
     if (since >= 4000u) return 0u;
-    return (4000u - since) / 500u;                   /* 8..0 */
+    int p = (int)(since * 256u / 4000u);
+    return (uint32_t)(8 * (256 - ease_out(p)) / 256);   /* 8..0 eased */
 }
 
 static int ff_count(uint32_t energy) {
@@ -74,45 +116,62 @@ static int ff_count(uint32_t energy) {
     return n > FF_MAX ? FF_MAX : n;
 }
 
-/* Hash-seeded Lissajous drift for firefly i at time t, inside ybase..+yspan. */
+/* Hash-seeded Lissajous drift for firefly i at time t, inside ybase..+yspan.
+ * Periods are quantized to 100ms steps. */
 static void ff_pos(uint32_t t, uint32_t i, int ybase, int yspan, int *ox, int *oy) {
     uint32_t h = hash32(i * 7u + 13u);
     int bx = 4 + (int)(h % 56u);                     /* 4..59 */
     int by = ybase + (int)((h >> 8) % (uint32_t)yspan);
-    uint32_t px = 400u + (h & 0xFFu) * 3u;           /* 400..1165 ms, never 0 */
-    uint32_t py = 500u + ((h >> 16) & 0xFFu) * 3u;   /* 500..1265 ms, never 0 */
+    uint32_t px = 400u + (h & 0xFu) * 100u;          /* 400..1900 ms */
+    uint32_t py = 500u + ((h >> 16) & 0xFu) * 100u;  /* 500..2000 ms */
     int ax = 4 + (int)((h >> 3) & 7u);
     int ay = 3 + (int)((h >> 11) & 7u);
     *ox = bx + kso_sin32(t / px + (h >> 5)) * ax / 127;
     *oy = by + kso_sin32(t / py + (h >> 21) + i * 3u) * ay / 127;
 }
 
-/* Core pixel always lit; the glow grows while the blink sine is high. */
-static void ff_draw(kso_canvas_t *c, uint32_t t, uint32_t i, int x, int y, uint32_t energy) {
+/* Firefly with a Bayer-dithered glow: brightness is a density fade driven by
+ * the blink sine, so the pulse is soft instead of binary. `vis` (0..16) caps
+ * the glow for fireflies that are still fading into the swarm. */
+static void ff_draw(kso_canvas_t *c, uint32_t t, uint32_t i, int x, int y,
+                    uint32_t energy, int vis) {
     uint32_t h = hash32(i * 3u + 1u);
-    uint32_t bp = 90u + (h & 0x7Fu);                 /* blink period, never 0 */
+    uint32_t bp = 100u + (h & 0xFu) * 100u;           /* 100..1600ms */
     int blink = kso_sin32(t / bp + (h >> 8));
-    bool bright = energy >= 4u;
-    kso_px(c, x, y, true);
-    if (blink > 20 || bright) {
-        kso_px(c, x - 1, y, true);
-        kso_px(c, x + 1, y, true);
-        kso_px(c, x, y - 1, true);
-        kso_px(c, x, y + 1, true);
+    int level = (blink + 127) * 8 / 127;               /* 0..16 */
+    if (energy >= 4u && level < 12) level = 12;       /* typing keeps them lit */
+    if (level > vis) level = vis;
+    int core = level < 4 ? 4 : level;                  /* core never fully off */
+    if (bayer_on(x, y, core)) kso_px(c, x, y, true);
+    if (level >= 8) {
+        if (bayer_on(x - 1, y, level)) kso_px(c, x - 1, y, true);
+        if (bayer_on(x + 1, y, level)) kso_px(c, x + 1, y, true);
+        if (bayer_on(x, y - 1, level)) kso_px(c, x, y - 1, true);
+        if (bayer_on(x, y + 1, level)) kso_px(c, x, y + 1, true);
     }
-    if (blink > 80) {
-        kso_px(c, x - 1, y - 1, true);
-        kso_px(c, x + 1, y - 1, true);
-        kso_px(c, x - 1, y + 1, true);
-        kso_px(c, x + 1, y + 1, true);
+    if (level >= 14) {
+        if (bayer_on(x - 1, y - 1, level)) kso_px(c, x - 1, y - 1, true);
+        if (bayer_on(x + 1, y - 1, level)) kso_px(c, x + 1, y - 1, true);
+        if (bayer_on(x - 1, y + 1, level)) kso_px(c, x - 1, y + 1, true);
+        if (bayer_on(x + 1, y + 1, level)) kso_px(c, x + 1, y + 1, true);
     }
+}
+
+/* Visibility level for swarm slot i: the idle dozen are full strength;
+ * extra fireflies fade in at reduced dither density as energy rises. */
+static int ff_vis(uint32_t energy, int i) {
+    if (i < 12) return 16;
+    int vis = 4 + ((int)energy - (i - 12)) * 4;
+    if (vis > 16) vis = 16;
+    if (vis < 0) vis = 0;
+    return vis;
 }
 
 static void render_left(kso_canvas_t *c, const kso_state_t *s) {
     uint32_t t = s->now_ms;
     uint32_t energy = ff_energy(s);
 
-    /* moon + twinkling stars */
+    /* moon + twinkling stars (Bayer-dithered twinkle) */
     ring(c, 53, 16, 5, true);
     kso_px(c, 51, 14, false);
     kso_px(c, 52, 15, false);
@@ -120,7 +179,8 @@ static void render_left(kso_canvas_t *c, const kso_state_t *s) {
         uint32_t h = hash32(i * 31u + 5u);
         int sx = (int)(h % 64u);
         int sy = (int)((h >> 8) % 78u);             /* above the horizon */
-        if (kso_sin32(t / 300u + i * 9u) > -60) kso_px(c, sx, sy, true);
+        int level = 8 + kso_sin32(t / 300u + i * 9u) * 8 / 127;
+        if (bayer_on(sx, sy, level)) kso_px(c, sx, sy, true);
     }
 
     /* horizon + grass */
@@ -136,7 +196,7 @@ static void render_left(kso_canvas_t *c, const kso_state_t *s) {
     for (int i = 0; i < n; i++) {
         int x, y;
         ff_pos(t, (uint32_t)i, 8, 82, &x, &y);
-        ff_draw(c, t, (uint32_t)i, x, y, energy);
+        ff_draw(c, t, (uint32_t)i, x, y, energy, ff_vis(energy, i));
     }
 }
 
@@ -153,7 +213,7 @@ static void render_right(kso_canvas_t *c, const kso_state_t *s) {
     if (s->last_key[0]) kso_draw_text_centered(c, 32, 51, s->last_key, true);
     else kso_draw_text_centered(c, 32, 51, "IDLE", true);
 
-    /* glow meter */
+    /* glow meter (telemetry: linear on purpose) */
     kso_draw_text(c, 6, 70, "GLOW", true);
     kso_rect(c, 6, 80, 52, 9, true);
     kso_fill_rect(c, 8, 82, (int)energy * 6, 5, true);   /* 0..48 px */
@@ -162,7 +222,7 @@ static void render_right(kso_canvas_t *c, const kso_state_t *s) {
     for (uint32_t i = 0; i < 6u; i++) {
         int x, y;
         ff_pos(t, i + 40u, 100, 24, &x, &y);
-        ff_draw(c, t, i + 40u, x, y, energy);
+        ff_draw(c, t, i + 40u, x, y, energy, 16);
     }
 }
 

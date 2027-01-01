@@ -15,8 +15,44 @@
  *
  * Inspired by TurtleAnimations physics/particles.py + physics/engine.py
  * (autonomous wandering agents with per-agent hashed behaviour).
+ *
+ * Motion: ease-in-out ping-pong patrols (decelerate into each edge — the
+ *   turnaround anticipates itself) and ease-out lane changes over 100 ms,
+ *   staggered 100 ms per ghost. Hero = the four ghosts, support = pellet
+ *   field with Bayer-dithered twinkle, texture = corridor. Follow-through:
+ *   a dithered after-image lingers 100 ms on the old lane after a switch.
+ *   All durations multiples of 100 ms.
  */
 #include "oled_canvas.h"
+
+/* --- Motion kit (docs/oled-poc/MOTION_SPEC.md): easing + Bayer dither --- */
+static const uint8_t BAYER4[16] = {
+     0,  8,  2, 10,
+    12,  4, 14,  6,
+     3, 11,  1,  9,
+    15,  7, 13,  5
+};
+
+/* t in [0,256] -> [0,256]; decelerate into rest (lane changes, settles). */
+static int ease_out(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    return (kso_sin32((uint32_t)((t * 8) / 256)) * 256) / 127;
+}
+
+/* t in [0,256] -> [0,256]; symmetric ease (ping-pong patrols). */
+static int ease_in_out(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    int c = kso_sin32((uint32_t)((t * 16) / 256 + 8));   /* cos: 127 -> -127 */
+    return 128 - (c * 128) / 127;
+}
+
+/* Ordered-dither pixel: lit when the Bayer threshold is below `level` (0..16). */
+static void dither_px(kso_canvas_t *c, int x, int y, int level) {
+    if (level <= 0) return;
+    if (level >= 16 || BAYER4[(y & 3) * 4 + (x & 3)] < level) kso_px(c, x, y, true);
+}
 
 #define PEL_COLS 6
 #define PEL_ROWS 8
@@ -85,25 +121,43 @@ static void render_left(kso_canvas_t *c, const kso_state_t *s) {
         uint32_t h = hash32(i * 3u + 1u);
         int px = 6 + (int)(i % PEL_COLS) * 10;
         int py = 20 + (int)(i / PEL_COLS) * 12;       /* 20..104 */
-        if (kso_sin32(t / 250u + (h & 31u)) > -110) {
-            kso_px(c, px, py, true);
+        /* Bayer-dithered twinkle: density breathes on a slow sine (texture) */
+        int lvl = 8 + kso_sin32(t / 300u + (h & 31u)) * 8 / 127;
+        if (lvl > 4) {
+            dither_px(c, px, py, lvl);
             if ((h >> 9) & 1u) {
-                kso_px(c, px + 1, py, true);
-                kso_px(c, px, py + 1, true);
+                dither_px(c, px + 1, py, lvl);
+                dither_px(c, px, py + 1, lvl);
             }
         }
     }
 
-    /* four ghosts: ping-pong x on hashed periods, lane switches at buckets */
+    /* four ghosts: eased ping-pong patrols, eased lane changes staggered
+       100 ms per ghost, dithered after-image as follow-through */
     for (uint32_t g = 0; g < 4u; g++) {
         uint32_t h = hash32(g * 37u + 11u);
-        uint32_t period = 2200u + (h & 2047u);         /* 2200..4247 ms, never 0 */
+        uint32_t period = 2200u + (h & 7u) * 100u;     /* 2200..2900 ms, quantized */
         uint32_t ph = t % period;
-        uint32_t u = ph * 1000u / period;             /* 0..999 */
-        int gx = 4 + (int)(u < 500u ? u * 48u / 500u : (1000u - u) * 48u / 500u);
-        uint32_t lane_bucket = (t / 900u) * 4u + g * 13u + 1u;
-        int lane = 26 + (int)(hash32(lane_bucket) % 4u) * 24;  /* 26..98 */
-        int gy = lane + kso_sin32(t / 280u + g * 7u) * 3 / 127;
+        uint32_t half = period / 2u;
+        /* ease_in_out per leg: decelerate into each edge (self-anticipating turn) */
+        int e = (ph < half) ? ease_in_out((int)(ph * 256u / half))
+                            : ease_in_out((int)((period - ph) * 256u / half));
+        int gx = 4 + 48 * e / 256;
+        uint32_t lt = t + g * 100u;                    /* staggered lane clock */
+        uint32_t lb = lt / 900u;
+        uint32_t age = lt % 900u;
+        int lane = 26 + (int)(hash32(lb * 4u + g * 13u + 1u) % 4u) * 24;   /* 26..98 */
+        int prev_lane = 26 + (int)(hash32((lb - 1u) * 4u + g * 13u + 1u) % 4u) * 24;
+        int ly = lane;
+        if (age < 100u)
+            ly = prev_lane + (lane - prev_lane) * ease_out((int)(age * 256u / 100u)) / 256;
+        int gy = ly + kso_sin32(t / 300u + g * 7u) * 3 / 127;
+        if (age < 100u && prev_lane != lane) {
+            /* follow-through: after-image fades on the old lane for 100 ms */
+            int alvl = 16 - (int)(age * 16u / 100u);
+            dither_px(c, gx + 5, prev_lane + 5, alvl);
+            dither_px(c, gx + 5, prev_lane + 6, alvl);
+        }
         kso_blit_mask(c, gx, gy, 11, 12, GHOST, true);
         kso_fill_rect(c, gx + 3, gy + 4, 2, 3, false);   /* eyes */
         kso_fill_rect(c, gx + 6, gy + 4, 2, 3, false);

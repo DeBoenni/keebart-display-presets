@@ -15,8 +15,71 @@
  *        Charge opens symmetry groups petal by petal; modifier bits add
  *        crossbars, forks, diamond edges, or a parallel stroke to each petal.
  *        The layer selects one-, two-, three-, or four-fold symmetry.
+ *
+ * Motion: HERO = the full-charge bloom (expanding ring + petal flare).
+ *   SUPPORT = the charge droplet, tubes, petals. TEXTURE = floating dust.
+ *   Easing: the bloom ring expands ease-out (fast burst, decelerating) and
+ *   the droplet falls ease-in (gravity accelerates) instead of linear motion.
+ *   Anticipation: the droplet forms and pulses at the inlet for the first
+ *   100 ms before falling, and petals pull in 1 px during the first 100 ms
+ *   of a bloom before flaring. Follow-through: a Bayer-dithered splash at
+ *   the reservoir mouth for 100 ms after the droplet lands, and the bloom
+ *   ring fades by Bayer density over its 900 ms life instead of a binary
+ *   5 Hz flash. All durations are multiples of 100 ms.
  */
 #include "oled_canvas.h"
+
+/* ---------- motion helpers (docs/oled-poc/MOTION_SPEC.md) ---------- */
+
+/* t in [0,256] -> [0,256]. Quarter-sine decelerate, linearly interpolated
+ * between kso_sin32 table entries for full 256-step resolution. */
+static int ease_out(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    uint32_t ph = (uint32_t)t / 32u;
+    uint32_t frac = (uint32_t)t % 32u;
+    int a = kso_sin32(ph);
+    int b = kso_sin32(ph + 1u);
+    int s = a + ((b - a) * (int)frac) / 32;
+    return (s * 256) / 127;
+}
+
+/* t in [0,256] -> [0,256]. Accelerate away (mirror of ease_out). */
+static int ease_in(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    return 256 - ease_out(256 - t);
+}
+
+/* 4x4 Bayer ordered dither: simulates opacity levels 0..16 on a 1-bit panel. */
+static const uint8_t BAYER4[16] = {
+     0,  8,  2, 10,
+    12,  4, 14,  6,
+     3, 11,  1,  9,
+    15,  7, 13,  5
+};
+
+static bool dither_on(int x, int y, int level) {
+    if (level <= 0) return false;
+    if (level >= 16) return true;
+    return (int)BAYER4[((unsigned)y & 3u) * 4u + ((unsigned)x & 3u)] < level;
+}
+
+/* Bresenham line with every pixel gated through the Bayer matrix. */
+static void cap_dither_line(kso_canvas_t *c, int x0, int y0, int x1, int y1, int level) {
+    int dx = x1 > x0 ? x1 - x0 : x0 - x1;
+    int sx = x0 < x1 ? 1 : -1;
+    int dy = -(y1 > y0 ? y1 - y0 : y0 - y1);
+    int sy = y0 < y1 ? 1 : -1;
+    int err = dx + dy;
+    for (;;) {
+        if (dither_on(x0, y0, level)) kso_px(c, x0, y0, true);
+        if (x0 == x1 && y0 == y1) break;
+        int e2 = 2 * err;
+        if (e2 >= dy) { err += dy; x0 += sx; }
+        if (e2 <= dx) { err += dx; y0 += sy; }
+    }
+}
 
 #define CAP_MAX       120
 #define CAP_SEGS      12
@@ -115,27 +178,49 @@ static void cap_tube(kso_canvas_t *c, int x, int level) {
     }
 }
 
-/* The newest press sends one bright drop down the center inlet. */
+/* The newest press sends one bright drop down the center inlet.
+ * Anticipation: the drop forms and pulses at the inlet for the first
+ * 100 ms. It then falls with ease-in (gravity accelerates). Follow-through:
+ * a Bayer-dithered splash at the reservoir mouth for 100 ms after landing. */
 static void cap_droplet(kso_canvas_t *c, const kso_state_t *s, uint32_t age) {
-    if (age >= CAP_DROP_MS || (s->left_presses | s->right_presses) == 0u) return;
-    int y = 17 + (int)(age * 68u / CAP_DROP_MS);
-    int x = 32 + (kso_sin32(age / 45u) * 2) / 127;
-    kso_fill_circle(c, x, y, 2, true);
-    kso_px(c, x, y - 3, true);
-    kso_px(c, x, y - 5, true);
-    kso_px(c, x - 1, y - 7, true);
+    if ((s->left_presses | s->right_presses) == 0u) return;
+    if (age < 100u) {
+        /* anticipation: forming droplet pulses in place at the inlet */
+        kso_fill_circle(c, 32, 17, 1 + (int)(age / 50u), true);
+        return;
+    }
+    if (age < CAP_DROP_MS) {
+        int fall = ease_in((int)((age - 100u) * 256u / (CAP_DROP_MS - 100u)));
+        int y = 17 + fall * 68 / 256;
+        int x = 32 + (kso_sin32(age / 100u) * 2) / 127;
+        kso_fill_circle(c, x, y, 2, true);
+        kso_px(c, x, y - 3, true);
+        kso_px(c, x, y - 5, true);
+        kso_px(c, x - 1, y - 7, true);
+        return;
+    }
+    if (age < CAP_DROP_MS + 100u) {
+        /* follow-through: splash at the reservoir mouth, Bayer-faded */
+        int level = 16 - (int)((age - CAP_DROP_MS) * 16u / 100u);
+        for (int dx = -4; dx <= 4; dx++) {
+            if (dither_on(32 + dx, 84, level)) kso_px(c, 32 + dx, 84, true);
+        }
+    }
 }
 
-/* Midpoint-free polygon ring: all circular motion uses the SDK sine. */
+/* Midpoint-free polygon ring: all circular motion uses the SDK sine.
+ * The bloom ring expands ease-out (fast burst, decelerating drift) and fades
+ * by Bayer density over the bloom instead of a binary 5 Hz flash. */
 static void cap_ring(kso_canvas_t *c, int cx, int cy, uint32_t age) {
-    if ((age / 100u) & 1u) return;                  /* flash at 5 Hz */
-    int r = 5 + (int)(age * 27u / CAP_BLOOM_MS);
+    int eased = ease_out((int)(age * 256u / CAP_BLOOM_MS));
+    int r = 5 + eased * 27 / 256;
+    int level = 16 - (int)(age * 16u / CAP_BLOOM_MS);   /* 16 -> 0 fade */
     int px = cx + (kso_sin32(8u) * r) / 127;
     int py = cy + (kso_sin32(0u) * r) / 127;
     for (uint32_t i = 1u; i <= 32u; i++) {
         int x = cx + (kso_sin32(i + 8u) * r) / 127;
         int y = cy + (kso_sin32(i) * r) / 127;
-        kso_line(c, px, py, x, y, true);
+        cap_dither_line(c, px, py, x, y, level);
         px = x;
         py = y;
     }
@@ -223,13 +308,14 @@ static void render_right(kso_canvas_t *c, const kso_state_t *s) {
     kso_draw_text_centered(c, 32, 2, "CAP FLOWER", true);
     kso_draw_marquee_centered(c, 2, 60, 11, lname, now, true);
 
-    /* Fixed hash placement, with a sine bob for a little floating dust. */
+    /* Fixed hash placement, with a sine bob for a little floating dust.
+     * TEXTURE layer: Bayer-gated so the dust stays subliminal. */
     for (int i = 0; i < 5; i++) {
         uint32_t h = cap_hash((uint32_t)i * 31u + s->right_presses);
         int x = 2 + (int)(h % 60u);
         int y = 19 + (int)((h >> 3) % 7u) +
-                (kso_sin32(now / 260u + (uint32_t)i * 5u) / 64);
-        if ((h & 3u) != 0u) kso_px(c, x, y, true);
+                (kso_sin32(now / 200u + (uint32_t)i * 5u) / 64);
+        if (dither_on(x, y, 6 + (int)(h & 3u))) kso_px(c, x, y, true);
     }
 
     /* Twelve petals; layer-controlled groups open together symmetrically. */
@@ -241,6 +327,9 @@ static void render_right(kso_canvas_t *c, const kso_state_t *s) {
         if (local < 0) local = 0;
         if (local > span) local = span;
         int len = 2 + (local * 23) / span;
+        /* Anticipation: petals pull in 1 px during the first 100 ms of a
+         * bloom before flaring out with the ring. */
+        if (charge.bloom && charge.age < 100u && len > 1) len -= 1;
         uint32_t phase = (uint32_t)i * 32u / (uint32_t)CAP_SEGS + rot;
         cap_petal(c, cx, cy, phase, len, s->mods);
     }

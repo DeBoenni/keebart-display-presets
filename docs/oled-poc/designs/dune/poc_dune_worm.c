@@ -12,12 +12,60 @@
  * Right: a subsurface cutaway with a dotted tunnel, depth ticks, a traveling
  *        segmented body and a pressure ring. Layer and WPM readouts sit in
  *        cleared panels at the top and bottom.
+ *
+ * Motion: ease-in-out family. HERO: the emergence cycle — the arch dips 2 px
+ * for 100 ms at the cycle seam (anticipation), then the head traverses on an
+ * ease_in_out curve (accelerates out, decelerates back) while the arch
+ * breathes on a slow sine. SUPPORT: the subsurface head descends on the same
+ * eased curve and the pressure ring lags it by one frame (follow-through).
+ * STAGGER: the eight subsurface body segments ride the eased descent in
+ * pairs 100 ms apart (400 ms total, under the 500 ms cap) — an inchworm
+ * undulation instead of a rigid train. TEXTURE: falling grains run on
+ * 100 ms-quantized periods and a Bayer-dithered haze thickens around the
+ * dive; the dune layers hold as the anchor. All durations are multiples of
+ * 100 ms; exactly one hero per frame.
  */
 #include "oled_canvas.h"
 
 #define DW_BASE_Y 103
 #define DW_BODY_R 6
 #define DW_SEGMENTS 8
+
+/* --- Motion helpers (docs/oled-poc/MOTION_SPEC.md) --- */
+
+/* 4x4 Bayer ordered-dither matrix; pixel painted if threshold < level. */
+static const uint8_t BAYER4[16] = {
+     0,  8,  2, 10,
+    12,  4, 14,  6,
+     3, 11,  1,  9,
+    15,  7, 13,  5
+};
+
+/* Ordered-dither pixel: level 0..16 simulates opacity on the 1-bit panel. */
+static inline void dither_px(kso_canvas_t *c, int x, int y, int level, bool on) {
+    if (level <= 0) return;
+    if (level >= 16 ||
+        BAYER4[((unsigned)y & 3u) * 4u + ((unsigned)x & 3u)] < (uint8_t)level)
+        kso_px(c, x, y, on);
+}
+
+/* t in [0,256] -> [0,256]: fast start, gentle settle (enters/landings). */
+
+/* t in [0,256] -> [0,256]: gentle start, fast end (exits). */
+
+/* t in [0,256] -> [0,256]: symmetric S-curve (moves/repositions). */
+static inline int ease_in_out(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    int c = kso_sin32((uint32_t)((t * 16) / 256) + 8u); /* cos: 127 -> -127 */
+    return (127 - c) * 128 / 127;
+}
+
+/* Elapsed time as 0..256 progress over a 100 ms-quantized duration. */
+static inline int progress256(uint32_t elapsed_ms, uint32_t duration_ms) {
+    if (duration_ms == 0u || elapsed_ms >= duration_ms) return 256;
+    return (int)(elapsed_ms * 256u / duration_ms);
+}
 
 /* Derived motion is shared by both views; no state persists between frames. */
 typedef struct {
@@ -38,7 +86,9 @@ static dw_motion_t dw_motion_of(const kso_state_t *s) {
     dw_motion_t m;
     int energy = (int)(s->wpm / 16u);
     if (energy > 5) energy = 5;
-    if (s->now_ms - s->last_press_ms < 1800u) energy += 3;
+    if (s->last_press_ms != 0u && s->now_ms - s->last_press_ms < 1800u) {
+        energy += 3;
+    }
     if (energy > 7) energy = 7;
 
     m.energy = energy;
@@ -47,8 +97,15 @@ static dw_motion_t dw_motion_of(const kso_state_t *s) {
     m.head_phase = (m.phase + m.cycle_ms / 4u) % m.cycle_ms;
 
     int wave = kso_sin32(m.phase * 32u / m.cycle_ms);
+    int t;
     m.arc_height = 5 + (wave + 127) * (42 + energy * 2) / 254;
-    m.head_x = -8 + (int)(m.head_phase * 80u / m.cycle_ms);
+    /* Anticipation: a 100 ms ground-dip at the cycle seam before the arch
+     * swells again. */
+    if (m.phase < 100u) m.arc_height -= 2;
+    /* Eased traverse: the head accelerates out and decelerates back
+     * (ease_in_out) instead of crossing at constant speed. */
+    t = ease_in_out(progress256(m.head_phase, m.cycle_ms));
+    m.head_x = -8 + t * 80 / 256;
     return m;
 }
 
@@ -152,14 +209,26 @@ static void dw_grains(kso_canvas_t *c, const kso_state_t *s, const dw_motion_t *
 
     for (int i = 0; i < count; i++) {
         uint32_t h = dw_hash((uint32_t)i + cycle * 19u);
-        uint32_t period = 520u + (h & 7u) * 70u;
+        uint32_t period = 500u + (h & 7u) * 100u; /* 100 ms-quantized */
         uint32_t age = (s->now_ms % period + (h * 31u) % period) % period;
         int x = 44 + (int)(h % 20u);
-        x += kso_sin32(s->now_ms / 150u + (uint32_t)i * 3u) * 2 / 127;
+        x += kso_sin32(s->now_ms / 200u + (uint32_t)i * 3u) * 2 / 127;
         int y = source_y + (int)(age * (uint32_t)span / period);
         kso_px(c, x, y, !kso_get_px(c, x, y));
         if ((h & 3u) == 0u) {
             kso_px(c, x + 1, y, !kso_get_px(c, x + 1, y));
+        }
+    }
+
+    /* TEXTURE: a Bayer-dithered haze thickens around the dive point. */
+    {
+        int haze = 4 + dive * 2;
+        if (haze > 16) haze = 16;
+        for (int i = 0; i < 12; i++) {
+            uint32_t h = dw_hash((uint32_t)i * 7u + cycle * 13u);
+            int x = 40 + (int)(h % 22u);
+            int y = source_y + 4 + (int)((h >> 8) % 12u);
+            dither_px(c, x, y, haze, !kso_get_px(c, x, y));
         }
     }
 }
@@ -207,23 +276,35 @@ static void dw_cutaway_background(kso_canvas_t *c) {
 
 static void dw_subsurface_worm(kso_canvas_t *c, const kso_state_t *s,
                                const dw_motion_t *m) {
-    int head_y = -12 + (int)(m->head_phase * 200u / m->cycle_ms);
+    /* Eased descent: the head accelerates down the tunnel and decelerates
+     * at the bottom (ease_in_out), matching the surface traverse. */
+    int t = ease_in_out(progress256(m->head_phase, m->cycle_ms));
+    int head_y = -12 + t * 200 / 256;
+    /* Follow-through: the pressure ring lags the head by one frame. */
+    uint32_t lag_ms = s->now_ms >= 100u ? s->now_ms - 100u : 0u;
 
     if (head_y >= 20 && head_y <= 108) {
         int hx = dw_tunnel_x(head_y);
-        int pulse = (kso_sin32(s->now_ms / 130u) + 127) / 64;
+        int pulse = (kso_sin32(lag_ms / 100u) + 127) / 64;
         int radius = 9 + m->energy / 2 + pulse;
         for (uint32_t i = 0; i < 8u; i++) {
-            uint32_t phase = s->now_ms / 110u + i * 4u;
+            uint32_t phase = lag_ms / 100u + i * 4u;
             int dx = kso_sin32(phase) * radius / 127;
             int dy = kso_sin32(phase + 8u) * radius / 127;
             kso_px(c, hx + dx, head_y + dy, true);
         }
     }
 
-    /* Tail first so each nearer segment overlaps the one behind it. */
+    /* Tail first so each nearer segment overlaps the one behind it.
+     * STAGGER: segment pairs ride the same eased descent 100 ms apart
+     * (400 ms total, under the 500 ms cap) — an inchworm undulation
+     * instead of a rigid train. */
     for (int i = DW_SEGMENTS - 1; i >= 1; i--) {
-        int y = head_y - i * 7;
+        uint32_t delay = (uint32_t)(i / 2) * 100u;
+        uint32_t seg_phase =
+            (m->head_phase + m->cycle_ms - delay) % m->cycle_ms;
+        int seg_t = ease_in_out(progress256(seg_phase, m->cycle_ms));
+        int y = -12 + seg_t * 200 / 256 - i * 7;
         if (y < 20 || y > 108) continue;
         int x = dw_tunnel_x(y);
         kso_fill_circle(c, x, y, 4, true);

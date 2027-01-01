@@ -9,7 +9,9 @@
  *
  * Motion: press flash decays with ease-out instead of a hard cutoff; per-ore
  * phase offsets stagger the glow pulse across the wall; sine/blink periods
- * quantized to 100 ms frames.
+ * quantized to 100 ms frames. The sparkle fields twinkle and the low-signal
+ * meter line breathes through the 4x4 Bayer matrix (kmo_dither_px /
+ * kmo_dither_hline / kmo_fade_*_level) instead of hard on/off blinks.
  */
 #include "oled_canvas.h"
 #include "kso_motion.h"
@@ -72,12 +74,14 @@ static void rs_sparkles(kso_canvas_t *c, const kso_state_t *s, uint32_t seed, in
                         int y0, int y1) {
     for (int i = 0; i < count; i++) {
         uint32_t h = rs_hash((uint32_t)i * 2u + seed);
-        if (((s->now_ms / 200u + h) % 5u) != 0u) continue;
         int x = 2 + (int)(h % 60u);
         int y = y0 + (int)((h >> 8) % (uint32_t)(y1 - y0));
-        kso_px(c, x, y, true);
-        kso_px(c, x + 1, y, true);
-        kso_px(c, x, y + 1, true);
+        /* Bayer-dithered twinkle (was a hard on/off blink) */
+        uint32_t tw = (s->now_ms / 100u + h) % 32u;
+        int lvl = tw < 16u ? 16 - (int)tw : (int)tw - 16;
+        kmo_dither_px(c, x, y, lvl);
+        kmo_dither_px(c, x + 1, y, lvl);
+        kmo_dither_px(c, x, y + 1, lvl);
     }
 }
 
@@ -142,8 +146,13 @@ static void rs_render_right(kso_canvas_t *c, const kso_state_t *s) {
         /* traveling notch riding the fill level */
         int dy = 107 - h + (int)((s->now_ms / 100u) % (uint32_t)h);
         kso_hline(c, 7, dy, 12, false);
-    } else if ((s->now_ms / 200u) % 2u == 0u) {
-        kso_hline(c, 7, 106, 12, true);
+    } else {
+        /* low-signal line breathes through the Bayer matrix (800 ms cycle)
+           instead of a hard on/off blink */
+        uint32_t bt = s->now_ms % 800u;
+        int lvl = bt < 400u ? kmo_fade_in_level(bt, 400u)
+                            : kmo_fade_out_level(bt - 400u, 400u);
+        kmo_dither_hline(c, 7, 106, 12, lvl);
     }
 
     kso_draw_text(c, 26, 24, "SIG", true);

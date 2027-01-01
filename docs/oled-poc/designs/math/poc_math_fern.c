@@ -5,24 +5,89 @@
  * Always mode: 10 fps while awake. A Barnsley fern grown by an iterated
  * function system in Q8.8 fixed point (scale 256): four affine maps chosen
  * per step by a Park-Miller LCG (Schrage's split keeps the 16807 multiply
- * inside int32), re-run from a fixed seed every frame up to
- * step = (now_ms/4) % 4000, so each frame is a pure function of now_ms.
+ * inside int32), re-run from a fixed seed every frame, so each frame is a
+ * pure function of now_ms.
  *
  * Left:  full fern as dots, x in [-2.2, 2.7], y in [0, 10]; a small
  *        rectangle marks the window the right half zooms into, plus a
  *        STEP iteration counter at the bottom.
  * Right: fixed zoom window on the lower-left frond, x in [-2.3, -0.1],
  *        y in [1.2, 5.2], with a centre reticle and an "IFS 4000" label.
+ *
+ * Motion: the 17 s cycle is choreographed instead of a linear sawtooth —
+ *   the fern grows with ease-in-out over 15000 ms (slow start, fast middle,
+ *   gentle settle), holds the full figure for 1000 ms (hold discipline),
+ *   then fades out through the Bayer matrix with ease-in over 1000 ms
+ *   before regrowing. The newest ~100 points draw as fat dots that settle
+ *   to single pixels as they age (follow-through landing trail). 
+ *   ANTICIPATION: during the last 100 ms of the hold the zoom rectangle
+ *   insets 1 px (counter-move before the fade). SUPPORT: the STEP label and
+ *   counter re-reveal staggered 100 ms apart at cycle start, and the
+ *   counter lags 100 ms behind the growth front. TEXTURE: the right-half
+ *   reticle breathes through the Bayer matrix on a 6.4 s loop. The IFS
+ *   curves themselves are organic arcs by construction. All beats
+ *   quantized to 100 ms.
  */
 #include "oled_canvas.h"
 
 #define FERN_SEED  987654321u   /* LCG seed constant: fixed -> deterministic */
 #define FERN_STEPS 4000u
 #define SKIP       20u          /* transient iterations are not plotted */
+#define GROW_MS    15000u       /* eased growth phase */
+#define HOLD_MS    1000u        /* full-figure hold */
+#define FADE_MS    1000u        /* Bayer fade-out before regrow */
+#define CYCLE_MS   (GROW_MS + HOLD_MS + FADE_MS)   /* 17000 ms */
+#define FADE_START (GROW_MS + HOLD_MS)
 #define FIELD_X0   2            /* plot field: x 2..61, y 12..115 */
 #define FIELD_W    60
 #define FIELD_BOT  115
 #define FIELD_H    103
+
+/* --- Motion kit (docs/oled-poc/MOTION_SPEC.md): sine-table easing and
+ * Bayer-4 ordered dithering for 1-bit fades. px_fade only SETS pixels. */
+static const uint8_t BAYER4[16] = {
+     0,  8,  2, 10,
+    12,  4, 14,  6,
+     3, 11,  1,  9,
+    15,  7, 13,  5
+};
+
+/* t in [0,256] -> [0,256], decelerating into rest (enters, landings). */
+static int ease_out(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    /* interpolated between table entries so long ramps stay smooth at 10 fps */
+    int ph = (t * 8) / 256;
+    int frac = (t * 8) % 256;
+    int s0 = kso_sin32((uint32_t)ph);
+    int s1 = kso_sin32((uint32_t)ph + 1u);
+    return ((s0 + ((s1 - s0) * frac) / 256) * 256) / 127;
+}
+
+/* t in [0,256] -> [0,256], accelerating away (exits, fade-outs). */
+static int ease_in(int t) {
+    return 256 - ease_out(256 - t);
+}
+
+/* t in [0,256] -> [0,256], symmetric slow-start/slow-end (repositions).
+ * (1 - cos(pi*t))/2 on the 32-step table: cos(p) = sin(p + 8). */
+static int ease_in_out(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    /* interpolated between table entries so long ramps stay smooth at 10 fps */
+    int ph = (t * 16) / 256;
+    int frac = (t * 16) % 256;
+    int s0 = kso_sin32((uint32_t)ph + 8u);
+    int s1 = kso_sin32((uint32_t)ph + 9u);
+    int s = s0 + ((s1 - s0) * frac) / 256;
+    return 128 - (s * 128) / 127;
+}
+
+/* Bayer-dithered pixel: level 0..16 fakes opacity on the 1-bit panel. */
+static void px_fade(kso_canvas_t *c, int x, int y, int level) {
+    if (level <= 0) return;
+    if (level >= 16 || BAYER4[((y & 3) << 2) | (x & 3)] < level) kso_px(c, x, y, true);
+}
 
 /* Barnsley fern maps in Q8.8: x' = (a*x + b*y + e*256) >> 8, same for y'. */
 static const int16_t MAP_A[4] = {   0, 218,  51, -38 };  /* 0.85, 0.20, -0.15 */
@@ -43,9 +108,30 @@ static uint32_t lcg_next(uint32_t *seed) {
     return (uint32_t)v;
 }
 
+/* Eased growth: iteration count at cycle time cyc (ease-in-out over
+ * GROW_MS, full figure during the hold). */
+static uint32_t step_at(uint32_t cyc) {
+    if (cyc >= GROW_MS) return FERN_STEPS;
+    int prog = (int)(cyc * 256u / GROW_MS);
+    return (uint32_t)((FERN_STEPS * (uint32_t)ease_in_out(prog)) / 256u);
+}
+
+/* Cycle fade level: ease-out materialize over the first 200 ms, ease-in
+ * Bayer fade-out over the last FADE_MS. */
+static int fade_at(uint32_t cyc) {
+    if (cyc >= FADE_START) {
+        int prog = (int)((cyc - FADE_START) * 256u / FADE_MS);
+        return 16 - (ease_in(prog) * 16) / 256;
+    }
+    if (cyc < 200u) return (ease_out((int)(cyc * 256u / 200u)) * 16) / 256;
+    return 16;
+}
+
 /* Iterate the IFS from (0,0) up to `step`, plotting every point past the
-   transient. Window: x in [xmin, xmin+xrange], y in [ymin, ymax], Q8.8. */
-static void plot_fern(kso_canvas_t *c, uint32_t step,
+   transient. Window: x in [xmin, xmin+xrange], y in [ymin, ymax], Q8.8.
+   The newest ~100 points draw as fat dots that settle to pixels as they
+   age (follow-through); `fade` dithers the whole figure through Bayer. */
+static void plot_fern(kso_canvas_t *c, uint32_t step, int fade,
                       int xmin, int xrange, int ymin, int ymax) {
     if (xrange <= 0 || ymax <= ymin) return;
     uint32_t seed = FERN_SEED;
@@ -61,7 +147,12 @@ static void plot_fern(kso_canvas_t *c, uint32_t step,
         if (i < SKIP) continue;
         int px = FIELD_X0 + (x - xmin) * FIELD_W / xrange;
         int py = FIELD_BOT - (y - ymin) * FIELD_H / (ymax - ymin);
-        kso_px(c, px, py, true);
+        if (fade >= 16) {
+            if (i + 100u >= step) kso_fill_circle(c, px, py, 1, true);
+            else kso_px(c, px, py, true);
+        } else {
+            px_fade(c, px, py, fade);
+        }
     }
 }
 
@@ -79,24 +170,41 @@ static void draw_num(kso_canvas_t *c, int x, int y, uint32_t v) {
 }
 
 static void render_left(kso_canvas_t *c, const kso_state_t *s) {
-    uint32_t step = (s->now_ms / 4u) % FERN_STEPS;
+    uint32_t cyc = s->now_ms % CYCLE_MS;
+    uint32_t step = step_at(cyc);
+    int fade = fade_at(cyc);
+
     kso_draw_text_centered(c, 32, 2, "FERN", true);
     kso_rect(c, 1, 11, 62, 105, true);
-    plot_fern(c, step, -563, 1254, 0, 2560);     /* x [-2.2,2.7], y [0,10] */
-    /* outline of the right half's zoom window, mapped into this field */
-    kso_rect(c, 2, 62, 26, 42, true);
-    kso_draw_text(c, 2, 118, "STEP", true);
-    draw_num(c, 30, 118, step);
+    plot_fern(c, step, fade, -563, 1254, 0, 2560);   /* x [-2.2,2.7], y [0,10] */
+
+    /* outline of the right half's zoom window, mapped into this field.
+     * Anticipation: insets 1 px during the last 100 ms of the hold, before
+     * the fade-out begins. */
+    int inset = (cyc >= FADE_START - 100u && cyc < FADE_START) ? 1 : 0;
+    kso_rect(c, 2 + inset, 62 + inset, 26 - 2 * inset, 42 - 2 * inset, true);
+
+    /* SUPPORT readouts re-reveal staggered 100 ms apart at cycle start;
+     * the counter lags 100 ms behind the growth front (follow-through) */
+    if (cyc >= 100u) kso_draw_text(c, 2, 118, "STEP", true);
+    if (cyc >= 200u) draw_num(c, 30, 118, step_at(cyc > 100u ? cyc - 100u : 0u));
 }
 
 static void render_right(kso_canvas_t *c, const kso_state_t *s) {
-    uint32_t step = (s->now_ms / 4u) % FERN_STEPS;
+    uint32_t cyc = s->now_ms % CYCLE_MS;
+    uint32_t step = step_at(cyc);
+    int fade = fade_at(cyc);
+
     kso_draw_text_centered(c, 32, 2, "ZOOM", true);
     kso_rect(c, 1, 11, 62, 105, true);
-    plot_fern(c, step, -589, 563, 307, 1331);   /* x [-2.3,-0.1], y [1.2,5.2] */
-    kso_vline(c, 32, 60, 7, true);              /* zoom-centre reticle */
-    kso_hline(c, 29, 63, 7, true);
-    kso_draw_text_centered(c, 32, 118, "IFS 4000", true);
+    plot_fern(c, step, fade, -589, 563, 307, 1331); /* x [-2.3,-0.1], y [1.2,5.2] */
+
+    /* TEXTURE: zoom-centre reticle breathing through the Bayer matrix */
+    int rlevel = 10 + (kso_sin32(s->now_ms / 200u) * 4) / 127;   /* 6..14 */
+    for (int y = 60; y < 67; y++) px_fade(c, 32, y, rlevel);
+    for (int x = 29; x < 36; x++) px_fade(c, x, 63, rlevel);
+
+    if (cyc >= 100u) kso_draw_text_centered(c, 32, 118, "IFS 4000", true);
 }
 
 void kso_preset_render(kso_canvas_t *c, const kso_state_t *s) {

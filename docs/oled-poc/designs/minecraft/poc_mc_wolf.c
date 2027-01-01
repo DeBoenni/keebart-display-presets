@@ -11,8 +11,10 @@
  * relax with ease-in-out instead of snapping and decaying linearly; the head
  * does a crouch-pop on fresh presses and a settle dip when the wolf sits
  * down (anticipation + follow-through); hearts rise on eased arcs with a
- * sine sway; the blink is now a quick 200 ms blink every 3 s instead of a
- * slow toggle. Wag periods are quantized to 100 ms frames.
+ * sine sway and fade in/out through the 4x4 Bayer matrix (kmo_dither_px /
+ * kmo_fade_*_level) at the ends of their rise; the blink is now a quick
+ * 200 ms blink every 3 s instead of a slow toggle. Wag periods are
+ * quantized to 100 ms frames.
  */
 #include "oled_canvas.h"
 #include "kso_motion.h"
@@ -117,7 +119,18 @@ static void wf_render_left(kso_canvas_t *c, const kso_state_t *s) {
             } else {
                 hyy = 30 - 10 * kmo_ease_in(age - 900u, 500u) / 1000;
             }
-            kso_blit_mask(c, hxx, hyy, 7, 6, WF_HEART, true);
+            /* heart fades in/out through the Bayer matrix at the ends of
+               its rise instead of popping at the wrap */
+            int lvl = age < 100u ? kmo_fade_in_level(age, 100u)
+                    : age > 1300u ? kmo_fade_out_level(age - 1300u, 100u)
+                    : 16;
+            for (int r = 0; r < 6; r++) {
+                for (int b = 0; b < 7; b++) {
+                    if (WF_HEART[r] & (uint8_t)(0x80u >> b)) {
+                        kmo_dither_px(c, hxx + b, hyy + r, lvl);
+                    }
+                }
+            }
         }
     }
 

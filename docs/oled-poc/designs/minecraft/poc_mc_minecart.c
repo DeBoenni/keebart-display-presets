@@ -9,7 +9,9 @@
  *
  * Motion: cart body bobs on a sine (secondary follow-through — wheels stay
  * locked to the rail, tub rattles ±2px). Junction switch arm eases to the new
- * branch over 200ms at each lap boundary (kmo_ease_in_out).
+ * branch over 200ms at each lap boundary (kmo_ease_in_out), and the branch
+ * emphasis crossfades through the 4x4 Bayer matrix (kmo_dither_px) over the
+ * same 200 ms instead of snapping between solid and dotted.
  */
 #include "oled_canvas.h"
 #include "kso_motion.h"
@@ -116,34 +118,34 @@ static void mc_right(kso_canvas_t *c, const kso_state_t *s) {
     kso_hline(c, 0, 90, 31, true);
     for (int x = 2; x < 30; x += 4) kso_vline(c, x, 91, 3, true);
 
-    /* Two branches; the active one is doubled, the other dotted. */
+    /* Switch progress 0..1000 over the 200 ms after each lap boundary;
+     * drives both the arm ease and the Bayer branch crossfade. */
+    int sw = 1000;
+    if (lap != 0u && s->wpm != 0u) {
+        uint32_t ms_into = (travel % MC_TRACK) * 1000u / s->wpm;
+        sw = kmo_ease_in_out(ms_into, 200u);
+    }
+
+    /* Two branches; emphasis crossfades through the Bayer matrix over the
+     * 200 ms after each lap boundary (active 8→16, inactive 16→8 density;
+     * was a binary solid/dotted snap). */
+    int up_lvl = up ? 8 + sw * 8 / 1000 : 16 - sw * 8 / 1000;
+    int dn_lvl = up ? 16 - sw * 8 / 1000 : 8 + sw * 8 / 1000;
     for (int t = 0; t <= 32; t++) {
         int x = 30 + t;
         int yu = 90 - t;
         int yd = 90 + t;
-        if (up) {
-            kso_px(c, x, yu, true);
-            kso_px(c, x, yu + 1, true);
-            if ((t & 1) == 0) kso_px(c, x, yd, true);
-        } else {
-            kso_px(c, x, yd, true);
-            kso_px(c, x, yd + 1, true);
-            if ((t & 1) == 0) kso_px(c, x, yu, true);
-        }
+        kmo_dither_px(c, x, yu, up_lvl);
+        kmo_dither_px(c, x, yu + 1, up_lvl);
+        kmo_dither_px(c, x, yd, dn_lvl);
+        kmo_dither_px(c, x, yd + 1, dn_lvl);
     }
 
     /* Switch stand with the arm easing to the active branch over 200ms
      * at each lap boundary (ease-in-out repositioning move). */
-    int ey;
-    if (lap == 0u || s->wpm == 0u) {
-        ey = up ? 75 : 89;
-    } else {
-        uint32_t ms_into = (travel % MC_TRACK) * 1000u / s->wpm;
-        int prog = kmo_ease_in_out(ms_into, 200u);
-        int from_ey = up ? 89 : 75;
-        int to_ey = up ? 75 : 89;
-        ey = from_ey + (to_ey - from_ey) * prog / 1000;
-    }
+    int from_ey = up ? 89 : 75;
+    int to_ey = up ? 75 : 89;
+    int ey = from_ey + (to_ey - from_ey) * sw / 1000;
     kso_vline(c, 30, 80, 10, true);
     kso_line(c, 30, 82, 41, ey, true);
     kso_fill_circle(c, 41, ey, 2, true);

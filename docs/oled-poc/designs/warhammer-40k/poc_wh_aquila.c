@@ -7,6 +7,15 @@
  * 8+ WPM raises the wings for that frame; a later redraw returns them to rest.
  * All artwork is an original geometric heraldic arrangement.
  *
+ * Motion: ease-out raise, ease-in flash fade, ease-in-out crossfades and
+ * settle — all on the kso_sin32 quarter-sine helpers. HERO: the typing-
+ * burst wing raise (100 ms anticipation crouch, 300 ms eased lift with a
+ * 2 px sine arc, 600 ms hold, 200 ms follow-through settle; a Bayer
+ * crossfade between wing poses instead of a binary swap). SUPPORT: the
+ * flash ring accents the raise and Bayer-fades over 200 ms. TEXTURE: the
+ * shoulder-pad rivets breathe on desynchronized slow sines. All beats are
+ * multiples of 100 ms within the 1200 ms burst window.
+ *
  * Left:  a roughly 52-pixel double-headed eagle, mirrored from one wing mask,
  *        with notched feathers, a central skull and a layered tail. A typing
  *        burst rotates both wings up one notch and adds an expanded flash
@@ -19,6 +28,49 @@
 
 #define AQUILA_BURST_MS 1200u
 #define AQUILA_TALLY_MAX 25u
+
+/* --- Motion language (docs/oled-poc/MOTION_SPEC.md) --------------------
+ * Easing helpers on the integer sine, 4x4 Bayer dither for 1-bit fades.
+ * All beat durations are multiples of 100 ms (one frame at 10 fps).
+ * -------------------------------------------------------------------- */
+
+/* 4x4 Bayer matrix: simulated opacity 0..16 on a 1-bit panel. */
+static const uint8_t BAYER4[16] = {
+     0,  8,  2, 10,
+    12,  4, 14,  6,
+     3, 11,  1,  9,
+    15,  7, 13,  5
+};
+
+/* True when pixel (x, y) lights at the given dither opacity (0..16). */
+static bool bayer_lit(int x, int y, int opacity) {
+    if (opacity <= 0) return false;
+    if (opacity >= 16) return true;
+    return BAYER4[(y & 3) * 4 + (x & 3)] < opacity;
+}
+
+/* Ease-out (decelerate into rest): t in [0, 256] -> [0, 256]. */
+static int ease_out(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    int phase = (t * 8) / 256;  /* first quarter of the sine table */
+    return (kso_sin32((uint32_t)phase) * 256) / 127;
+}
+
+/* Ease-in (accelerate away): for exits and fade-outs. */
+static int ease_in(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    return 256 - ease_out(256 - t);
+}
+
+/* Ease-in-out (symmetric): for repositions and crossfades. */
+static int ease_in_out(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    if (t < 128) return ease_in(t * 2) / 2;
+    return 128 + ease_out((t - 128) * 2) / 2;
+}
 
 /* Original 16x16 skull mask, row-major and MSB-first. */
 static const uint8_t AQUILA_SKULL[16][2] = {
@@ -183,21 +235,28 @@ static const uint8_t WING_FLASH[WING_H][4] = {
     {0x60, 0x00, 0x00, 0x00},
 };
 
-static bool typing_burst(const kso_state_t *s) {
-    uint32_t age = s->now_ms - s->last_press_ms; /* unsigned: wrap-safe */
+static bool typing_burst(const kso_state_t *s, uint32_t *age) {
+    uint32_t elapsed = s->now_ms - s->last_press_ms; /* unsigned: wrap-safe */
     bool has_presses = s->left_presses != 0u || s->right_presses != 0u;
-    return has_presses && s->last_press_ms != 0u &&
-           s->wpm >= 8u && age < AQUILA_BURST_MS;
+    if (!has_presses || s->last_press_ms == 0u || s->wpm < 8u ||
+        elapsed >= AQUILA_BURST_MS) {
+        return false;
+    }
+    *age = elapsed;
+    return true;
 }
 
-/* Blit the defined right wing, then reflect those same bits across column 32. */
-static void draw_wing_pair(kso_canvas_t *c, const uint8_t rows[WING_H][4]) {
-    kso_blit_mask(c, 33, WING_Y, WING_W, WING_H, rows[0], true);
+/* Blit the defined right wing, then reflect those same bits across column 32.
+ * dx/dy offset the pose for eased motion; opacity < 16 Bayer-dithers the
+ * bits so poses can crossfade and the flash ring can fade out. */
+static void draw_wing_pair(kso_canvas_t *c, const uint8_t rows[WING_H][4],
+                           int dx, int dy, int opacity) {
     for (int y = 0; y < WING_H; y++) {
         for (int x = 0; x < WING_W; x++) {
-            if ((rows[y][x >> 3] & (uint8_t)(0x80u >> (x & 7))) != 0) {
-                kso_px(c, 31 - x, WING_Y + y, true);
-            }
+            if ((rows[y][x >> 3] & (uint8_t)(0x80u >> (x & 7))) == 0) continue;
+            if (!bayer_lit(33 + x + dx, WING_Y + y + dy, opacity)) continue;
+            kso_px(c, 33 + x + dx, WING_Y + y + dy, true);
+            kso_px(c, 31 - x + dx, WING_Y + y + dy, true);
         }
     }
 }
@@ -269,15 +328,46 @@ static void draw_banner(kso_canvas_t *c, const kso_state_t *s) {
 }
 
 static void render_left(kso_canvas_t *c, const kso_state_t *s) {
-    bool flare = typing_burst(s);
+    uint32_t age = 0u;
+    bool burst = typing_burst(s, &age);
 
     kso_draw_text_centered(c, 32, 2, "AQUILA", true);
     kso_hline(c, 12, 11, 40, true);
     kso_px(c, 32, 10, true);
     kso_px(c, 32, 12, true);
 
-    if (flare) draw_wing_pair(c, WING_FLASH);
-    draw_wing_pair(c, flare ? WING_FLARE : WING_REST);
+    if (!burst) {
+        draw_wing_pair(c, WING_REST, 0, 0, 16);
+    } else if (age < 100u) {
+        /* Anticipation: one-frame crouch before the raise. */
+        draw_wing_pair(c, WING_REST, 0, 1, 16);
+    } else if (age < 400u) {
+        /* Hero raise: eased lift + half-sine arc + dithered crossfade. */
+        uint32_t p = age - 100u;
+        int e = ease_out((int)(p * 256u / 300u));
+        int dy = 1 - e * 3 / 256;                            /* +1 -> -2 px */
+        int dx = kso_sin32(p * 16u / 300u) * 2 / 127;       /* 0 -> 2 -> 0 */
+        int flare_op = ease_in_out((int)(p * 256u / 300u)) * 16 / 256;
+        draw_wing_pair(c, WING_REST, dx, dy, 16 - flare_op);
+        draw_wing_pair(c, WING_FLARE, dx, dy, flare_op);
+        if (age < 300u) {
+            /* Impact accent: flash ring Bayer-fades out over 200 ms. */
+            int fade = 16 - ease_in((int)(p * 256u / 200u)) * 16 / 256;
+            draw_wing_pair(c, WING_FLASH, dx, dy, fade);
+        }
+    } else if (age < 1000u) {
+        /* Hold: ≥200 ms of stillness lets the eye rest on the raised pose. */
+        draw_wing_pair(c, WING_FLARE, 0, -2, 16);
+    } else {
+        /* Follow-through: eased settle + crossfade back to the rest pose,
+         * landing exactly on the idle frame so there is no pop at 1200 ms. */
+        int e = ease_in_out((int)((age - 1000u) * 256u / 200u));
+        int dy = -2 + e * 2 / 256;
+        int rest_op = e * 16 / 256;
+        draw_wing_pair(c, WING_FLARE, 0, dy, 16 - rest_op);
+        draw_wing_pair(c, WING_REST, 0, dy, rest_op);
+    }
+
     for (int side = -1; side <= 1; side += 2) draw_head(c, side);
     draw_body_and_tail(c);
     draw_banner(c, s);
@@ -295,16 +385,26 @@ static const char *fmt_u32(char *buf, uint32_t value) {
     return buf + i;
 }
 
-static void draw_shoulder_pad(kso_canvas_t *c) {
+static void draw_shoulder_pad(kso_canvas_t *c, uint32_t now_ms) {
     kso_fill_round_rect(c, 5, 2, 54, 58, 12, true);
     kso_fill_round_rect(c, 8, 5, 48, 52, 9, false);
     kso_round_rect(c, 11, 8, 42, 46, 7, true);
 
-    /* Four inset rivets and a three-notch chapter crown. */
-    kso_fill_rect(c, 13, 11, 2, 2, true);
-    kso_fill_rect(c, 49, 11, 2, 2, true);
-    kso_fill_rect(c, 13, 49, 2, 2, true);
-    kso_fill_rect(c, 49, 49, 2, 2, true);
+    /* Four inset rivets breathe on desynchronized slow sines (TEXTURE
+     * layer): each fades through the Bayer matrix with its own phase. */
+    static const int8_t RIVETS[4][2] = {{13, 11}, {49, 11}, {13, 49}, {49, 49}};
+    for (int i = 0; i < 4; i++) {
+        int wave = (kso_sin32(now_ms / 200u + (uint32_t)i * 8u) + 127) / 254;
+        int opacity = 6 + wave * 10;
+        for (int dy = 0; dy < 2; dy++) {
+            for (int dx = 0; dx < 2; dx++) {
+                int x = RIVETS[i][0] + dx;
+                int y = RIVETS[i][1] + dy;
+                if (bayer_lit(x, y, opacity)) kso_px(c, x, y, true);
+            }
+        }
+    }
+    /* Three-notch chapter crown. */
     for (int i = -1; i <= 1; i++) {
         int x = 32 + i * 7;
         kso_line(c, x - 2, 13, x, 10, true);
@@ -351,7 +451,7 @@ static void render_right(kso_canvas_t *c, const kso_state_t *s) {
     char num[11];
     const char *wpm_text;
 
-    draw_shoulder_pad(c);
+    draw_shoulder_pad(c, s->now_ms);
     draw_chapter_sigil(c);
 
     kso_draw_text_centered(c, 32, 64, "KILL TALLY", true);

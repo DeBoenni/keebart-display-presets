@@ -13,6 +13,17 @@
  *        a RESERVE panel whose LEDs show NUM, CAPS, SCROLL and CAPS_WORD.
  * Right: CAPE/MASK/ARMOR/HRMR roster rows with ON/OFF text and pips, a reserve
  *        lock summary, fixed-width WPM and the current layer name.
+ *
+ * Motion: decelerate (ease-out) Bayer fade-ins on activation. Hero = the
+ *         staggered power-up fill of the active silhouette; support = emblem
+ *         pips, roster state pips, reserve LEDs; texture = none (events-mode
+ *         status panel holds still between events — restraint). Anticipation:
+ *         active figures dip 1 px for the first 100 ms after a press.
+ *         Follow-through: roster pips and reserve LEDs Bayer-fade in one
+ *         100 ms frame after their row's slot. Stagger: hero fills power up
+ *         100 ms apart (cap 300 ms). Arcs are intentionally omitted: status
+ *         telemetry must not fly (spec restraint). All durations are
+ *         multiples of 100 ms.
  */
 #include "oled_canvas.h"
 
@@ -20,6 +31,62 @@
 #define TEAM_H 52
 #define TEAM_COUNT 4u
 #define FIGURE_Y 32
+
+/* --- Motion language (docs/oled-poc/MOTION_SPEC.md) ----------------------
+ * Ease-out on the 32-step sine table, t in [0,256] -> [0,256]; Bayer 4x4
+ * ordered dither simulates opacity on the 1-bit panel.
+ * ------------------------------------------------------------------------ */
+static const uint8_t BAYER4[16] = {
+     0,  8,  2, 10,
+    12,  4, 14,  6,
+     3, 11,  1,  9,
+    15,  7, 13,  5
+};
+
+static int ease_out(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    return (kso_sin32((uint32_t)((t * 8) / 256)) * 256) / 127;
+}
+
+/* Lit when the ordered Bayer threshold is below level (0..16). */
+static void dither_px(kso_canvas_t *c, int x, int y, int level) {
+    if (level <= 0) return;
+    if (level >= 16 ||
+        BAYER4[((unsigned)y & 3u) * 4u + ((unsigned)x & 3u)] < (unsigned)level) {
+        kso_px(c, x, y, true);
+    }
+}
+
+/* Mask blit whose pixels thin out with a Bayer fade at level 0..16. */
+static void blit_mask_dithered(kso_canvas_t *c, int x, int y, int w, int h,
+                               const uint8_t *rows, int level) {
+    int stride = (w + 7) / 8;
+    for (int j = 0; j < h; j++) {
+        for (int i = 0; i < w; i++) {
+            if ((rows[j * stride + (i >> 3)] & (uint8_t)(0x80u >> (i & 7))) != 0u) {
+                dither_px(c, x + i, y + j, level);
+            }
+        }
+    }
+}
+
+/* Eased 1..16 Bayer level for a fade starting at `start` and lasting `span`
+ * ms; 0 before the start, 16 after the span. */
+static int fade_level(uint32_t age, uint32_t start, uint32_t span) {
+    if (age < start) return 0;
+    if (age >= start + span) return 16;
+    return ease_out((int)((age - start) * 256u / span)) * 15 / 256 + 1;
+}
+
+/* Wrap-safe age of the most recent press; UINT32_MAX when none yet. */
+static uint32_t team_press_age(const kso_state_t *s) {
+    if (s->last_press_ms == 0u && s->left_presses == 0u &&
+        s->right_presses == 0u) {
+        return UINT32_MAX;
+    }
+    return s->now_ms - s->last_press_ms;
+}
 
 /* Original 16x52 silhouettes and contours, row-major MSB-first 1bpp. */
 static const uint8_t CAPE_SOLID[TEAM_H * 2] = {
@@ -282,11 +349,12 @@ static const team_hero_t TEAM_HEROES[TEAM_COUNT] = {
 };
 
 /* Fill a solid silhouette with a deterministic checkerboard, then ink its
- * contour and interior details so the active figure keeps a crisp outline. */
+ * contour and interior details so the active figure keeps a crisp outline.
+ * `fill_level` (0..16) Bayer-fades the fill in as the hero powers up. */
 static void draw_hero(kso_canvas_t *c, int x, int y, unsigned slot,
-                      const team_hero_t *hero, bool active) {
+                      const team_hero_t *hero, bool active, int fill_level) {
     if (active) {
-        kso_blit_mask(c, x, y, TEAM_W, TEAM_H, hero->solid, true);
+        blit_mask_dithered(c, x, y, TEAM_W, TEAM_H, hero->solid, fill_level);
         for (int dy = 0; dy < TEAM_H; dy++) {
             for (int dx = 0; dx < TEAM_W; dx++) {
                 if (((dx + dy + (int)slot) & 1) == 0 &&
@@ -308,8 +376,9 @@ static void draw_emblem_pip(kso_canvas_t *c, int cell_x, int y,
 }
 
 /* The fifth slot is a reserve panel. Any defined lock lights its spark and
- * each individual lock bit lights one labeled LED. */
-static void draw_reserve(kso_canvas_t *c, const kso_state_t *s) {
+ * each individual lock bit lights one labeled LED; LEDs Bayer-fade in
+ * staggered 100 ms apart after a press (follow-through). */
+static void draw_reserve(kso_canvas_t *c, const kso_state_t *s, uint32_t age) {
     uint8_t defined = (uint8_t)(KSO_LOCK_NUM | KSO_LOCK_CAPS |
                                 KSO_LOCK_SCROLL | KSO_LOCK_CAPS_WORD);
     bool any = (s->locks & defined) != 0u;
@@ -323,7 +392,14 @@ static void draw_reserve(kso_canvas_t *c, const kso_state_t *s) {
         int cx = 12 + (int)i * 14;
         bool on = (s->locks & LOCK_BITS[i]) != 0u;
         kso_rect(c, cx - 3, 110, 7, 5, true);
-        if (on) kso_fill_rect(c, cx - 2, 111, 5, 3, true);
+        if (on) {
+            int level = fade_level(age, (uint32_t)i * 100u, 100u);
+            for (int py = 0; py < 3; py++) {
+                for (int px = 0; px < 5; px++) {
+                    dither_px(c, cx - 2 + px, 111 + py, level);
+                }
+            }
+        }
         kso_draw_text_centered(c, cx, 118, LOCK_LABELS[i], true);
     }
 }
@@ -337,6 +413,8 @@ static void draw_wpm(kso_canvas_t *c, int y, uint8_t wpm) {
 }
 
 static void render_left(kso_canvas_t *c, const kso_state_t *s) {
+    uint32_t age = team_press_age(s);
+
     kso_draw_text_centered(c, 32, 2, "TEAM", true);
     kso_draw_text_centered(c, 32, 11, "ASSEMBLY", true);
     kso_hline(c, 2, 20, 60, true);
@@ -344,17 +422,26 @@ static void render_left(kso_canvas_t *c, const kso_state_t *s) {
     for (unsigned i = 0u; i < TEAM_COUNT; i++) {
         int x = (int)i * TEAM_W;
         bool active = (s->mods & TEAM_HEROES[i].mod_bit) != 0u;
-        draw_emblem_pip(c, x, 23, i, active);
-        draw_hero(c, x, FIGURE_Y, i, &TEAM_HEROES[i], active);
+        /* Stagger: each hero's fill powers up 100 ms after the previous
+         * (cap 300 ms) on an ease-out Bayer ramp. Anticipation: active
+         * figures dip 1 px for the first 100 ms after a press. */
+        int fill_level = 16;
+        if (active && age != UINT32_MAX) {
+            fill_level = fade_level(age, (uint32_t)i * 100u, 200u);
+        }
+        int dip = (active && age < 100u) ? 1 : 0;
+        draw_emblem_pip(c, x, 23 + dip, i, active);
+        draw_hero(c, x, FIGURE_Y + dip, i, &TEAM_HEROES[i], active, fill_level);
         kso_draw_text_centered(c, x + TEAM_W / 2, 88, TEAM_LETTERS[i], true);
     }
 
     kso_hline(c, 0, 85, KSO_WIDTH, true);
-    draw_reserve(c, s);
+    draw_reserve(c, s, age);
 }
 
 static void render_right(kso_canvas_t *c, const kso_state_t *s) {
     const char *layer_name = s->layer_name[0] != '\0' ? s->layer_name : "BASE";
+    uint32_t age = team_press_age(s);
 
     kso_draw_text_centered(c, 32, 2, "ROSTER", true);
     kso_draw_text_centered(c, 32, 11, "ASSEMBLY", true);
@@ -366,7 +453,16 @@ static void render_right(kso_canvas_t *c, const kso_state_t *s) {
         kso_draw_text(c, 3, y, TEAM_HEROES[i].label, true);
         kso_draw_text_centered(c, 46, y, active ? "ON" : "OFF", true);
         kso_rect(c, 58, y + 1, 5, 5, true);
-        if (active) kso_fill_rect(c, 59, y + 2, 3, 3, true);
+        if (active) {
+            /* Follow-through: the state pip Bayer-fades in one frame after
+             * its row's 100 ms stagger slot. */
+            int level = fade_level(age, 100u + (uint32_t)i * 100u, 100u);
+            for (int py = 0; py < 3; py++) {
+                for (int px = 0; px < 3; px++) {
+                    dither_px(c, 59 + px, y + 2 + py, level);
+                }
+            }
+        }
         kso_hline(c, 2, y + 11, 60, true);
     }
 
@@ -375,7 +471,10 @@ static void render_right(kso_canvas_t *c, const kso_state_t *s) {
         int x = 47 + (int)i * 4;
         kso_rect(c, x, 86, 3, 5, true);
         if ((s->locks & LOCK_BITS[i]) != 0u) {
-            kso_fill_rect(c, x + 1, 87, 1, 3, true);
+            int level = fade_level(age, 100u + (uint32_t)i * 100u, 100u);
+            for (int py = 0; py < 3; py++) {
+                dither_px(c, x + 1, 87 + py, level);
+            }
         }
     }
 

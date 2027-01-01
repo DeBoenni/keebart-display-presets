@@ -10,6 +10,9 @@
  * Motion: 100ms anticipation dip before each push (counter-move), ease-out
  * extension (fast shove, gentle settle at full throw), ease-in-out retraction.
  * Uses kso_motion.h _long variants (half-cycle > 2000ms, overflow-safe).
+ * The stroke-direction chevron crossfades through the 4x4 Bayer matrix
+ * (kmo_dither_px / kmo_fade_in_level) over the first 100 ms of each
+ * half-cycle instead of flipping binary.
  */
 #include "oled_canvas.h"
 #include "kso_motion.h"
@@ -84,14 +87,20 @@ static void ps_left(kso_canvas_t *c, const kso_state_t *s) {
     kso_vline(c, 17 + ext, 88, 9, true);
     ps_block(c, bx, 92, 16, PS_GROUND_Y - 92);
 
-    /* Stroke direction chevron above the block. */
-    if (ps_extending(s)) {
-        kso_px(c, 58, 82, true); kso_px(c, 59, 83, true); kso_px(c, 60, 84, true);
-        kso_px(c, 59, 85, true); kso_px(c, 58, 86, true);
-    } else {
-        kso_px(c, 60, 82, true); kso_px(c, 59, 83, true); kso_px(c, 58, 84, true);
-        kso_px(c, 59, 85, true); kso_px(c, 60, 86, true);
-    }
+    /* Stroke direction chevron above the block; the new direction fades in
+       through the Bayer matrix over the first 100 ms of each half-cycle
+       while the old one fades out (was a binary flip). */
+    uint32_t ht = (s->now_ms % PS_CYCLE) % PS_HALF;
+    int lvl = ht < 100u ? kmo_fade_in_level(ht, 100u) : 16;
+    bool ext_dir = ps_extending(s);
+    int lvl_ext = ext_dir ? lvl : 16 - lvl;
+    int lvl_ret = ext_dir ? 16 - lvl : lvl;
+    kmo_dither_px(c, 58, 82, lvl_ext); kmo_dither_px(c, 59, 83, lvl_ext);
+    kmo_dither_px(c, 60, 84, lvl_ext); kmo_dither_px(c, 59, 85, lvl_ext);
+    kmo_dither_px(c, 58, 86, lvl_ext);
+    kmo_dither_px(c, 60, 82, lvl_ret); kmo_dither_px(c, 59, 83, lvl_ret);
+    kmo_dither_px(c, 58, 84, lvl_ret); kmo_dither_px(c, 59, 85, lvl_ret);
+    kmo_dither_px(c, 60, 86, lvl_ret);
 
     kso_fill_rect(c, 0, 0, 64, 14, false);
     kso_hline(c, 0, 13, 64, true);

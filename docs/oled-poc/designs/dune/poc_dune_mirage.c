@@ -14,11 +14,70 @@
  *        Palm fronds, trunk, perspective lines, and a dashed water ellipse
  *        dissolve into shifting segments. The layer name is the destination;
  *        WPM sets shimmer intensity and drives the small intensity meter.
+ *
+ * Motion: ease-in-out family for the hero move. HERO: the traveler's
+ * approach — eased (ease_in_out) across the 12 s cycle so it accelerates out
+ * of the dust and decelerates into the oasis, with a 100 ms anticipation
+ * crouch at each restart, a 2 px sine arc perpendicular to the path, and
+ * 500 ms Bayer fade-in/out at the loop seam. SUPPORT: heat bands, ghost
+ * slices and the oasis shimmer run on 100 ms-quantized sines. STAGGER +
+ * FOLLOW-THROUGH: the harvester's two ghost slices take the press shimmer
+ * 100 ms apart (attack) and release it 100 ms apart, so trailing ghosts
+ * settle after the main silhouette; each transition is a 200 ms
+ * ease_out/ease_in Bayer fade through the 4x4 dither instead of a binary
+ * pop. TEXTURE: dune lines and ground glints hold a slow drift. All
+ * durations are multiples of 100 ms; exactly one hero per frame.
  */
 #include "oled_canvas.h"
 
 #define DM_RECENT_MS 1600u
 #define DM_APPROACH_MS 12000u
+
+/* --- Motion helpers (docs/oled-poc/MOTION_SPEC.md) --- */
+
+/* 4x4 Bayer ordered-dither matrix; pixel painted if threshold < level. */
+static const uint8_t BAYER4[16] = {
+     0,  8,  2, 10,
+    12,  4, 14,  6,
+     3, 11,  1,  9,
+    15,  7, 13,  5
+};
+
+/* Ordered-dither pixel: level 0..16 simulates opacity on the 1-bit panel. */
+static inline void dither_px(kso_canvas_t *c, int x, int y, int level, bool on) {
+    if (level <= 0) return;
+    if (level >= 16 ||
+        BAYER4[((unsigned)y & 3u) * 4u + ((unsigned)x & 3u)] < (uint8_t)level)
+        kso_px(c, x, y, on);
+}
+
+/* t in [0,256] -> [0,256]: fast start, gentle settle (enters/landings). */
+static inline int ease_out(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    return (kso_sin32((uint32_t)((t * 8) / 256)) * 256) / 127;
+}
+
+/* t in [0,256] -> [0,256]: gentle start, fast end (exits). */
+static inline int ease_in(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    return 256 - ease_out(256 - t);
+}
+
+/* t in [0,256] -> [0,256]: symmetric S-curve (moves/repositions). */
+static inline int ease_in_out(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    int c = kso_sin32((uint32_t)((t * 16) / 256) + 8u); /* cos: 127 -> -127 */
+    return (127 - c) * 128 / 127;
+}
+
+/* Elapsed time as 0..256 progress over a 100 ms-quantized duration. */
+static inline int progress256(uint32_t elapsed_ms, uint32_t duration_ms) {
+    if (duration_ms == 0u || elapsed_ms >= duration_ms) return 256;
+    return (int)(elapsed_ms * 256u / duration_ms);
+}
 
 /* Original 16x12 harvester/tower mask, row-major MSB-first 1bpp. */
 static const uint8_t DM_MACHINE[24] = {
@@ -89,6 +148,26 @@ static int right_amplitude(const kso_state_t *s) {
     return amp;
 }
 
+/* STAGGER + FOLLOW-THROUGH for the grouped ghost slices: ghost g takes the
+ * press shimmer one frame (100 ms) after the previous slice and releases it
+ * one frame later too, so trailing ghosts settle after the main silhouette.
+ * Returns an eased 0..16 Bayer boost (200 ms ease_out attack, 200 ms
+ * ease_in release). */
+static int ghost_boost(const kso_state_t *s, int ghost) {
+    if (s->last_press_ms == 0u) return 0;
+    uint32_t age = s->now_ms - s->last_press_ms;
+    uint32_t delay = (uint32_t)ghost * 100u;
+    if (age < delay) return 0;
+    uint32_t t = age - delay;
+    if (t < 200u) return (ease_out(progress256(t, 200u)) * 16) / 256;
+    uint32_t rel = DM_RECENT_MS + delay;
+    if (age < rel) return 16;
+    if (age < rel + 200u) {
+        return 16 - (ease_in(progress256(age - rel, 200u)) * 16) / 256;
+    }
+    return 0;
+}
+
 /* A thin integer-sine dune ridge, optionally clearing the ground below it. */
 static void dune_line(kso_canvas_t *c, int base_y, uint32_t phase,
                       int amp, bool clear_below) {
@@ -109,7 +188,7 @@ static void heat_bands(kso_canvas_t *c, uint32_t now_ms, int amp,
         int y = y0 + band * 8;
         for (int x = 0; x < (int)KSO_WIDTH; x += 8) {
             uint32_t h = dm_hash((uint32_t)x + (uint32_t)band * 19u);
-            uint32_t phase = now_ms / 150u + (uint32_t)band * 5u +
+            uint32_t phase = now_ms / 200u + (uint32_t)band * 5u +
                              (uint32_t)x / 8u;
             int dx = (kso_sin32(phase) * amp) / 127;
             int start = x + (int)(h & 3u) + dx;
@@ -119,25 +198,36 @@ static void heat_bands(kso_canvas_t *c, uint32_t now_ms, int amp,
     }
 }
 
-/* Blit one sprite row at a time so each horizontal slice can shift independently. */
+/* Blit one sprite row at a time so each horizontal slice can shift
+ * independently; `level` gates every pixel through the Bayer dither so
+ * ghost slices fade instead of popping. */
 static void sliced_mask(kso_canvas_t *c, int x, int y, int w, int h,
                         const uint8_t *rows, uint32_t phase, int amp,
-                        bool on, bool sparse) {
+                        bool on, int level, bool sparse) {
     int stride = (w + 7) / 8;
     for (int row = 0; row < h; row++) {
         if (sparse && (((uint32_t)row + (phase >> 2)) & 1u) == 0u) continue;
         int dx = (kso_sin32(phase + (uint32_t)row * 3u) * amp) / 127;
-        kso_blit_mask(c, x + dx, y + row, w, 1, rows + row * stride, on);
+        for (int i = 0; i < w; i++) {
+            if (rows[row * stride + (i >> 3)] & (uint8_t)(0x80u >> (i & 7)))
+                dither_px(c, x + dx + i, y + row, level, on);
+        }
     }
 }
 
-/* Dark main silhouette plus two sparse one-pixel ghost displacements. */
+/* Dark main silhouette plus two Bayer-faded one-pixel ghost displacements.
+ * The ghosts take the press shimmer on a 100 ms stagger and release it in
+ * the same order (follow-through), fading through the dither, not popping. */
 static void harvester(kso_canvas_t *c, const kso_state_t *s) {
-    uint32_t phase = s->now_ms / 140u;
+    uint32_t phase = s->now_ms / 100u;
     int amp = left_amplitude(s);
-    sliced_mask(c, 24, 82, 16, 12, DM_MACHINE, phase, amp, false, false);
-    sliced_mask(c, 22, 81, 16, 12, DM_MACHINE, phase + 7u, 1, false, true);
-    sliced_mask(c, 26, 83, 16, 12, DM_MACHINE, phase + 13u, 1, false, true);
+    int boost0 = ghost_boost(s, 1);
+    int boost1 = ghost_boost(s, 2);
+    sliced_mask(c, 24, 82, 16, 12, DM_MACHINE, phase, amp, false, 16, false);
+    sliced_mask(c, 22, 81, 16, 12, DM_MACHINE, phase + 7u, 1, false,
+                6 + (boost0 * 10) / 16, true);
+    sliced_mask(c, 26, 83, 16, 12, DM_MACHINE, phase + 13u, 1, false,
+                4 + (boost1 * 12) / 16, true);
 }
 
 /* Integer-interpolated line made from short, independently shifted dashes. */
@@ -155,10 +245,10 @@ static void mirage_line(kso_canvas_t *c, int x0, int y0, int x1, int y1,
     for (int i = 0; i <= steps; i++) {
         uint32_t h = dm_hash((uint32_t)i + seed * 17u);
         if (i % 3 == 2) continue;
-        if ((h + now_ms / 260u) % 11u == 0u) continue;
+        if ((h + now_ms / 300u) % 11u == 0u) continue;
         int x = x0 + dx * i / steps;
         int y = y0 + dy * i / steps;
-        uint32_t phase = now_ms / 170u + seed + (uint32_t)i / 2u;
+        uint32_t phase = now_ms / 200u + seed + (uint32_t)i / 2u;
         int shift = (kso_sin32(phase) * amp) / 127;
         kso_hline(c, x + shift, y, 2, true);
     }
@@ -170,10 +260,10 @@ static void water_ellipse(kso_canvas_t *c, int cx, int cy, int rx, int ry,
     for (uint32_t i = 0; i < 32u; i++) {
         uint32_t h = dm_hash(i + 73u);
         if ((h & 7u) < (uint32_t)(amp - 1)) continue;
-        if ((h + now_ms / 240u) % 9u == 0u) continue;
+        if ((h + now_ms / 200u) % 9u == 0u) continue;
         int x = cx + (kso_sin32(i + 8u) * rx) / 127;
         int y = cy + (kso_sin32(i) * ry) / 127;
-        int dx = (kso_sin32(now_ms / 140u + i * 3u) * amp) / 127;
+        int dx = (kso_sin32(now_ms / 200u + i * 3u) * amp) / 127;
         kso_hline(c, x + dx, y, 2 + (int)(h & 1u), true);
     }
     /* Broken inner ripples keep the ellipse readable as water. */
@@ -182,7 +272,7 @@ static void water_ellipse(kso_canvas_t *c, int cx, int cy, int rx, int ry,
         if ((h & 7u) < (uint32_t)(amp - 1)) continue;
         int x = cx - 14 + (int)i * 5;
         int y = cy - 2 + (int)(i & 1u) * 3;
-        int dx = (kso_sin32(now_ms / 160u + i * 7u) * amp) / 127;
+        int dx = (kso_sin32(now_ms / 200u + i * 7u) * amp) / 127;
         kso_hline(c, x + dx, y, 3 + (int)(h & 1u), true);
     }
 }
@@ -204,14 +294,34 @@ static void oasis(kso_canvas_t *c, const kso_state_t *s, int amp) {
 
 static void traveler(kso_canvas_t *c, const kso_state_t *s) {
     uint32_t cycle = s->now_ms % DM_APPROACH_MS;
-    int approach = (int)(cycle * 21u / DM_APPROACH_MS);
-    int bob = kso_sin32(s->now_ms / 180u) / 127;
-    int x = 8 + approach / 2;
+    /* HERO: eased (ease_in_out) approach — accelerates out of the dust and
+     * decelerates into the oasis. 500 ms Bayer fades at both ends of the
+     * cycle hide the loop restart, and a 100 ms crouch anticipates each
+     * new approach. */
+    int p = progress256(cycle, DM_APPROACH_MS);
+    int t = ease_in_out(p);
+    int approach = t * 21 / 256;
+    int bob = kso_sin32(s->now_ms / 200u) / 127;
+    /* Arc: a 2 px sine bulge perpendicular to the approach path (half-period
+     * over the cycle, zero at both ends) keeps the walk organic. */
+    int arc = (kso_sin32((uint32_t)(p / 16)) * 2) / 127;
+    int x = 8 + approach / 2 + arc;
     int y = 104 - approach + bob;
-    const uint8_t *sprite = ((s->now_ms / 160u) & 1u) != 0u
+    int level = 16;
+    const uint8_t *sprite;
+    if (cycle < 100u) y += 1; /* anticipation: 1-frame crouch */
+    if (cycle < 500u) level = (int)(cycle * 16u / 500u);
+    else if (cycle > DM_APPROACH_MS - 500u)
+        level = (int)((DM_APPROACH_MS - cycle) * 16u / 500u);
+    sprite = ((s->now_ms / 200u) & 1u) != 0u
                                 ? DM_TRAVELER_B : DM_TRAVELER_A;
-    kso_blit_mask(c, x, y, 8, 12, sprite, true);
-    kso_line(c, x + 7, y + 3, x + 8, y + 11, true);
+    for (int j = 0; j < 12; j++) {
+        for (int i = 0; i < 8; i++) {
+            if (sprite[j] & (uint8_t)(0x80u >> i))
+                dither_px(c, x + i, y + j, level, true);
+        }
+    }
+    if (level >= 16) kso_line(c, x + 7, y + 3, x + 8, y + 11, true);
 }
 
 /* Unsigned decimal, no padding; at most ten digits plus the terminator. */

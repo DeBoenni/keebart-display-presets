@@ -11,7 +11,10 @@
  * Motion pass: puddle ripples expand ease-out instead of linearly; each
  *       strike gets a 1-frame leader-glow anticipation, an eased top-down
  *       bolt burn-in and a dithered fade-out follow-through. Drops
- *       intentionally keep constant terminal fall speed.
+ *       intentionally keep constant terminal fall speed. The ripples, bolt
+ *       segments and the whole-screen flash all fade through the 4x4 Bayer
+ *       matrix (KMO_BAYER4 / kmo_dither_hline / kmo_fade_out_level) instead
+ *       of hard on/off cuts.
  */
 #include "oled_canvas.h"
 #include "kso_motion.h"
@@ -65,16 +68,18 @@ static void rn_render_left(kso_canvas_t *c, const kso_state_t *s) {
         if ((x & 3) == 0) kso_px(c, x, y2 + 2 + (int)(rn_hash((uint32_t)x) & 3u), true);
     }
 
-    /* Puddle ripple rings expanding along the bottom edge. */
+    /* Puddle ripple rings expanding along the bottom edge; each fades
+       through the Bayer matrix over the last 20 ticks of its cycle. */
     for (int i = 0; i < 3; i++) {
         int cx = 12 + i * 20;
         uint32_t p = (s->now_ms / 110u + (uint32_t)i * 53u) % 220u;
         /* Ease-out expansion: ripples spread fast, then gently settle. */
         int r = kmo_ease_out(p, 220u) * 5 / 1000;
         int y = 121;
-        kso_hline(c, cx - r, y, 2 * r + 1, true);
-        if (r >= 2) kso_hline(c, cx - r + 2, y - 1, 2 * r - 3, true);
-        if (r >= 4) kso_hline(c, cx - r + 4, y - 2, 2 * r - 7, true);
+        int lvl = p > 200u ? (int)((220u - p) * 16u / 20u) : 16;
+        kmo_dither_hline(c, cx - r, y, 2 * r + 1, lvl);
+        if (r >= 2) kmo_dither_hline(c, cx - r + 2, y - 1, 2 * r - 3, lvl);
+        if (r >= 4) kmo_dither_hline(c, cx - r + 4, y - 2, 2 * r - 7, lvl);
     }
 
     int drops = 8 + (int)s->wpm / 6;
@@ -90,18 +95,19 @@ static void rn_render_left(kso_canvas_t *c, const kso_state_t *s) {
         kso_hline(c, ox - 1, 6, 3, true);
     }
     if (sp >= RN_FLASH_MS && sp < RN_BOLT_MS + 200u) {
-        /* Delayed jagged bolt: eased top-down burn-in, hold, dither fade. */
+        /* Delayed jagged bolt: eased top-down burn-in, hold, then segments
+           drop out in Bayer order as the density fades (follow-through). */
         uint32_t seed = s->now_ms / RN_STRIKE_MS;
         uint32_t bt = sp - RN_FLASH_MS;
         int segs = 11;
         if (bt < 300u) segs = 1 + kmo_ease_out(bt, 300u) * 10 / 1000;
-        bool fade = sp >= RN_BOLT_MS;
+        int lvl = sp >= RN_BOLT_MS ? kmo_fade_out_level(sp - RN_BOLT_MS, 200u) : 16;
         int px = 14 + (int)(rn_hash(seed * 7u + 3u) % 36u);
         int py = 6;
         for (int k = 0; k < segs; k++) {
             int nx = 14 + (int)(rn_hash(seed * 31u + (uint32_t)k * 13u + 5u) % 36u);
             int ny = 6 + (k + 1) * 9;
-            if (!fade || (k & 1) == 0) {
+            if (KMO_BAYER4[k & 15] < lvl) {
                 kso_line(c, px, py, nx, ny, true);
                 if (k == 4 || k == 7) kso_line(c, nx, ny, nx + 9, ny - 5, true);
             }
@@ -110,8 +116,17 @@ static void rn_render_left(kso_canvas_t *c, const kso_state_t *s) {
         }
     }
     if (sp < RN_FLASH_MS) {
-        /* Whole-screen lightning flash for a few frames. */
-        for (uint32_t i = 0u; i < KSO_FB_BYTES; i++) c->fb[i] ^= 0xFFu;
+        /* Whole-screen lightning flash: Bayer-dithered invert whose density
+           fades out over the 300 ms (was a hard on/off invert). */
+        int lvl = kmo_fade_out_level(sp, RN_FLASH_MS);
+        for (int y = 0; y < (int)KSO_HEIGHT; y++) {
+            for (int x = 0; x < (int)KSO_WIDTH; x++) {
+                if (KMO_BAYER4[(y & 3) * 4 + (x & 3)] < lvl) {
+                    unsigned idx = ((unsigned)y >> 3) * KSO_WIDTH + (unsigned)x;
+                    c->fb[idx] ^= (uint8_t)(1u << ((unsigned)y & 7u));
+                }
+            }
+        }
     }
 }
 

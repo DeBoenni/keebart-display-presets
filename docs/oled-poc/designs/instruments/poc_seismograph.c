@@ -11,8 +11,45 @@
  *        marker, a right-edge now playhead, and L/R press counters.
  * Right: latest interval in ms, 8-pip variance regularity meter, current WPM,
  *        BURST/IDLE label, and a typing-energy rhythm trace.
+ *
+ * Motion: easing family = ease-out for the newest spike's grow-in (200 ms);
+ *         the scrolling grid and playhead are continuous loops and stay
+ *         linear per spec. HERO = newest event spike + marker; SUPPORT =
+ *         regularity pips (staggered 100 ms, cap 500 ms) and the BURST/IDLE
+ *         banner (200 ms Bayer-dithered crossfade); TEXTURE = rhythm trace.
+ *         Follow-through: the event marker glow fades through 4x4 Bayer
+ *         dither over 400 ms. All durations are multiples of 100 ms.
  */
 #include "oled_canvas.h"
+
+/* --- Motion language (docs/oled-poc/MOTION_SPEC.md) -----------------------
+ * Ease-out drives the newest spike's grow-in; marker glow and the BURST/IDLE
+ * banner fade via 4x4 Bayer ordered dithering. All durations are multiples
+ * of 100 ms.
+ */
+static int ease_out(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    return (kso_sin32((uint32_t)((t * 8) / 256)) * 256) / 127;
+}
+
+static const uint8_t BAYER4[16] = {
+     0,  8,  2, 10,
+    12,  4, 14,  6,
+     3, 11,  1,  9,
+    15,  7, 13,  5
+};
+
+static bool dither_on(int x, int y, int opacity) {
+    return BAYER4[(y & 3) * 4 + (x & 3)] < opacity;
+}
+
+static bool g_prev_burst;     /* banner state at the previous frame */
+static uint32_t g_burst_ms;   /* when the banner state last changed */
+static bool g_burst_primed;
+static uint8_t g_prev_reg;    /* regularity at the previous frame */
+static bool g_reg_up;         /* last regularity change was an increase */
+static uint32_t g_reg_ms;     /* when regularity last changed */
 
 #define SEISMO_CAPACITY 32u
 #define SEISMO_MS_PER_PX 32u
@@ -199,30 +236,39 @@ static void draw_time_grid(kso_canvas_t *c, uint32_t now_ms) {
 }
 
 static void draw_event(kso_canvas_t *c, int x, uint16_t interval,
-                       uint8_t side, bool bright) {
-    int height = seismo_spike_height(interval);
+                       uint8_t side, int glow, int grow) {
+    int height = seismo_spike_height(interval) * grow / 256;
     if (side == SEISMO_SIDE_LEFT) {
         int top = SEISMO_BASELINE_Y - height;
         kso_vline(c, x, top, height + 1, true);
         kso_hline(c, x - 1, top, 3, true);
-        if (bright) kso_vline(c, x - 1, top, height + 1, true);
+        if (glow > 8) kso_vline(c, x - 1, top, height + 1, true);
     } else if (side == SEISMO_SIDE_RIGHT) {
         int down = height * 2 / 3;
         if (down < 4) down = 4;
         int bottom = SEISMO_BASELINE_Y + down;
         kso_vline(c, x, SEISMO_BASELINE_Y, down + 1, true);
         kso_hline(c, x - 1, bottom, 3, true);
-        if (bright) kso_vline(c, x + 1, SEISMO_BASELINE_Y, down + 1, true);
+        if (glow > 8) kso_vline(c, x + 1, SEISMO_BASELINE_Y, down + 1, true);
     } else {
         int half = height / 2;
         if (half < 3) half = 3;
         kso_vline(c, x, SEISMO_BASELINE_Y - half, half * 2 + 1, true);
-        if (bright) {
+        if (glow > 8) {
             kso_px(c, x - 1, SEISMO_BASELINE_Y, true);
             kso_px(c, x + 1, SEISMO_BASELINE_Y, true);
         }
     }
-    if (bright) kso_fill_circle(c, x, SEISMO_BASELINE_Y, 1, true);
+    if (glow > 0) {
+        /* follow-through: the event marker fades through Bayer dither */
+        for (int dy = -1; dy <= 1; dy++) {
+            for (int dx = -1; dx <= 1; dx++) {
+                if (dither_on(x + dx, SEISMO_BASELINE_Y + dy, glow)) {
+                    kso_px(c, x + dx, SEISMO_BASELINE_Y + dy, true);
+                }
+            }
+        }
+    }
 }
 
 static void draw_trace(kso_canvas_t *c, const kso_state_t *s) {
@@ -243,8 +289,15 @@ static void draw_trace(kso_canvas_t *c, const kso_state_t *s) {
         index = (uint8_t)((index + SEISMO_CAPACITY - 1u) % SEISMO_CAPACITY);
         int x = seismo_trace_x(age);
         if (x < 0) break;
-        bool bright = i == 0u && latest_age <= 300u;
-        draw_event(c, x, g_seismo.intervals[index], g_seismo.sides[index], bright);
+        /* Newest event grows in with ease-out over 200 ms instead of
+         * appearing at full height; its marker glow fades via dither. */
+        int grow = 256;
+        int glow = 0;
+        if (i == 0u) {
+            if (latest_age < 200u) grow = ease_out((int)(latest_age * 256u / 200u));
+            if (latest_age < 400u) glow = (int)((400u - latest_age) * 16u / 400u);
+        }
+        draw_event(c, x, g_seismo.intervals[index], g_seismo.sides[index], glow, grow);
         uint32_t step = g_seismo.intervals[index];
         if (age > UINT32_MAX - step) break;
         age += step;
@@ -304,9 +357,19 @@ static void render_right(kso_canvas_t *c, const kso_state_t *s) {
     }
 
     kso_draw_text_centered(c, 32, 46, "REGULARITY", true);
+    /* Stagger: when regularity improves, pips light 100 ms apart (cap 500 ms)
+     * so the meter ripples upward instead of popping all at once. */
+    if (regularity != g_prev_reg) {
+        g_reg_up = regularity > g_prev_reg;
+        g_prev_reg = regularity;
+        g_reg_ms = s->now_ms;
+    }
+    uint32_t rel = s->now_ms - g_reg_ms;
     for (uint8_t i = 0u; i < 8u; i++) {
         int x = 2 + i * 8;
-        if (i < regularity) kso_fill_rect(c, x, 56, 5, 8, true);
+        uint32_t delay = (uint32_t)(i < 5u ? i : 5u) * 100u;
+        bool lit = i < regularity && (!g_reg_up || rel >= delay);
+        if (lit) kso_fill_rect(c, x, 56, 5, 8, true);
         else kso_rect(c, x, 56, 5, 8, true);
     }
 
@@ -314,11 +377,36 @@ static void render_right(kso_canvas_t *c, const kso_state_t *s) {
     format_u32(number, s->wpm);
     draw_scaled_centered(c, 45, 68, number, 2);
 
+    /* BURST/IDLE banner: crossfades through Bayer dither over 200 ms after
+     * each state change instead of snapping between filled and outline. */
+    if (!g_burst_primed) {
+        g_burst_primed = true;
+        g_prev_burst = burst;
+        g_burst_ms = s->now_ms;
+    } else if (burst != g_prev_burst) {
+        g_prev_burst = burst;
+        g_burst_ms = s->now_ms;
+    }
+    uint32_t bel = s->now_ms - g_burst_ms;
+    bool fading = bel < 200u;
+    kso_round_rect(c, 2, 90, 60, 15, 4, true);
     if (burst) {
-        kso_fill_round_rect(c, 2, 90, 60, 15, 4, true);
-        kso_draw_text_centered(c, 32, 94, "BURST", false);
+        int op = fading ? (int)(bel * 16u / 200u) : 16;   /* fade in */
+        for (int j = 1; j < 14; j++) {
+            for (int k = 1; k < 59; k++) {
+                if (dither_on(2 + k, 90 + j, op)) kso_px(c, 2 + k, 90 + j, true);
+            }
+        }
+        kso_draw_text_centered(c, 32, 94, "BURST", op < 16);
     } else {
-        kso_round_rect(c, 2, 90, 60, 15, 4, true);
+        if (fading) {
+            int op = 16 - (int)(bel * 16u / 200u);        /* fade out */
+            for (int j = 1; j < 14; j++) {
+                for (int k = 1; k < 59; k++) {
+                    if (dither_on(2 + k, 90 + j, op)) kso_px(c, 2 + k, 90 + j, true);
+                }
+            }
+        }
         kso_draw_text_centered(c, 32, 94, "IDLE", true);
     }
 

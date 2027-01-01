@@ -13,12 +13,43 @@
  * Right: a close-up of four stepping legs. The foreground ridge clears the
  *        lower legs to occlude them, while a 5px dart speeder crosses with an
  *        exhaust trail. SNOW FRONT and a WPM-derived wind readout stay fixed.
+ *
+ * Motion: ease-in-out on the dart speeder crossing (accelerates from the
+ * left edge, decelerates off the right) with a perpendicular sine arc so the
+ * flight path curves rather than sliding straight. Hero = walker gait
+ * (alternating sine leg phases, 1px body bob — already organic). Support =
+ * speeder crossing (eased arc, 100ms exhaust follow-through). Texture =
+ * snowfall with Bayer-dithered depth fade (farther flakes render sparser).
+ * All durations quantized to 100ms.
  */
 #include "oled_canvas.h"
 
 #define SW_RIDGE_SEGMENTS 8
 #define SW_LEFT_SNOW 26
 #define SW_RIGHT_SNOW 20
+#define SW_SPEEDER_ARC 3
+
+/* ---- Motion utilities (MOTION_SPEC.md): easing + Bayer dither ---- */
+
+static const uint8_t BAYER4[16] = {
+     0,  8,  2, 10,
+    12,  4, 14,  6,
+     3, 11,  1,  9,
+    15,  7, 13,  5
+};
+
+/* t in [0,256] -> [0,256]: symmetric S-curve (moves/repositions). */
+static int ease_in_out(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    int s = kso_sin32((uint32_t)((t * 16) / 256 + 24)); /* -127..127 */
+    return (s + 127) * 256 / 254;
+}
+
+/* Bayer-dithered pixel test: on if threshold < opacity (0..16). */
+static bool dither_px(int x, int y, int opacity) {
+    return (int)BAYER4[(y & 3) * 4 + (x & 3)] < opacity;
+}
 
 /* Position, scale, facing direction, and phase are the entire walker state. */
 typedef struct {
@@ -64,7 +95,9 @@ static int sw_wind_level(const kso_state_t *s) {
     return level;
 }
 
-/* Hashed seeds give each flake a stable lane; time supplies fall and drift. */
+/* Hashed seeds give each flake a stable lane; time supplies fall and drift.
+ * Motion: texture layer — flakes higher in the span (farther away) render
+ * sparser via Bayer dither, simulating atmospheric depth on the 1-bit panel. */
 static void draw_snow(kso_canvas_t *c, const kso_state_t *s, uint32_t salt,
                       int top, int bottom, int count) {
     int span = bottom - top;
@@ -82,8 +115,12 @@ static void draw_snow(kso_canvas_t *c, const kso_state_t *s, uint32_t salt,
         int x = (int)((lane + drift) % 80u) - 8;
         int sway = (kso_sin32(s->now_ms / 240u + (uint32_t)i * 3u) * 2) / 127;
         x += sway;
+        /* Depth fade: flakes near the top of the span are dimmer (sparser). */
+        int depth = (y - top) * 16 / (span > 0 ? span : 1);
+        int opacity = 6 + depth * 10 / 16;  /* 6..16: far=sparse, near=solid */
+        if (!dither_px(x, y, opacity)) continue;
         kso_px(c, x, y, true);
-        if ((h & 7u) == 0u) kso_px(c, x + 1, y, true);
+        if ((h & 7u) == 0u && dither_px(x + 1, y, opacity)) kso_px(c, x + 1, y, true);
     }
 }
 
@@ -223,13 +260,20 @@ static void draw_close_walker(kso_canvas_t *c, const kso_state_t *s) {
     kso_fill_rect(c, -8, body_y + 13, 80, 2, true);
 }
 
-/* A fast original dart with a broken exhaust trail, scaled by typing wind. */
+/* A fast original dart with a broken exhaust trail, scaled by typing wind.
+ * Motion: ease-in-out across the screen (accelerates in, decelerates out)
+ * with a perpendicular sine arc (SW_SPEEDER_ARC px) so the path curves.
+ * Exhaust trail follows through 100ms behind the dart. */
 static void draw_speeder(kso_canvas_t *c, const kso_state_t *s) {
     int wind = sw_wind_level(s);
     uint32_t cycle = 2600u - (uint32_t)wind * 120u;
     uint32_t t = (s->now_ms + 400u) % cycle;
-    int x = -8 + (int)(t * 80u / cycle);
-    int y = 17 + (kso_sin32(s->now_ms / 160u) * 2) / 127;
+    int progress = (int)(t * 256u / cycle);
+    int eased = ease_in_out(progress);
+    int x = -8 + (eased * 80) / 256;
+    /* Arc: perpendicular sine offset peaks mid-crossing, zero at edges. */
+    int arc = (kso_sin32((uint32_t)(progress * 16 / 256)) * SW_SPEEDER_ARC) / 127;
+    int y = 17 + arc + (kso_sin32(s->now_ms / 160u) * 2) / 127;
     uint32_t flicker = s->now_ms / 70u;
 
     for (int i = 0; i < 6; i++) {

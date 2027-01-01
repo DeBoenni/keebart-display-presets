@@ -7,6 +7,16 @@
  * latch on the left detects layer edges; now_ms bounds the resulting 450 ms
  * fresh-ink inverse flash. All artwork is original geometric pixel work.
  *
+ * Motion: ease-out on the stamp slam and ink fade-in; ease-in on the ink
+ * fade-out and spatter; Bayer dither for the inverse panel fades. HERO:
+ * the layer-change proclamation — 100 ms anticipation crouch (panel dips
+ * 1 px), 100 ms eased stamp with Bayer fade-in, 100 ms hold, 100 ms Bayer
+ * fade-out. Follow-through: ink spatter lands staggered 100 ms apart after
+ * the stamp (left at 300 ms, right at 400 ms), each fading over 100 ms.
+ * SUPPORT: the seal register rows (static anchor). TEXTURE: parchment
+ * fibers (static). The fresh-ink window is 500 ms; all beats are multiples
+ * of 100 ms.
+ *
  * Left:  a parchment scroll with rolled ends and filigree, the layer name as
  *        a proclamation, and a skull over crossed angular bolts.
  * Right: eight parchment strips for modifiers and locks. Active rows carry a
@@ -14,7 +24,42 @@
  */
 #include "oled_canvas.h"
 
-#define WH_FRESH_MS 450u
+#define WH_FRESH_MS 500u
+
+/* --- Motion language (docs/oled-poc/MOTION_SPEC.md) --------------------
+ * Easing helpers on the integer sine, 4x4 Bayer dither for 1-bit fades.
+ * All beat durations are multiples of 100 ms (one frame at 10 fps).
+ * -------------------------------------------------------------------- */
+
+/* 4x4 Bayer matrix: simulated opacity 0..16 on a 1-bit panel. */
+static const uint8_t BAYER4[16] = {
+     0,  8,  2, 10,
+    12,  4, 14,  6,
+     3, 11,  1,  9,
+    15,  7, 13,  5
+};
+
+/* True when pixel (x, y) lights at the given dither opacity (0..16). */
+static bool bayer_lit(int x, int y, int opacity) {
+    if (opacity <= 0) return false;
+    if (opacity >= 16) return true;
+    return BAYER4[(y & 3) * 4 + (x & 3)] < opacity;
+}
+
+/* Ease-out (decelerate into rest): t in [0, 256] -> [0, 256]. */
+static int ease_out(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    int phase = (t * 8) / 256;  /* first quarter of the sine table */
+    return (kso_sin32((uint32_t)phase) * 256) / 127;
+}
+
+/* Ease-in (accelerate away): for exits and fade-outs. */
+static int ease_in(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    return 256 - ease_out(256 - t);
+}
 
 static uint8_t wh_previous_layer;
 static uint32_t wh_layer_changed_ms;
@@ -98,32 +143,74 @@ static void wh_filigree_border(kso_canvas_t *c) {
     wh_diamond(c, 32, 115, 2, false, true);
 }
 
-static bool wh_fresh_layer_ink(const kso_state_t *s) {
+static bool wh_fresh_layer_ink(const kso_state_t *s, uint32_t *age) {
     if (s->layer != wh_previous_layer) {
         wh_previous_layer = s->layer;
         wh_layer_changed_ms = s->now_ms;
         wh_layer_change_valid = true;
     }
     if (!wh_layer_change_valid) return false;
-    return s->now_ms - wh_layer_changed_ms < WH_FRESH_MS;
+    *age = s->now_ms - wh_layer_changed_ms;
+    return *age < WH_FRESH_MS;
 }
 
-static void wh_proclamation(kso_canvas_t *c, const kso_state_t *s, bool fresh) {
+/* The proclamation stamp timeline (all beats 100 ms, window 500 ms):
+ *   0-100 ms    anticipation: panel crouches 1 px, normal parchment style
+ *   100-200 ms  HERO stamp: inverse ink slams up (ease-out) + Bayer fade-in
+ *   200-300 ms  hold: solid inverse panel, eye reads the layer name
+ *   300-400 ms  Bayer fade-out (ease-in) + left ink spatter
+ *   400-500 ms  normal style + right ink spatter (staggered follow-through) */
+static void wh_proclamation(kso_canvas_t *c, const kso_state_t *s, uint32_t age) {
     const char *name = s->layer_name[0] ? s->layer_name : "BASE";
+    int dy = 0;
+    int opacity = 0;  /* inverse panel opacity; 0 = normal parchment style */
+
+    if (age < 100u) {
+        dy = 1;       /* anticipation crouch */
+    } else if (age < 200u) {
+        int p = ease_out((int)((age - 100u) * 256u / 100u));
+        dy = 1 - p / 256;
+        opacity = p * 16 / 256;
+    } else if (age < 300u) {
+        opacity = 16;
+    } else if (age < 400u) {
+        opacity = 16 - ease_in((int)((age - 300u) * 256u / 100u)) * 16 / 256;
+    }
 
     /* Clear fibers behind the writing; long names clip instead of scrolling. */
-    kso_fill_round_rect(c, 10, 37, 44, 15, 2, false);
-    if (fresh) {
-        kso_fill_round_rect(c, 9, 36, 46, 17, 3, true);
-        kso_draw_marquee_centered(c, 11, 42, 41, name, 0u, false);
-        /* A few fixed ink spatters accent the just-stamped proclamation. */
-        kso_px(c, 7, 34, true);
-        kso_px(c, 8, 34, true);
-        kso_px(c, 56, 53, true);
-        kso_px(c, 57, 52, true);
+    kso_fill_round_rect(c, 10, 37 + dy, 44, 15, 2, false);
+    if (opacity <= 0) {
+        kso_round_rect(c, 9, 36 + dy, 46, 17, 3, true);
+        kso_draw_marquee_centered(c, 11, 42, 41 + dy, name, 0u, true);
     } else {
-        kso_round_rect(c, 9, 36, 46, 17, 3, true);
-        kso_draw_marquee_centered(c, 11, 42, 41, name, 0u, true);
+        if (opacity >= 16) {
+            kso_fill_round_rect(c, 9, 36 + dy, 46, 17, 3, true);
+        } else {
+            /* Dithered inverse fill through the Bayer matrix. */
+            for (int y = 36 + dy; y < 53 + dy; y++) {
+                for (int x = 9; x < 55; x++) {
+                    if (bayer_lit(x, y, opacity)) kso_px(c, x, y, true);
+                }
+            }
+        }
+        kso_draw_marquee_centered(c, 11, 42, 41 + dy, name, 0u, false);
+    }
+
+    /* Follow-through stagger: ink spatter lands 100 ms apart after the
+     * stamp, each Bayer-fading over its own 100 ms. */
+    if (age >= 300u && age < 400u) {
+        int spat = 16 - ease_in((int)((age - 300u) * 256u / 100u)) * 16 / 256;
+        if (bayer_lit(7, 34, spat)) {
+            kso_px(c, 7, 34, true);
+            kso_px(c, 8, 34, true);
+        }
+    }
+    if (age >= 400u && age < WH_FRESH_MS) {
+        int spat = 16 - ease_in((int)((age - 400u) * 256u / 100u)) * 16 / 256;
+        if (bayer_lit(56, 53, spat)) {
+            kso_px(c, 56, 53, true);
+            kso_px(c, 57, 52, true);
+        }
     }
 }
 
@@ -241,7 +328,11 @@ static void render_left(kso_canvas_t *c, const kso_state_t *s) {
 
     kso_draw_text_centered(c, 32, 15, "PURITY", true);
     kso_draw_text_centered(c, 32, 25, "DECREE", true);
-    wh_proclamation(c, s, wh_fresh_layer_ink(s));
+    {
+        uint32_t ink_age = 0xFFFFFFFFu;
+        wh_fresh_layer_ink(s, &ink_age);
+        wh_proclamation(c, s, ink_age);
+    }
     wh_skull_and_bolts(c);
 
     kso_hline(c, 17, 89, 13, true);

@@ -14,8 +14,40 @@
  * Left:  two marching invader rows (two leg frames), falling bombs, wave
  *        counter, ground line.
  * Right: player ship, rising bolts, big WPM readout, hit counter.
+ *
+ * Motion: sub-tick render interpolation eases every march step into place
+ *   (ease_out) and drops each rank with gravity (ease_in) instead of
+ *   teleporting on the sim tick. Hero = marching formation, support =
+ *   ship sweep + bolts, texture = Bayer-dithered run-light pulse on the
+ *   100 ms grid. Sim step quantized to 100 ms multiples (100..300 ms).
  */
 #include "oled_canvas.h"
+
+/* --- Motion kit (docs/oled-poc/MOTION_SPEC.md): easing + Bayer dither --- */
+static const uint8_t BAYER4[16] = {
+     0,  8,  2, 10,
+    12,  4, 14,  6,
+     3, 11,  1,  9,
+    15,  7, 13,  5
+};
+
+/* t in [0,256] -> [0,256]; decelerate into rest (march steps, drops). */
+static int ease_out(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    return (kso_sin32((uint32_t)((t * 8) / 256)) * 256) / 127;
+}
+
+/* t in [0,256] -> [0,256]; accelerate away (gravity falls). */
+static int ease_in(int t) {
+    return 256 - ease_out(256 - t);
+}
+
+/* Ordered-dither pixel: lit when the Bayer threshold is below `level` (0..16). */
+static void dither_px(kso_canvas_t *c, int x, int y, int level) {
+    if (level <= 0) return;
+    if (level >= 16 || BAYER4[(y & 3) * 4 + (x & 3)] < level) kso_px(c, x, y, true);
+}
 
 #define INV_COLS   6
 #define INV_ROWS   2
@@ -45,6 +77,10 @@ static uint8_t  bolt_on[BOLT_MAX];
 static int      ship_x;
 static uint32_t hits, wave, sim_step, sim_last, rng;
 static uint8_t  sim_init;
+/* motion: previous formation offset + step timing for sub-tick easing */
+static int      prev_fx, prev_fy;
+static int      last_was_drop;
+static uint32_t last_step_ms;
 
 static uint32_t rng_next(void) {
     rng = rng * 1103515245u + 12345u;
@@ -95,11 +131,15 @@ static void spawn_bomb(void) {
 
 static void sim_step_one(void) {
     sim_step++;
+    prev_fx = inv_fx;
+    prev_fy = inv_fy;
+    last_was_drop = 0;
     /* march: step sideways, drop a rank and reverse at an edge */
     int nfx = inv_fx + inv_dir * 2;
     if (nfx < 0 || nfx > INV_FX_MAX) {
         inv_dir = -inv_dir;
         inv_fy += 6;
+        last_was_drop = 1;
     } else {
         inv_fx = nfx;
     }
@@ -177,10 +217,21 @@ static void draw_big2(kso_canvas_t *c, int x, int y, const char *t) {
     }
 }
 
-/* Blinking run light so a half is never frozen between sim steps. */
+/* Run light: Bayer-dithered breathing pulse on the 100 ms grid (texture). */
 static void run_light(kso_canvas_t *c, uint32_t now_ms) {
-    if (((now_ms / 170u) & 1u) == 0u) kso_fill_rect(c, 58, 117, 4, 4, true);
-    else kso_rect(c, 58, 117, 4, 4, true);
+    int lvl = 8 + kso_sin32(now_ms / 100u) * 8 / 127;   /* 0..16 */
+    kso_rect(c, 58, 117, 4, 4, true);
+    for (int j = 1; j < 3; j++)
+        for (int i = 1; i < 3; i++)
+            dither_px(c, 58 + i, 117 + j, lvl);
+}
+
+/* Sub-tick render fraction (0..256) since the last whole sim step. */
+static int sim_frac(const kso_state_t *s) {
+    if (last_step_ms == 0u) return 256;
+    uint32_t el = s->now_ms - sim_last;
+    if (el >= last_step_ms) return 256;
+    return (int)(el * 256u / last_step_ms);
 }
 
 static void render_left(kso_canvas_t *c, const kso_state_t *s) {
@@ -188,8 +239,14 @@ static void render_left(kso_canvas_t *c, const kso_state_t *s) {
     kso_draw_text_centered(c, 32, 2, "INVADERS", true);
 
     int frame = (int)((sim_step >> 1) & 1u);
-    int base_x = 2 + inv_fx;
-    int base_y = 14 + inv_fy;
+    /* sub-tick easing: march steps decelerate into place (ease_out),
+       rank drops accelerate down with gravity (ease_in) */
+    int fr = sim_frac(s);
+    int fx_render = inv_fx, fy_render = inv_fy;
+    if (last_was_drop) fy_render = prev_fy + 6 * ease_in(fr) / 256;
+    else               fx_render = prev_fx + (inv_fx - prev_fx) * ease_out(fr) / 256;
+    int base_x = 2 + fx_render;
+    int base_y = 14 + fy_render;
     for (int r = 0; r < INV_ROWS; r++) {
         for (int q = 0; q < INV_COLS; q++) {
             if (!inv_alive[r][q]) continue;

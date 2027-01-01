@@ -14,15 +14,51 @@
  *
  * Inspired by legacy/arc_weave.py (woven line mazes) from the
  * TurtleAnimations reference repo.
+ *
+ * Motion: the mouse hops cell-to-cell with ease_in_out plus a 2 px
+ *   perpendicular sine arc (organic, not robotic grid jumps). Hero = mouse,
+ *   support = progress bar easing within each step (ease_out), texture =
+ *   maze walls. Follow-through: the newest visited dot fades in over
+ *   100 ms via Bayer dither. Cycle 12800 ms / step 200 ms (64 steps),
+ *   all multiples of 100 ms.
  */
 #include "oled_canvas.h"
+
+/* --- Motion kit (docs/oled-poc/MOTION_SPEC.md): easing + Bayer dither --- */
+static const uint8_t BAYER4[16] = {
+     0,  8,  2, 10,
+    12,  4, 14,  6,
+     3, 11,  1,  9,
+    15,  7, 13,  5
+};
+
+/* t in [0,256] -> [0,256]; decelerate into rest (bar fills, dot settles). */
+static int ease_out(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    return (kso_sin32((uint32_t)((t * 8) / 256)) * 256) / 127;
+}
+
+/* t in [0,256] -> [0,256]; symmetric ease (cell-to-cell hops). */
+static int ease_in_out(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    int c = kso_sin32((uint32_t)((t * 16) / 256 + 8));   /* cos: 127 -> -127 */
+    return 128 - (c * 128) / 127;
+}
+
+/* Ordered-dither pixel: lit when the Bayer threshold is below `level` (0..16). */
+static void dither_px(kso_canvas_t *c, int x, int y, int level) {
+    if (level <= 0) return;
+    if (level >= 16 || BAYER4[(y & 3) * 4 + (x & 3)] < level) kso_px(c, x, y, true);
+}
 
 #define MAZE_N 8
 #define CELL 7
 #define OX 4
 #define OY 6
-#define CYCLE_MS 10240u
-#define STEP_MS 160u
+#define CYCLE_MS 12800u   /* 64 steps x 200 ms, quantized */
+#define STEP_MS 200u
 
 static uint32_t hash32(uint32_t x) {
     x ^= x >> 16;
@@ -139,18 +175,37 @@ static void render_left(kso_canvas_t *c, const kso_state_t *s) {
     for (int p = 0; p <= step; p++) {
         int x, y;
         spiral_cell(p, &x, &y);
-        kso_px(c, OX + x * CELL + 3, OY + y * CELL + 3, true);
+        if (p == step) {
+            /* follow-through: newest dot fades in over 100 ms (Bayer) */
+            uint32_t age = now % STEP_MS;
+            dither_px(c, OX + x * CELL + 3, OY + y * CELL + 3,
+                      age < 100u ? (int)(age * 16u / 100u) : 16);
+        } else {
+            kso_px(c, OX + x * CELL + 3, OY + y * CELL + 3, true);
+        }
     }
-    int mx, my;
+    /* mouse: eased hop from the previous cell with a 2 px perpendicular arc */
+    int mx, my, qx, qy;
     spiral_cell(step, &mx, &my);
-    kso_fill_rect(c, OX + mx * CELL + 1, OY + my * CELL + 1, CELL - 2, CELL - 2, true);
-    kso_px(c, OX + mx * CELL + 3, OY + my * CELL + 2, false);
+    spiral_cell(step > 0 ? step - 1 : 0, &qx, &qy);
+    int fr = (int)((now % STEP_MS) * 256u / STEP_MS);
+    int e = ease_in_out(fr);
+    int hx = OX + (qx + (mx - qx) * e / 256) * CELL + 3;
+    int hy = OY + (qy + (my - qy) * e / 256) * CELL + 3;
+    int ddx = mx - qx, ddy = my - qy;
+    int bump = kso_sin32((uint32_t)(fr / 16)) * 2 / 127;   /* 0..2..0 px */
+    if (ddx != 0) hy += bump;
+    else if (ddy != 0) hx += bump;
+    kso_fill_rect(c, hx - 2, hy - 2, CELL - 2, CELL - 2, true);
+    kso_px(c, hx, hy - 1, false);
 
     /* progress bar + cycle under the maze */
     int base = OY + MAZE_N * CELL;
     kso_draw_text(c, OX, base + 6, "SOLVING", true);
     kso_rect(c, OX, base + 17, MAZE_N * CELL, 8, true);
-    int fw = (MAZE_N * CELL - 2) * (step + 1) / (MAZE_N * MAZE_N);
+    /* progress eases within each step (ease_out) instead of jumping per cell */
+    int e2 = ease_out((int)((now % STEP_MS) * 256u / STEP_MS));
+    int fw = (MAZE_N * CELL - 2) * (step * 256 + e2) / (MAZE_N * MAZE_N * 256);
     if (fw > 0) kso_fill_rect(c, OX + 1, base + 18, fw, 6, true);
     kso_draw_text(c, OX, 100, "CYC", true);
     draw_u32(c, OX + 24, 100, seed % 100u);

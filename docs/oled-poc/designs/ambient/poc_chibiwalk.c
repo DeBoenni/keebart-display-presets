@@ -11,10 +11,50 @@
  *        breathing when wpm == 0.
  * Right: a 3x-scaled font marquee scrolling the layer name (or "CHIBI WALK"),
  *        a second marquee with a mood phrase, and a WPM speed bar.
+ *
+ * Motion: (docs/oled-poc/MOTION_SPEC.md, "Premium Minimal")
+ *   Easing: each leg of the stroll is ease_in_out — the chibi decelerates
+ *     into each end of the walk and accelerates out, and the first tick of
+ *     every leg is a 1px anticipation counter-step before the turn. A 1px
+ *     step bounce rides the 400ms walk cycle (follow-through on each step).
+ *   Layers: HERO = the chibi (eased legs, counter-step turns, step bounce);
+ *     SUPPORT = near poles + walk cycle; TEXTURE = far poles, drawn through
+ *     the Bayer matrix at half density for atmospheric depth while scrolling
+ *     at half speed. Marquees stay linear (status text, spec-exempt).
+ *   Timing: walk tick quantized 60->100ms, walk cycle 400ms, marquee step
+ *     70->100ms; all periods are multiples of 100ms.
  */
 #include "oled_canvas.h"
 
 #define GROUND_Y 106
+
+/* --- Motion helpers (docs/oled-poc/MOTION_SPEC.md) ---------------------- */
+
+/* 4x4 Bayer ordered-dither matrix: simulates opacity levels 0..16 on 1-bit. */
+static const uint8_t BAYER4[16] = {
+     0,  8,  2, 10,
+    12,  4, 14,  6,
+     3, 11,  1,  9,
+    15,  7, 13,  5
+};
+
+/* Ordered-dither test: pixel (x,y) lights when its Bayer threshold < level. */
+static inline bool bayer_on(int x, int y, int level) {
+    if (level <= 0) return false;
+    if (level >= 16) return true;
+    return BAYER4[((y & 3) << 2) + (x & 3)] < (uint8_t)level;
+}
+
+/* Ease-out (decelerate into rest): t in [0,256] -> [0,256]. */
+
+/* Ease-in (accelerate away): t in [0,256] -> [0,256]. */
+
+/* Ease-in-out (symmetric): t in [0,256] -> [0,256]. */
+static inline int ease_in_out(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    return 128 - (kso_sin32((uint32_t)((t * 16) / 256 + 8u)) * 128) / 127;
+}
 
 static int wrap_mod(int v, int m) {
     int r = v % m;
@@ -26,6 +66,15 @@ static int wrap_mod(int v, int m) {
 static void pole(kso_canvas_t *c, int x, int h) {
     kso_vline(c, x, GROUND_Y - h, h, true);
     kso_px(c, x, GROUND_Y - h - 1, true);
+}
+
+/* Far pole drawn through the Bayer matrix at reduced density: atmospheric
+ * perspective for the TEXTURE layer (half scroll + half density = far). */
+static void pole_dither(kso_canvas_t *c, int x, int h, int level) {
+    for (int y = GROUND_Y - h; y < GROUND_Y; y++) {
+        if (bayer_on(x, y, level)) kso_px(c, x, y, true);
+    }
+    if (bayer_on(x, GROUND_Y - h - 1, level)) kso_px(c, x, GROUND_Y - h - 1, true);
 }
 
 /* 12x16 chibi at (x, y); frame 0..3 walk cycle when walking. */
@@ -78,12 +127,13 @@ static void draw_glyph3(kso_canvas_t *c, int x, int y, char ch) {
     }
 }
 
-/* 3x marquee: text scrolls leftwards through the full 64 px width. */
+/* 3x marquee: text scrolls leftwards through the full 64 px width.
+ * Linear on purpose — status marquee, exempt from easing per spec. */
 static void marquee3(kso_canvas_t *c, const char *t, int y, uint32_t ms) {
     int w = kso_text_width(t) * 3;
     int period = w + 30;
     if (period <= 0) return;
-    int shift = (int)((ms / 70u) % (uint32_t)period);
+    int shift = (int)((ms / 100u) % (uint32_t)period);
     for (int pass = 0; pass < 2; pass++) {
         int base = -shift + pass * period;
         for (int i = 0; t[i]; i++) {
@@ -110,12 +160,12 @@ static void render_left(kso_canvas_t *c, const kso_state_t *s) {
     /* world scroll in px; wpm == 0 freezes the world, chibi idles */
     uint32_t scroll = (s->now_ms / 100u) * (uint32_t)(wpm > 0 ? 1 + wpm / 40 : 0);
 
-    /* far parallax poles: every 28 px, half scroll */
+    /* far parallax poles: every 28 px, half scroll, Bayer-dithered (TEXTURE) */
     for (int i = 0; i < 5; i++) {
         int x = wrap_mod(i * 28 - (int)((scroll / 2u) % 84u), 84) - 10;
-        pole(c, x, 12);
+        pole_dither(c, x, 12, 8);
     }
-    /* near poles: every 44 px, full scroll, taller */
+    /* near poles: every 44 px, full scroll, taller (SUPPORT) */
     for (int i = 0; i < 4; i++) {
         int x = wrap_mod(i * 44 - (int)(scroll % 108u), 108) - 22;
         pole(c, x, 24);
@@ -125,12 +175,19 @@ static void render_left(kso_canvas_t *c, const kso_state_t *s) {
     int cx, frame = 0, bob = 0;
     bool walking = wpm > 0;
     if (walking) {
-        int v = 1 + wpm / 40;                               /* px per 60 ms tick */
-        uint32_t ticks = s->now_ms / 60u;
+        int v = 1 + wpm / 40;                               /* px per 100 ms tick */
+        uint32_t ticks = s->now_ms / 100u;                  /* quantized tick */
         int total = (int)KSO_WIDTH - 12;                    /* 52 px of travel */
-        int pos = (int)((ticks * (uint32_t)v) % (uint32_t)(2 * total));
-        cx = pos < total ? pos : 2 * total - pos;           /* ping-pong L<->R */
-        frame = (int)((ticks * 3u) % 4u);                    /* 4-frame walk */
+        uint32_t q = (ticks * (uint32_t)v) % (uint32_t)(2 * total);
+        bool leg = q < (uint32_t)total;
+        int p = (int)((leg ? q : q - (uint32_t)total) * 256u / (uint32_t)total);
+        int e = ease_in_out(p);
+        /* HERO: eased legs — decelerate into each end, accelerate out; the
+         * first tick of each leg is a 1px anticipation counter-step */
+        cx = leg ? total * e / 256 : total - total * e / 256;
+        if (p < 13) cx += leg ? -1 : 1;
+        frame = (int)(ticks % 4u);                          /* 400ms walk cycle */
+        bob = (frame == 1 || frame == 3) ? -1 : 0;          /* step bounce */
     } else {
         cx = 26;
         bob = kso_sin32(s->now_ms / 400u) / 100;           /* -1..1 breathing */

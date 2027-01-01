@@ -8,11 +8,76 @@
  *
  * Left:  a bright key drops into a bottom well; large rings clip at the edges.
  * Right: two seeded emitters cross into a lattice above a recency-pip column.
+ *
+ * Motion: HERO = the newest ring + the falling key (left) / the crossing
+ *   lattice (right). SUPPORT = older rings, recency pips. TEXTURE = the well
+ *   wave and emitter pulses (ambient sine loops).
+ *   Easing: ring radius runs ease-out over the ripple life (fast burst,
+ *   decelerating drift); the key drop runs ease-in (gravity accelerates).
+ *   Anticipation: the key hovers and dips 1 px for the first 100 ms before
+ *   falling. Follow-through: a Bayer-dithered splash crown appears at the
+ *   well for 100 ms after the key lands, and older rings / recency pips fade
+ *   by Bayer density instead of binary on/off.
+ *   Stagger: ring cadence is quantized to 100 ms steps (100..500 ms, at the
+ *   500 ms cap) so grouped rings reveal as a rhythm, not a flat event.
+ *   All durations are multiples of 100 ms.
  */
 #include "oled_canvas.h"
 
+/* ---------- motion helpers (docs/oled-poc/MOTION_SPEC.md) ---------- */
+
+/* t in [0,256] -> [0,256]. Quarter-sine decelerate, linearly interpolated
+ * between kso_sin32 table entries for full 256-step resolution. */
+static int ease_out(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    uint32_t ph = (uint32_t)t / 32u;
+    uint32_t frac = (uint32_t)t % 32u;
+    int a = kso_sin32(ph);
+    int b = kso_sin32(ph + 1u);
+    int s = a + ((b - a) * (int)frac) / 32;
+    return (s * 256) / 127;
+}
+
+/* t in [0,256] -> [0,256]. Accelerate away (mirror of ease_out). */
+static int ease_in(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    return 256 - ease_out(256 - t);
+}
+
+/* 4x4 Bayer ordered dither: simulates opacity levels 0..16 on a 1-bit panel. */
+static const uint8_t BAYER4[16] = {
+     0,  8,  2, 10,
+    12,  4, 14,  6,
+     3, 11,  1,  9,
+    15,  7, 13,  5
+};
+
+static bool dither_on(int x, int y, int level) {
+    if (level <= 0) return false;
+    if (level >= 16) return true;
+    return (int)BAYER4[((unsigned)y & 3u) * 4u + ((unsigned)x & 3u)] < level;
+}
+
+/* Bresenham line with every pixel gated through the Bayer matrix. */
+static void dither_line(kso_canvas_t *c, int x0, int y0, int x1, int y1, int level) {
+    int dx = x1 > x0 ? x1 - x0 : x0 - x1;
+    int sx = x0 < x1 ? 1 : -1;
+    int dy = -(y1 > y0 ? y1 - y0 : y0 - y1);
+    int sy = y0 < y1 ? 1 : -1;
+    int err = dx + dy;
+    for (;;) {
+        if (dither_on(x0, y0, level)) kso_px(c, x0, y0, true);
+        if (x0 == x1 && y0 == y1) break;
+        int e2 = 2 * err;
+        if (e2 >= dy) { err += dy; x0 += sx; }
+        if (e2 <= dx) { err += dx; y0 += sy; }
+    }
+}
+
 #define RIPPLE_LIFE_MS 1500u
-#define RIPPLE_DROP_MS 240u
+#define RIPPLE_DROP_MS 300u
 #define RIPPLE_RING_COUNT 4u
 #define RIPPLE_SHIFT_GAP 3
 #define LEFT_WELL_X 32
@@ -36,21 +101,27 @@ static uint32_t hash32(uint32_t v) {
     return (v * 2654435761u + 97u) >> 24;
 }
 
-/* Five characters per word gives the average interval between keypresses. */
+/* Five characters per word gives the average interval between keypresses.
+ * Quantized to 100 ms frames in [100, 500] — the 500 ms stagger cap. */
 static uint32_t cadence_ms(uint8_t wpm) {
-    if (wpm == 0u) return 180u;
+    if (wpm == 0u) return 200u;
     uint32_t cadence = 12000u / (uint32_t)wpm;
-    if (cadence < 70u) return 70u;
-    if (cadence > 360u) return 360u;
-    return cadence;
+    if (cadence < 100u) cadence = 100u;
+    if (cadence > 500u) cadence = 500u;
+    return (cadence + 50u) / 100u * 100u;
 }
 
 static int radius_for_age(uint32_t age, int span) {
-    return 2 + (int)(age * (uint32_t)span / RIPPLE_LIFE_MS);
+    /* ease-out expansion: fast burst, decelerating drift */
+    int eased = ease_out((int)(age * 256u / RIPPLE_LIFE_MS));
+    return 2 + eased * (span - 2) / 256;
 }
 
-/* A closed 32-phase polygon. Phase + 8 supplies the cosine for y. */
-static void ring_polygon(kso_canvas_t *c, const ripple_t *ring, int radius, bool diamond) {
+/* A closed 32-phase polygon. Phase + 8 supplies the cosine for y. Every
+ * segment is drawn through the Bayer gate at `level` so older rings fade by
+ * density. */
+static void ring_polygon(kso_canvas_t *c, const ripple_t *ring, int radius,
+                         bool diamond, int level) {
     int prev_x = 0;
     int prev_y = 0;
     for (uint32_t i = 0u; i <= 32u; i++) {
@@ -74,18 +145,18 @@ static void ring_polygon(kso_canvas_t *c, const ripple_t *ring, int radius, bool
             prev_x = x;
             prev_y = y;
         } else {
-            kso_line(c, prev_x, prev_y, x, y, true);
+            dither_line(c, prev_x, prev_y, x, y, level);
             prev_x = x;
             prev_y = y;
         }
     }
 }
 
-static void draw_ring(kso_canvas_t *c, const ripple_t *ring, uint8_t mods) {
+static void draw_ring(kso_canvas_t *c, const ripple_t *ring, uint8_t mods, int level) {
     bool diamond = (mods & KSO_MOD_CTRL) != 0u;
-    ring_polygon(c, ring, ring->radius, diamond);
+    ring_polygon(c, ring, ring->radius, diamond, level);
     if ((mods & KSO_MOD_SHIFT) != 0u) {
-        ring_polygon(c, ring, ring->radius + RIPPLE_SHIFT_GAP, diamond);
+        ring_polygon(c, ring, ring->radius + RIPPLE_SHIFT_GAP, diamond, level);
     }
 }
 
@@ -166,13 +237,20 @@ static void draw_recency(kso_canvas_t *c, uint32_t age, uint32_t cadence) {
     for (uint32_t i = 0u; i < 5u; i++) {
         int y = 103 + (int)i * 5;
         int half = 1;
+        int level = 16;
         if (age < RIPPLE_LIFE_MS) {
             uint32_t pip_age = age + i * cadence;
             if (pip_age < RIPPLE_LIFE_MS) {
-                half = 2 + (int)((RIPPLE_LIFE_MS - pip_age) * 10u / RIPPLE_LIFE_MS);
+                int left = (int)((RIPPLE_LIFE_MS - pip_age) * 10u / RIPPLE_LIFE_MS);
+                half = 2 + left;
+                level = 6 + left;      /* fades by density as the pip ages */
+            } else {
+                level = 4;             /* expired pip: sparse ghost tick */
             }
         }
-        kso_hline(c, 32 - half, y, half * 2 + 1, true);
+        for (int dx = -half; dx <= half; dx++) {
+            if (dither_on(32 + dx, y, level)) kso_px(c, 32 + dx, y, true);
+        }
     }
 }
 
@@ -188,13 +266,35 @@ static void render_left(kso_canvas_t *c, const kso_state_t *s) {
             ring.cy = LEFT_WELL_Y;
             ring.radius = radius_for_age(ring_age, LEFT_RING_SPAN);
             ring.phase = hash32(s->left_presses + i * 23u) & 31u;
-            draw_ring(c, &ring, s->mods);
+            /* older rings fade by Bayer density (16 -> 4 over the life) */
+            int level = 16 - (int)(ring_age * 12u / RIPPLE_LIFE_MS);
+            draw_ring(c, &ring, s->mods, level);
         }
         if (age < RIPPLE_DROP_MS) {
-            int y = 58 + (int)(age * 54u / RIPPLE_DROP_MS);
+            /* Anticipation: the key hovers and dips 1 px for the first
+             * 100 ms, then falls with ease-in (gravity accelerates it). */
+            int y;
+            if (age < 100u) {
+                y = 58 + (int)(age / 50u);           /* 58 -> 59 dip */
+            } else {
+                int fall = ease_in((int)((age - 100u) * 256u / (RIPPLE_DROP_MS - 100u)));
+                y = 59 + fall * 53 / 256;            /* 59 -> 112 */
+            }
             kso_fill_rect(c, LEFT_WELL_X - 1, y, 3, 3, true);
             kso_px(c, LEFT_WELL_X, y + 4, true);
             kso_px(c, LEFT_WELL_X, y + 6, true);
+        } else if (age < RIPPLE_DROP_MS + 100u) {
+            /* follow-through: splash crown at the well for 100 ms after the
+             * key lands, fading by Bayer density */
+            int level = 16 - (int)((age - RIPPLE_DROP_MS) * 16u / 100u);
+            for (int dx = -3; dx <= 3; dx++) {
+                if (dither_on(LEFT_WELL_X + dx, LEFT_WELL_Y - 2, level)) {
+                    kso_px(c, LEFT_WELL_X + dx, LEFT_WELL_Y - 2, true);
+                }
+                if (dither_on(LEFT_WELL_X + dx, LEFT_WELL_Y - 3, level / 2)) {
+                    kso_px(c, LEFT_WELL_X + dx, LEFT_WELL_Y - 3, true);
+                }
+            }
         }
     }
 
@@ -222,7 +322,8 @@ static void render_right(kso_canvas_t *c, const kso_state_t *s) {
                 ring.cy = RIGHT_EMITTER_Y;
                 ring.radius = radius_for_age(ring_age, RIGHT_RING_SPAN);
                 ring.phase = hash32(seed + i * 23u + emitter * 11u) & 31u;
-                draw_ring(c, &ring, s->mods);
+                int level = 16 - (int)(ring_age * 12u / RIPPLE_LIFE_MS);
+                draw_ring(c, &ring, s->mods, level);
             }
         }
         draw_crossings(c, age, cadence, s->mods);

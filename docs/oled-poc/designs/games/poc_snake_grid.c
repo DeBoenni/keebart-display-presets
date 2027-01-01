@@ -11,14 +11,41 @@
  *
  * Left:  dotted 8x16 lattice, body cells with an eye at the head, blinking food.
  * Right: score from the body length, wpm speed bars, level pips, SELF PLAY.
+ *
+ * Motion: the head eases from the previous ring cell into the new one
+ *   (ease_out) with a 1 px sine arc; body cells keep their grid steps.
+ *   Hero = head, support = body, texture = dotted lattice + food, which
+ *   now breathes via Bayer dither instead of a binary blink. Step
+ *   quantized to 100 ms.
  */
 #include "oled_canvas.h"
+
+/* --- Motion kit (docs/oled-poc/MOTION_SPEC.md): easing + Bayer dither --- */
+static const uint8_t BAYER4[16] = {
+     0,  8,  2, 10,
+    12,  4, 14,  6,
+     3, 11,  1,  9,
+    15,  7, 13,  5
+};
+
+/* t in [0,256] -> [0,256]; decelerate into rest (head settles into cell). */
+static int ease_out(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    return (kso_sin32((uint32_t)((t * 8) / 256)) * 256) / 127;
+}
+
+/* Ordered-dither pixel: lit when the Bayer threshold is below `level` (0..16). */
+static void dither_px(kso_canvas_t *c, int x, int y, int level) {
+    if (level <= 0) return;
+    if (level >= 16 || BAYER4[(y & 3) * 4 + (x & 3)] < level) kso_px(c, x, y, true);
+}
 
 #define GRID_W 8
 #define GRID_H 16
 #define CELL_PX 8
 #define RING 24
-#define STEP_MS 140u
+#define STEP_MS 100u   /* quantized to the 100 ms frame */
 #define BODY_MIN 6
 #define BODY_MAX 14
 #define ANCHOR_X 3
@@ -119,13 +146,15 @@ static void draw_food(kso_canvas_t *c, uint32_t step) {
     uint32_t h = mix32(step / 9u + 0x51ED270Bu);
     int fx = (int)(h & 7u) * CELL_PX + 4;
     int fy = (int)((h >> 8) & 15u) * CELL_PX + 4;
-    if ((step & 2u) != 0u) {
-        kso_fill_rect(c, fx - 1, fy - 1, 3, 3, true);
-    } else {
-        kso_px(c, fx, fy, true);
-        kso_px(c, fx - 2, fy, true); kso_px(c, fx + 2, fy, true);
-        kso_px(c, fx, fy - 2, true); kso_px(c, fx, fy + 2, true);
-    }
+    /* Bayer-dithered breathing pulse instead of a binary blink (texture) */
+    int lvl = 8 + kso_sin32(step) * 8 / 127;   /* 0..16, one step = 100 ms */
+    for (int j = -1; j <= 1; j++)
+        for (int i = -1; i <= 1; i++)
+            dither_px(c, fx + i, fy + j, lvl);
+    dither_px(c, fx - 2, fy, lvl / 2);
+    dither_px(c, fx + 2, fy, lvl / 2);
+    dither_px(c, fx, fy - 2, lvl / 2);
+    dither_px(c, fx, fy + 2, lvl / 2);
 }
 
 static void render_left(kso_canvas_t *c, const kso_state_t *s) {
@@ -141,8 +170,20 @@ static void render_left(kso_canvas_t *c, const kso_state_t *s) {
         int cx = (int)(cell & 15u) * CELL_PX + 1;
         int cy = (int)(cell >> 4) * CELL_PX + 1;
         if (k == 0) {
-            kso_fill_rect(c, cx, cy, 6, 6, true);
-            kso_fill_rect(c, cx + 2, cy + 2, 2, 2, false);   /* eye socket */
+            /* head eases from the previous ring cell (ease_out) + 1 px arc */
+            int fr = (int)((s->now_ms % STEP_MS) * 256u / STEP_MS);
+            int e = ease_out(fr);
+            uint8_t pcell = ring_cell[(ring_next + RING - 2) % RING];
+            int pcx = (int)(pcell & 15u) * CELL_PX + 1;
+            int pcy = (int)(pcell >> 4) * CELL_PX + 1;
+            int hx = pcx + (cx - pcx) * e / 256;
+            int hy = pcy + (cy - pcy) * e / 256;
+            int ddx = cx - pcx, ddy = cy - pcy;
+            int bump = kso_sin32((uint32_t)(fr / 16)) / 127;   /* 0..1..0 px */
+            if (ddx != 0) hy += bump;
+            else if (ddy != 0) hx += bump;
+            kso_fill_rect(c, hx, hy, 6, 6, true);
+            kso_fill_rect(c, hx + 2, hy + 2, 2, 2, false);   /* eye socket */
         } else if ((k & 1) == 0) {
             kso_fill_rect(c, cx, cy, 6, 6, true);
         } else {

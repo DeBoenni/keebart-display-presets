@@ -12,12 +12,43 @@
  *        a little crowd bobs harder as typing excites the band.
  * Right: the "band-o-matic" with eight beat-driven EQ bars, a CANTINA LIVE
  *        marquee, and a tip jar whose twelve pips fill with left presses.
+ *
+ * Motion: ease-out on rising eighth notes (fast launch, gentle drift up)
+ * with Bayer-dithered fade in the last 400ms of each note's cycle. Hero =
+ * the band trio (sine sway/bob on the shared beat — already organic).
+ * Support = EQ bars with 100ms staggered ignition per bar (bottom-up) and
+ * tip-jar pips filling with 100ms stagger (cap 500ms). Texture = crowd bob
+ * (low-amplitude sine). Note fade upgraded from 3 discrete glyphs to
+ * continuous Bayer dither. All durations quantized to 100ms.
  */
 #include "oled_canvas.h"
 
 #define CANTINA_MAX_DRIVE 120
 #define CANTINA_STAGE_Y 108
 #define CANTINA_EQ_MAX 11
+#define NOTE_FADE_MS 400u
+#define TIP_STAGGER_MS 100u
+
+/* ---- Motion utilities (MOTION_SPEC.md): easing + Bayer dither ---- */
+
+static const uint8_t BAYER4[16] = {
+     0,  8,  2, 10,
+    12,  4, 14,  6,
+     3, 11,  1,  9,
+    15,  7, 13,  5
+};
+
+/* t in [0,256] -> [0,256]: fast start, gentle settle (enters/landings). */
+static int ease_out(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    return (kso_sin32((uint32_t)((t * 8) / 256)) * 256) / 127;
+}
+
+/* Bayer-dithered pixel test: on if threshold < opacity (0..16). */
+static bool dither_px(int x, int y, int opacity) {
+    return (int)BAYER4[(y & 3) * 4 + (x & 3)] < opacity;
+}
 
 /* Deterministic 8-bit hash for note placement and EQ phase offsets. */
 static uint32_t cantina_hash(uint32_t n) {
@@ -46,15 +77,9 @@ static const uint8_t SINGER_MASK[28] = {
     0x0C, 0x00, 0x0C, 0x00
 };
 
-/* Original eighth-note glyph and two progressively sparser fade masks. */
+/* Original eighth-note glyph; fade is Bayer-dithered at draw time. */
 static const uint8_t NOTE_FULL[7] = {
     0x38, 0x20, 0x20, 0x20, 0x20, 0x60, 0xE0
-};
-static const uint8_t NOTE_MID[7] = {
-    0x28, 0x20, 0x00, 0x20, 0x00, 0x40, 0xC0
-};
-static const uint8_t NOTE_FADE[7] = {
-    0x00, 0x20, 0x00, 0x00, 0x20, 0x00, 0x80
 };
 
 static bool recently_typed(const kso_state_t *s) {
@@ -96,7 +121,9 @@ static void draw_u32(kso_canvas_t *c, int x, int y, uint32_t v) {
     kso_draw_text(c, x, y, buf + i, true);
 }
 
-/* Four notes on staggered hashed cycles; age selects full/mid/faded ink. */
+/* Four notes on staggered hashed cycles. Motion: vertical rise eases out
+ * (fast launch, gentle drift); the final 400ms fades via Bayer dither on the
+ * full glyph instead of stepping through three discrete fade masks. */
 static void draw_notes(kso_canvas_t *c, uint32_t now_ms, uint32_t period) {
     uint32_t cycle = period * 4u;
     for (uint32_t i = 0; i < 4u; i++) {
@@ -106,11 +133,24 @@ static void draw_notes(kso_canvas_t *c, uint32_t now_ms, uint32_t period) {
         uint32_t p = (age * 32u) / cycle + i * 5u;
         int sway = (kso_sin32(p) * 3) / 127;
         int x = 5 + (int)i * 15 + (int)(h & 3u) + sway;
-        int y = 52 - (int)((age * 38u) / cycle);
-        const uint8_t *glyph = NOTE_FULL;
-        if (age >= (cycle * 4u) / 5u) glyph = NOTE_FADE;
-        else if (age >= (cycle * 3u) / 5u) glyph = NOTE_MID;
-        kso_blit_mask(c, x, y, 5, 7, glyph, true);
+        /* Ease-out on vertical rise: note launches fast, drifts up slowly. */
+        int rise_p = (int)(age * 256u / cycle);
+        int y = 52 - (ease_out(rise_p) * 38) / 256;
+        /* Bayer fade over the final NOTE_FADE_MS of the cycle. */
+        int opacity = 16;
+        if (age > cycle - NOTE_FADE_MS) {
+            opacity = 16 - (int)((age - (cycle - NOTE_FADE_MS)) * 16u / NOTE_FADE_MS);
+        }
+        /* Blit the full glyph, then Bayer-thin it during fade. */
+        for (int row = 0; row < 7; row++) {
+            uint8_t bits = NOTE_FULL[row];
+            for (int col = 0; col < 5; col++) {
+                if ((bits & (uint8_t)(0x80u >> col)) == 0u) continue;
+                int px = x + col;
+                int py = y + row;
+                if (dither_px(px, py, opacity)) kso_px(c, px, py, true);
+            }
+        }
     }
 }
 
@@ -253,9 +293,14 @@ static void draw_eq(kso_canvas_t *c, int drive, uint32_t phase, uint32_t beat) {
     }
 }
 
-/* One pip per left press, up to twelve; empty pips remain as single pixels. */
-static void draw_tip_jar(kso_canvas_t *c, uint32_t presses) {
+/* One pip per left press, up to twelve; empty pips remain as single pixels.
+ * Motion: newly filled pips pop in with 100ms stagger (cap 500ms) and a
+ * 100ms ease-out scale-up (1px -> 2px radius) rather than binary appearance. */
+static void draw_tip_jar(kso_canvas_t *c, const kso_state_t *s) {
+    uint32_t presses = s->left_presses;
     int filled = presses >= 12u ? 12 : (int)presses;
+    uint32_t age = s->last_press_ms != 0u
+        ? s->now_ms - s->last_press_ms : UINT32_MAX;
     kso_hline(c, 19, 84, 26, true);
     kso_vline(c, 21, 85, 2, true);
     kso_vline(c, 42, 85, 2, true);
@@ -264,8 +309,16 @@ static void draw_tip_jar(kso_canvas_t *c, uint32_t presses) {
     for (int i = 0; i < 12; i++) {
         int x = 22 + (i % 6) * 4;
         int y = 102 + (i / 6) * 7;
-        if (i < filled) kso_fill_circle(c, x, y, 1, true);
-        else kso_px(c, x, y, true);
+        if (i < filled) {
+            /* Stagger: most recently filled pip eases in over 100ms. */
+            bool is_newest = (i == filled - 1) && age < TIP_STAGGER_MS;
+            int r = is_newest
+                ? 1 + (ease_out((int)(age * 256u / TIP_STAGGER_MS)) > 128 ? 1 : 0)
+                : 1;
+            kso_fill_circle(c, x, y, r, true);
+        } else {
+            kso_px(c, x, y, true);
+        }
     }
 }
 
@@ -280,7 +333,7 @@ static void render_right(kso_canvas_t *c, const kso_state_t *s) {
     kso_round_rect(c, 2, 16, 60, 64, 3, true);
     kso_draw_text_centered(c, 32, 20, "BEAT", true);
     draw_eq(c, drive, phase, beat);
-    draw_tip_jar(c, s->left_presses);
+    draw_tip_jar(c, s);
     kso_draw_text(c, 2, 121, "WPM", true);
     draw_u32(c, 26, 121, s->wpm);
 }

@@ -2,14 +2,53 @@
 /*
  * PoC 11 — "Tetris" (OLED 64x128, Sofle Choc Pro).
  *
- * Always mode: a 10x20 well. One piece at a time falls on a 220 ms tick, and
+ * Always mode: a 10x20 well. One piece at a time falls on a 200 ms tick, and
  * all four rotations of the seven shapes come from a single 4x4 base mask.
  * Full rows collapse with a shift loop; the board is rebuilt from the tick.
  *
  * Left:  the well, the settled stack, the falling piece.
  * Right: next-piece preview, score, level, gravity meter.
+ *
+ * Motion: the falling piece accelerates into each row (ease_in = gravity)
+ *   via sub-tick render interpolation instead of stepping linearly, and the
+ *   next-piece preview fades in over 100 ms after each spawn (Bayer +
+ *   ease_out) as follow-through. Hero = falling piece, support = stack,
+ *   texture = well. Gravity tick quantized to 200 ms.
  */
 #include "oled_canvas.h"
+
+/* --- Motion kit (docs/oled-poc/MOTION_SPEC.md): easing + Bayer dither --- */
+static const uint8_t BAYER4[16] = {
+     0,  8,  2, 10,
+    12,  4, 14,  6,
+     3, 11,  1,  9,
+    15,  7, 13,  5
+};
+
+/* t in [0,256] -> [0,256]; decelerate into rest (preview fade-in). */
+static int ease_out(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    return (kso_sin32((uint32_t)((t * 8) / 256)) * 256) / 127;
+}
+
+/* t in [0,256] -> [0,256]; accelerate away (gravity fall). */
+static int ease_in(int t) {
+    return 256 - ease_out(256 - t);
+}
+
+/* Ordered-dither pixel: lit when the Bayer threshold is below `level` (0..16). */
+static void dither_px(kso_canvas_t *c, int x, int y, int level) {
+    if (level <= 0) return;
+    if (level >= 16 || BAYER4[(y & 3) * 4 + (x & 3)] < level) kso_px(c, x, y, true);
+}
+
+/* Ordered-dither filled rect (Bayer fade for 1-bit "opacity"). */
+static void dither_fill(kso_canvas_t *c, int x, int y, int w, int h, int level) {
+    for (int j = 0; j < h; j++)
+        for (int i = 0; i < w; i++)
+            dither_px(c, x + i, y + j, level);
+}
 
 #define WELL_W   10
 #define WELL_H   20
@@ -32,6 +71,8 @@ static const uint16_t SHAPES[7] = {
 
 static uint16_t rows[WELL_H];      /* settled cells, bit x = column */
 static uint32_t last_tick = NO_TICK;
+static int8_t   piece_prev_y;      /* motion: sub-tick fall interpolation */
+static uint32_t spawn_tick;        /* motion: preview fade-in timing */
 static uint32_t score;
 static uint16_t lines;
 static uint8_t piece, next_piece, spin;
@@ -111,12 +152,15 @@ static void advance(uint32_t tick) {
         next_piece = (uint8_t)(mix32(tick + 2u) % 7u);
         spin = (uint8_t)(mix32(tick + 5u) % 4u);
         piece_x = 3, piece_y = 0;
+        piece_prev_y = 0;
+        spawn_tick = tick;
         last_tick = tick;
         return;
     }
     while (last_tick != tick) {
         last_tick++;
         if (fits(mask_of(piece, spin), piece_x, piece_y + 1)) {
+            piece_prev_y = piece_y;
             piece_y++;
             continue;
         }
@@ -125,6 +169,8 @@ static void advance(uint32_t tick) {
         next_piece = (uint8_t)(mix32(last_tick * 7u + 1u) % 7u);
         spin = (uint8_t)(mix32(last_tick + 11u) % 4u);
         piece_x = 3, piece_y = 0;
+        piece_prev_y = 0;
+        spawn_tick = last_tick;
         if (!fits(mask_of(piece, spin), piece_x, piece_y)) seed_board(last_tick);
     }
 }
@@ -140,7 +186,7 @@ static void draw_num(kso_canvas_t *c, int x, int y, unsigned v) {
 }
 
 static void render_left(kso_canvas_t *c, const kso_state_t *s) {
-    advance(s->now_ms / 220u);
+    advance(s->now_ms / 200u);
 
     kso_rect(c, WELL_X - 1, WELL_Y - 1, WELL_W * CELL_W + 2, WELL_H * CELL_W + 2, true);
     for (int y = 0; y < WELL_H; y++)
@@ -148,25 +194,31 @@ static void render_left(kso_canvas_t *c, const kso_state_t *s) {
             if (((rows[y] >> x) & 1) != 0)
                 kso_fill_rect(c, WELL_X + x * CELL_W + 1, WELL_Y + y * CELL_W + 1, 5, 5, true);
 
-    /* the live piece fills its cell completely, so it reads against the stack */
+    /* the live piece fills its cell completely, so it reads against the stack;
+       it accelerates into each row (ease_in = gravity), not a linear step */
     uint16_t m = mask_of(piece, spin);
+    int fr = (int)((s->now_ms % 200u) * 256u / 200u);
+    int yoff = piece_y > piece_prev_y ? CELL_W * ease_in(fr) / 256 - CELL_W : 0;
     for (int i = 0; i < 16; i++) {
         if ((m & (uint16_t)(1u << i)) == 0u) continue;
         int x = piece_x + (i & 3), y = piece_y + (i >> 2);
         if (x < 0 || x >= WELL_W || y < 0 || y >= WELL_H) continue;
-        kso_fill_rect(c, WELL_X + x * CELL_W, WELL_Y + y * CELL_W, CELL_W, CELL_W, true);
+        kso_fill_rect(c, WELL_X + x * CELL_W, WELL_Y + y * CELL_W + yoff, CELL_W, CELL_W, true);
     }
 }
 
 static void render_right(kso_canvas_t *c, const kso_state_t *s) {
-    advance(s->now_ms / 220u);        /* both halves stay on the same tick */
+    advance(s->now_ms / 200u);        /* both halves stay on the same tick */
 
     kso_draw_text(c, 2, 2, "NEXT", true);
     kso_rect(c, 17, 12, 30, 30, true);
+    /* follow-through: preview fades in over 100 ms after each spawn (Bayer) */
+    uint32_t age = (last_tick - spawn_tick) * 200u + (s->now_ms % 200u);
+    int lvl = age < 100u ? ease_out((int)(age * 256u / 100u)) * 16 / 256 : 16;
     uint16_t m = mask_of(next_piece, 0);
     for (int i = 0; i < 16; i++) {
         if ((m & (uint16_t)(1u << i)) == 0u) continue;
-        kso_fill_rect(c, 19 + (i & 3) * 6, 14 + (i >> 2) * 6, 5, 5, true);
+        dither_fill(c, 19 + (i & 3) * 6, 14 + (i >> 2) * 6, 5, 5, lvl);
     }
 
     kso_draw_text(c, 2, 48, "SCORE", true);
@@ -178,7 +230,7 @@ static void render_right(kso_canvas_t *c, const kso_state_t *s) {
     kso_draw_text_centered(c, 32, 118, "TETRIS", true);
 
     /* gravity meter: how far the piece is through the 220 ms tick */
-    int h = (int)((s->now_ms % 220u) * 52u / 220u);
+    int h = (int)((s->now_ms % 200u) * 52u / 200u);
     kso_rect(c, 52, 48, 8, 56, true);
     if (h > 0) kso_fill_rect(c, 54, 102 - h, 4, h, true);
 }

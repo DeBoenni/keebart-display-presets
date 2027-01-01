@@ -11,6 +11,9 @@
  * Motion: 200 ms rattle anticipation before each blast, ease-in fuse sparks
  * and countdown drain, ease-out blast rings whose secondary ring lags 100 ms
  * (follow-through); smoke/twinkle periods quantized to 100 ms frames.
+ * The fuse sparks pulse, the white flash frame and the full-bar blink fade,
+ * and the ember twinkles shimmer through the 4x4 Bayer matrix
+ * (kmo_dither_px / kmo_fade_*_level) instead of hard on/off blinks.
  */
 #include "oled_canvas.h"
 #include "kso_motion.h"
@@ -41,22 +44,32 @@ static void tn_block(kso_canvas_t *c, int x, int y, int w, int h, bool gone) {
     kso_draw_text_centered(c, x + w / 2, y + h / 2 - 4, "TNT", false);
 }
 
-/* Blinking plus spark; blink period shrinks once t passes fast_after. */
+/* Plus spark; pulse period shrinks once t passes fast_after. The spark
+ * pulses through the Bayer matrix (density triangle) instead of a hard
+ * on/off blink. */
 static void tn_spark(kso_canvas_t *c, int x, int y, uint32_t t, uint32_t fast_after) {
     uint32_t per = t > fast_after ? 100u : 200u;
-    if ((t / per) % 2u != 0u) return;
-    kso_px(c, x, y, true);
-    kso_px(c, x + 1, y, true);
-    kso_px(c, x - 1, y, true);
-    kso_px(c, x, y + 1, true);
-    kso_px(c, x, y - 1, true);
+    uint32_t ph = (t % (per * 2u)) * 16u / per; /* 0..31 over two periods */
+    int lvl = ph < 16u ? (int)ph : 32 - (int)ph; /* 0..16..0 triangle */
+    kmo_dither_px(c, x, y, lvl);
+    kmo_dither_px(c, x + 1, y, lvl);
+    kmo_dither_px(c, x - 1, y, lvl);
+    kmo_dither_px(c, x, y + 1, lvl);
+    kmo_dither_px(c, x, y - 1, lvl);
 }
 
 static void tn_render_left(kso_canvas_t *c, const kso_state_t *s) {
     uint32_t t = s->now_ms % TN_CYCLE;
 
     if (t >= TN_FUSE_END && t < TN_FLASH_END) {
-        kso_fill_rect(c, 0, 0, 64, 128, true); /* white flash frame */
+        /* white flash frame: Bayer-dithered fill fading out over the 300 ms
+           instead of a hard full-white cut */
+        int lvl = kmo_fade_out_level(t - TN_FUSE_END, TN_FLASH_END - TN_FUSE_END);
+        for (int y = 0; y < (int)KSO_HEIGHT; y++) {
+            for (int x = 0; x < (int)KSO_WIDTH; x++) {
+                kmo_dither_px(c, x, y, lvl);
+            }
+        }
         return;
     }
 
@@ -186,8 +199,17 @@ static void tn_render_right(kso_canvas_t *c, const kso_state_t *s) {
     if (t < TN_FUSE_END) {
         int p = kmo_ease_in_long(t, TN_FUSE_END);
         kso_fill_rect(c, 5, 15, 54 - p * 54 / 1000, 7, true);
-    } else if ((t / 100u) % 2u == 0u) {
-        kso_fill_rect(c, 5, 15, 54, 7, true);
+    } else {
+        /* full bar pulses through the Bayer matrix (800 ms cycle) instead
+           of a hard on/off blink */
+        uint32_t bt = t % 800u;
+        int lvl = bt < 400u ? kmo_fade_in_level(bt, 400u)
+                            : kmo_fade_out_level(bt - 400u, 400u);
+        for (int yy = 15; yy < 22; yy++) {
+            for (int xx = 5; xx < 59; xx++) {
+                kmo_dither_px(c, xx, yy, lvl);
+            }
+        }
     }
 
     if (t < TN_FUSE_END) {
@@ -227,15 +249,17 @@ static void tn_render_right(kso_canvas_t *c, const kso_state_t *s) {
             kso_px(c, x, y, true);
         }
     } else {
-        /* ember twinkles keep the half moving while the fuse burns */
+        /* ember twinkles keep the half moving while the fuse burns;
+           they shimmer by Bayer density (was a hard on/off blink) */
         for (uint32_t i = 0; i < 10u; i++) {
             uint32_t h = tn_hash(i * 7u + 21u);
-            if (((s->now_ms / 200u + h) % 4u) != 0u) continue;
             int x = 4 + (int)(h % 56u);
             int y = 30 + (int)((h >> 8) % 70u);
-            kso_px(c, x, y, true);
-            kso_px(c, x + 1, y, true);
-            kso_px(c, x, y + 1, true);
+            uint32_t tw = (s->now_ms / 100u + h) % 32u;
+            int lvl = tw < 16u ? 16 - (int)tw : (int)tw - 16;
+            kmo_dither_px(c, x, y, lvl);
+            kmo_dither_px(c, x + 1, y, lvl);
+            kmo_dither_px(c, x, y + 1, lvl);
         }
     }
 

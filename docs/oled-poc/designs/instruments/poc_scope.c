@@ -12,14 +12,74 @@
  *        edge and a marker dot riding the beam.
  * Right: two stacked channels, a sine and a soft square, each with the
  *        amplitude and frequency readout it is drawn with.
+ *
+ * Motion: easing family = ease-out for the gain (300 ms into each new wpm-
+ *         derived amplitude, per channel); the traces themselves are
+ *         continuous loops and stay linear per spec. HERO = beam trace +
+ *         marker; SUPPORT = channel gains; TEXTURE = graticule. The marker
+ *         glides on a sine (eased at both ends) and leaves a Bayer-dithered
+ *         ghost trail that settles behind it (follow-through). All durations
+ *         are multiples of 100 ms.
  */
 #include "oled_canvas.h"
+
+/* --- Motion language (docs/oled-poc/MOTION_SPEC.md) -----------------------
+ * Ease-out drives the per-channel gain; the marker's ghost trail fades via
+ * 4x4 Bayer ordered dithering. Continuous loops (traces) stay linear per
+ * spec. All durations are multiples of 100 ms.
+ */
+static int ease_out(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    return (kso_sin32((uint32_t)((t * 8) / 256)) * 256) / 127;
+}
+
+static const uint8_t BAYER4[16] = {
+     0,  8,  2, 10,
+    12,  4, 14,  6,
+     3, 11,  1,  9,
+    15,  7, 13,  5
+};
+
+static bool dither_on(int x, int y, int opacity) {
+    return BAYER4[(y & 3) * 4 + (x & 3)] < opacity;
+}
 
 #define GRID_STEP 8
 #define TRACE_MID 64
 #define CH1_MID 30
 #define CH2_MID 86
 #define CH_LIMIT 18             /* channel gain cap, keeps a band in its lane */
+
+/* Eased amplitude state, one slot per consumer (left trace, ch1, ch2). */
+static int scope_amp[3];
+static int scope_amp_from[3];
+static int scope_amp_target[3];
+static uint32_t scope_amp_start[3];
+static bool scope_amp_primed[3];
+
+/* Amplitude easing: 300 ms ease-out into each new gain, so the trace swells
+ * with weight when wpm changes instead of jumping. */
+static int scope_amp_eased(const kso_state_t *s, int slot, int target) {
+    if (!scope_amp_primed[slot]) {
+        scope_amp_primed[slot] = true;
+        scope_amp[slot] = target;
+        scope_amp_from[slot] = target;
+        scope_amp_target[slot] = target;
+        scope_amp_start[slot] = s->now_ms;
+    }
+    if (target != scope_amp_target[slot]) {
+        scope_amp_from[slot] = scope_amp[slot];
+        scope_amp_target[slot] = target;
+        scope_amp_start[slot] = s->now_ms;
+    }
+    uint32_t el = s->now_ms - scope_amp_start[slot];
+    if (el >= 300u) scope_amp[slot] = scope_amp_target[slot];
+    else scope_amp[slot] = scope_amp_from[slot] +
+                (scope_amp_target[slot] - scope_amp_from[slot]) *
+                ease_out((int)(el * 256u / 300u)) / 256;
+    return scope_amp[slot];
+}
 
 /* Graticule: every 8 px, dotted so the trace stays readable on top. */
 static void graticule(kso_canvas_t *c) {
@@ -47,10 +107,18 @@ static void trigger(kso_canvas_t *c, int y) {
     kso_px(c, 4, y, true);
 }
 
-/* Marker rides the same trace, so it always sits on the beam. */
+/* Marker rides the same trace, so it always sits on the beam. It glides on a
+ * sine (eased at both ends) instead of a linear sawtooth, and leaves a
+ * Bayer-dithered ghost trail that settles behind it (follow-through). */
 static void marker(kso_canvas_t *c, const kso_state_t *s, int amp) {
-    int x = 8 + (int)((s->now_ms / 45u) % 52u);
+    int x = 8 + (kso_sin32(s->now_ms / 60u) + 127) * 52 / 254;
     kso_fill_circle(c, x, trace_y(s, x, amp), 1, true);
+    for (int back = 1; back <= 4; back++) {
+        int tx = x - back * 2;
+        if (tx < 0) break;
+        int ty = trace_y(s, tx, amp);
+        if (dither_on(tx, ty, 16 - back * 4)) kso_px(c, tx, ty, true);
+    }
 }
 
 /* Fixed-width decimal digits, no printf: `count` digits plus a terminator. */
@@ -100,8 +168,9 @@ static void channel_label(kso_canvas_t *c, const char *tag, int amp,
 }
 
 static void render_left(kso_canvas_t *c, const kso_state_t *s) {
-    int amp = 2 + (int)s->wpm / 4;       /* wpm 0 still leaves 2 px of swing */
-    if (amp > 24) amp = 24;
+    int amp_target = 2 + (int)s->wpm / 4;  /* wpm 0 still leaves 2 px of swing */
+    if (amp_target > 24) amp_target = 24;
+    int amp = scope_amp_eased(s, 0, amp_target);
 
     graticule(c);
     int prev = trace_y(s, 0, amp);
@@ -117,13 +186,15 @@ static void render_left(kso_canvas_t *c, const kso_state_t *s) {
 
 static void render_right(kso_canvas_t *c, const kso_state_t *s) {
     char num[4];
-    int amp1 = 6 + (int)s->wpm / 8;
-    int amp2 = 5 + (int)s->wpm / 10;
+    int t1 = 6 + (int)s->wpm / 8;
+    int t2 = 5 + (int)s->wpm / 10;
     unsigned f1 = 1u + s->wpm / 45u;
     unsigned f2 = 1u + s->wpm / 30u;
 
-    if (amp1 > CH_LIMIT) amp1 = CH_LIMIT;
-    if (amp2 > CH_LIMIT) amp2 = CH_LIMIT;
+    if (t1 > CH_LIMIT) t1 = CH_LIMIT;
+    if (t2 > CH_LIMIT) t2 = CH_LIMIT;
+    int amp1 = scope_amp_eased(s, 1, t1);
+    int amp2 = scope_amp_eased(s, 2, t2);
     if (f1 > 3u) f1 = 3u;
     if (f2 > 3u) f2 = 3u;
 

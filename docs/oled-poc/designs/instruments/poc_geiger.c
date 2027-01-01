@@ -2,22 +2,51 @@
 /*
  * PoC 94 — "Geiger Counter" (OLED 64x128, Sofle Choc Pro).
  *
- * Balanced mode: clicks are hash-of-time-bucket events over 250 ms buckets
- * (never rand()) with varying pip heights; CPM counts the clicks in the last
- * 60 s worth of buckets (240 buckets). Inspired by TurtleAnimations
+ * Balanced mode: clicks are hash-of-time-bucket events over 200 ms buckets
+ * (quantized to the 100 ms frame grid; never rand()) with varying pip
+ * heights; CPM counts the clicks in the last 60 s worth of buckets (300
+ * buckets). Inspired by TurtleAnimations
  * interactive/keyboard_fireworks.py (input-driven event sparks) and
  * physics/particles.py (short-lived particles).
  *
  * Left:  strip chart of the last 60 buckets — pips scroll with now_ms — plus
- *        a flash LED during the first 60 ms of a clicking bucket.
+ *        a click LED that fades across each clicking bucket.
  * Right: big CPM digits, a shimmering radiation bar, a tick progress line
  *        and seconds since the last click.
+ *
+ * Motion: easing family = ease-out for the live pip growth; the strip scroll
+ *         and tick progress are continuous loops and stay linear per spec.
+ *         HERO = live pip + click LED; SUPPORT = strip pips; TEXTURE =
+ *         radiation-bar shimmer. Follow-through: the click LED fades through
+ *         4x4 Bayer dither across the full 200 ms bucket instead of
+ *         snapping off after 60 ms. All durations are multiples of 100 ms.
  */
 #include "oled_canvas.h"
 
-#define BUCKET_MS 250u
+/* --- Motion language (docs/oled-poc/MOTION_SPEC.md) -----------------------
+ * Ease-out drives the live pip growth; the click LED fades via 4x4 Bayer
+ * ordered dithering. All durations are multiples of 100 ms.
+ */
+static int ease_out(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    return (kso_sin32((uint32_t)((t * 8) / 256)) * 256) / 127;
+}
+
+static const uint8_t BAYER4[16] = {
+     0,  8,  2, 10,
+    12,  4, 14,  6,
+     3, 11,  1,  9,
+    15,  7, 13,  5
+};
+
+static bool dither_on(int x, int y, int opacity) {
+    return BAYER4[(y & 3) * 4 + (x & 3)] < opacity;
+}
+
+#define BUCKET_MS 200u   /* quantized to the 100 ms frame grid */
 #define STRIP_COLS 60
-#define CPM_BUCKETS 240
+#define CPM_BUCKETS 300  /* 300 x 200 ms = 60 s window */
 
 static uint32_t hash32(uint32_t x) {
     x ^= x >> 16;
@@ -82,16 +111,26 @@ static void render_left(kso_canvas_t *c, const kso_state_t *s) {
         int h = bucket_h(base - (STRIP_COLS - 1 - i), rate);
         if (h > 0) kso_fill_rect(c, 2 + i, 116 - h, 1, h, true);
     }
-    /* live pip grows through the current bucket */
+    /* live pip grows through the current bucket with ease-out, so it springs
+     * up quickly and settles instead of rising at constant speed */
     if (bucket_h(base, rate) > 0) {
-        int grow = (int)(s->now_ms % BUCKET_MS) / 25;
+        int grow = ease_out((int)((s->now_ms % BUCKET_MS) * 256u / BUCKET_MS)) * 10 / 256;
         if (grow > 0) kso_fill_rect(c, 62, 116 - grow, 1, grow, true);
     }
-    /* flash LED during the first 60 ms of a clicking bucket */
-    if ((s->now_ms % BUCKET_MS) < 60u && bucket_h(base, rate) > 0) {
-        kso_fill_circle(c, 57, 6, 2, true);
+    /* click LED at the start of a clicking bucket, fading through Bayer
+     * dither across the whole 200 ms bucket (follow-through) */
+    uint32_t bp = s->now_ms % BUCKET_MS;
+    if (bucket_h(base, rate) > 0) {
+        int op = (int)((BUCKET_MS - bp) * 16u / BUCKET_MS);
+        for (int dy = -2; dy <= 2; dy++) {
+            for (int dx = -2; dx <= 2; dx++) {
+                if (dx * dx + dy * dy <= 4 && dither_on(57 + dx, 6 + dy, op)) {
+                    kso_px(c, 57 + dx, 6 + dy, true);
+                }
+            }
+        }
     }
-    kso_draw_text(c, 2, 121, "250MS/B", true);
+    kso_draw_text(c, 2, 121, "200MS/B", true);
 }
 
 static void render_right(kso_canvas_t *c, const kso_state_t *s) {
@@ -134,14 +173,23 @@ static void render_right(kso_canvas_t *c, const kso_state_t *s) {
 
     kso_draw_text(c, 2, 84, "SINCE", true);
     if (last >= 0) {
-        draw_u32(c, 38, 84, (uint32_t)last / 4u);   /* buckets -> seconds */
+        draw_u32(c, 38, 84, (uint32_t)last / 5u);   /* 200 ms buckets -> seconds */
         kso_draw_text(c, 52, 84, "S", true);
     } else {
         kso_draw_text(c, 38, 84, "--", true);
     }
 
-    if ((s->now_ms % BUCKET_MS) < 60u && bucket_h(base, rate) > 0) {
-        kso_fill_circle(c, 57, 100, 2, true);
+    /* click LED, Bayer-dithered fade across the bucket (follow-through) */
+    uint32_t bp = s->now_ms % BUCKET_MS;
+    if (bucket_h(base, rate) > 0) {
+        int op = (int)((BUCKET_MS - bp) * 16u / BUCKET_MS);
+        for (int dy = -2; dy <= 2; dy++) {
+            for (int dx = -2; dx <= 2; dx++) {
+                if (dx * dx + dy * dy <= 4 && dither_on(57 + dx, 100 + dy, op)) {
+                    kso_px(c, 57 + dx, 100 + dy, true);
+                }
+            }
+        }
     }
     kso_draw_text_centered(c, 32, 116, "GEIGER", true);
 }

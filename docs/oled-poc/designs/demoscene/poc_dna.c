@@ -11,16 +11,28 @@
  *        base-pair rungs, transcription pulses, and a layer pill.
  * Right: end-on view down the helix axis — two orbiting strand dots and
  *        sweeping projected rungs like a propeller, plus a WPM readout.
+ *
+ * Motion: phase clock quantized to 100 ms (fast typing) / 200 ms per
+ * 32-step sine phase. Hero: the transcription pulse rungs (left) / the
+ * orbiting strand dots (right). Support: helix strands, labels, WPM.
+ * Texture: dotted rungs and the dotted orbit ring (static density).
+ * The pulse rise is ease-out (launches fast off the keypress, arrives
+ * gently) over 2000 ms; the three rungs launch staggered 100 ms apart
+ * (300 ms total, within the 500 ms cap) and each fades in over its first
+ * 100 ms via Bayer dither. Follow-through: the "TX PULSE" label lands
+ * 100 ms after the rungs launch, with an ease-out-back pop over 200 ms.
  */
 #include "oled_canvas.h"
+#include "kso_motion.h"
 
 #define DNA_CENTER_X 32
 #define DNA_AMPLITUDE 20
 #define DNA_Y_PHASE 1u
 #define DNA_IDLE_MS 10000u
 #define DNA_IDLE_DIV 16u
-#define DNA_PULSE_MS 1800u
+#define DNA_PULSE_MS 2000u
 #define DNA_PULSE_TRAVEL 140u
+#define DNA_PULSE_STAGGER 100u
 #define DNA_NO_PRESS 0xFFFFFFFFu
 
 /* Return the age of the latest press, or DNA_NO_PRESS if there is none. */
@@ -43,11 +55,11 @@ static uint32_t dna_clock(const kso_state_t *s) {
     return s->last_press_ms + DNA_IDLE_MS + (age - DNA_IDLE_MS) / DNA_IDLE_DIV;
 }
 
-/* One 32-step sine phase per 60..180 ms, selected by WPM. */
+/* One 32-step sine phase per 100 ms (typing fast) or 200 ms (calm),
+ * selected by WPM — both quantized to 100 ms. */
 static uint32_t dna_phase(const kso_state_t *s) {
-    uint32_t wpm = s->wpm;
-    if (wpm > 120u) wpm = 120u;
-    return dna_clock(s) / (180u - wpm);
+    uint32_t step = (s->wpm > 60u) ? 100u : 200u;
+    return dna_clock(s) / step;
 }
 
 /* Strand zero uses phase; strand one is exactly anti-phase (+16 steps). */
@@ -56,11 +68,13 @@ static int dna_strand_x(uint32_t phase, int y, uint32_t strand_offset) {
     return DNA_CENTER_X + (kso_sin32(p) * DNA_AMPLITUDE) / 127;
 }
 
-/* Solid lines use the SDK Bresenham primitive; dotted lines keep every other step. */
+/* Solid lines use the SDK Bresenham primitive; dotted lines keep every
+ * other step. level 16 = solid; lower = Bayer-dithered (fade-in). */
 static void dna_draw_line(kso_canvas_t *c, int x0, int y0, int x1, int y1,
-                          bool dotted, uint32_t salt) {
+                          bool dotted, uint32_t salt, int level) {
     if (!dotted) {
-        kso_line(c, x0, y0, x1, y1, true);
+        if (level >= 16) kso_line(c, x0, y0, x1, y1, true);
+        else kmo_line_d(c, x0, y0, x1, y1, level);
         return;
     }
 
@@ -68,7 +82,7 @@ static void dna_draw_line(kso_canvas_t *c, int x0, int y0, int x1, int y1,
     int dy = y1 > y0 ? y1 - y0 : y0 - y1;
     int steps = dx > dy ? dx : dy;
     if (steps == 0) {
-        kso_px(c, x0, y0, true);
+        kmo_plot(c, x0, y0, level);
         return;
     }
 
@@ -77,19 +91,19 @@ static void dna_draw_line(kso_canvas_t *c, int x0, int y0, int x1, int y1,
         if ((((unsigned)i + parity) & 1u) == 0u) {
             int x = x0 + (x1 - x0) * i / steps;
             int y = y0 + (y1 - y0) * i / steps;
-            kso_px(c, x, y, true);
+            kmo_plot(c, x, y, level);
         }
     }
 }
 
 /* Draw one base-pair rung, optionally two pixels thick for a pulse. */
 static void dna_rung(kso_canvas_t *c, int y, uint32_t phase,
-                     bool dotted, bool thick) {
+                     bool dotted, bool thick, int level) {
     int xa = dna_strand_x(phase, y, 0u);
     int xb = dna_strand_x(phase, y, 16u);
     uint32_t hash = (uint32_t)(y / 8) * 2654435761u + 97u;
-    dna_draw_line(c, xa, y, xb, y, dotted, hash);
-    if (thick) dna_draw_line(c, xa, y + 1, xb, y + 1, dotted, hash);
+    dna_draw_line(c, xa, y, xb, y, dotted, hash, level);
+    if (thick) dna_draw_line(c, xa, y + 1, xb, y + 1, dotted, hash, level);
 }
 
 /* Plot every two pixels and join consecutive samples on both strands. */
@@ -107,21 +121,28 @@ static void dna_helix(kso_canvas_t *c, uint32_t phase) {
     }
 
     for (int y = 0; y < (int)KSO_HEIGHT; y += 8) {
-        dna_rung(c, y, phase, ((y / 8) & 1) != 0, false);
+        dna_rung(c, y, phase, ((y / 8) & 1) != 0, false, 16);
     }
 }
 
-/* Three double-thick rungs rise from the bottom after the latest press. */
+/* Three double-thick rungs rise from the bottom after the latest press:
+ * staggered 100 ms apart, ease-out rise over 2000 ms, Bayer fade-in over
+ * the first 100 ms of each rung's flight. */
 static void dna_transcription_pulse(kso_canvas_t *c, const kso_state_t *s,
                                     uint32_t phase) {
     uint32_t age = dna_press_age(s);
-    if (age >= DNA_PULSE_MS) return;
+    if (age >= DNA_PULSE_MS + 2u * DNA_PULSE_STAGGER) return;
 
-    int rise = (int)(age * DNA_PULSE_TRAVEL / DNA_PULSE_MS);
     for (int i = 0; i < 3; i++) {
+        uint32_t start = (uint32_t)i * DNA_PULSE_STAGGER;
+        if (age < start) continue;                 /* staggered launch */
+        uint32_t t = age - start;
+        if (t >= DNA_PULSE_MS) continue;
+        int rise = kmo_ease_out(t, DNA_PULSE_MS) * (int)DNA_PULSE_TRAVEL / 1000;
+        int level = t < 100u ? 4 + (int)(t * 12u / 100u) : 16;
         int y = (int)KSO_HEIGHT - 1 - rise - i * 12;
         if (y < 0 || y >= (int)KSO_HEIGHT) continue;
-        dna_rung(c, y, phase, false, true);
+        dna_rung(c, y, phase, false, true, level);
     }
 }
 
@@ -172,7 +193,7 @@ static void dna_end_on(kso_canvas_t *c, uint32_t phase) {
         int x1 = dna_orbit_x(cx, p + 16u, radius);
         int y1 = dna_orbit_y(cy, p + 16u, radius);
         uint32_t hash = i * 2654435761u + 97u;
-        dna_draw_line(c, x0, y0, x1, y1, i != 0u, hash);
+        dna_draw_line(c, x0, y0, x1, y1, i != 0u, hash, 16);
     }
 
     /* The two actual strand ends are larger than the projected rungs. */
@@ -201,8 +222,17 @@ static void render_right(kso_canvas_t *c, const kso_state_t *s) {
     kso_draw_text_centered(c, DNA_CENTER_X, 14, "HELIX AXIS", true);
     dna_end_on(c, phase);
 
-    if (dna_press_age(s) < DNA_PULSE_MS) {
-        kso_draw_text_centered(c, DNA_CENTER_X, 96, "TX PULSE", true);
+    uint32_t age = dna_press_age(s);
+    if (age >= 100u && age < DNA_PULSE_MS + 2u * DNA_PULSE_STAGGER) {
+        /* Follow-through: the label lands 100 ms after the rungs launch,
+         * with an ease-out-back pop over 200 ms, then rests. */
+        int pop = 0;
+        uint32_t lt = age - 100u;
+        if (lt < 200u) {
+            pop = (1000 - kmo_ease_out_back(lt, 200u)) * 2 / 1000;
+            if (pop < 0) pop = 0;
+        }
+        kso_draw_text_centered(c, DNA_CENTER_X, 96 + pop, "TX PULSE", true);
     } else {
         kso_draw_text_centered(c, DNA_CENTER_X, 96, "BASE PAIRS", true);
     }

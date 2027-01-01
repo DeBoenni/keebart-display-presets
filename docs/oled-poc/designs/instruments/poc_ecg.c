@@ -16,8 +16,38 @@
  *        heart icon that pops to 2x scale on each beat.
  * Right: taller strip with an event spike on fresh key presses, WPM bar
  *        meter, total keypress counter and a layer tag.
+ *
+ * Motion: easing family = ease-out for the heart's post-beat settle; the
+ *         scrolling strip is a continuous loop and stays linear per spec.
+ *         HERO = PQRST strip + heart pop; SUPPORT = event spike (Bayer-
+ *         dithered 300 ms fade); TEXTURE = dotted grid paper. Anticipation:
+ *         the heart sinks 1 px during the 100 ms before each R peak.
+ *         Follow-through: the heart's hop settles back over 300 ms after the
+ *         pop. All durations are multiples of 100 ms.
  */
 #include "oled_canvas.h"
+
+/* --- Motion language (docs/oled-poc/MOTION_SPEC.md) -----------------------
+ * Ease-out drives the heart's post-beat settle; the event spike fades via
+ * 4x4 Bayer ordered dithering. The scrolling strip is a continuous loop and
+ * stays linear per spec. All durations are multiples of 100 ms.
+ */
+static int ease_out(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    return (kso_sin32((uint32_t)((t * 8) / 256)) * 256) / 127;
+}
+
+static const uint8_t BAYER4[16] = {
+     0,  8,  2, 10,
+    12,  4, 14,  6,
+     3, 11,  1,  9,
+    15,  7, 13,  5
+};
+
+static bool dither_on(int x, int y, int opacity) {
+    return BAYER4[(y & 3) * 4 + (x & 3)] < opacity;
+}
 
 /* Heart rate: resting 45 BPM plus typing speed, capped like a stress test. */
 static uint32_t bpm_of(const kso_state_t *s) {
@@ -135,12 +165,24 @@ static void render_left(kso_canvas_t *c, const kso_state_t *s) {
 
     draw_trace(c, s, 30, 22);
 
-    /* heart pops to 2x while the current beat's R peak passes "now" */
+    /* Heart beat motion: anticipation dip 100 ms before the R peak, a 2x pop
+     * on the beat, then a 300 ms ease-out settle (follow-through). */
     uint32_t period = period_of(s);
     uint32_t phase = (((s->now_ms / 25u) % period) * 25u) % period;
     uint32_t r_peak = period / 5u;
-    int scale = (phase + 10u >= r_peak && phase <= r_peak + 90u) ? 2 : 1;
-    draw_heart(c, 64, 44, scale, true);
+    uint32_t since_r = (phase + period - r_peak) % period;
+    int scale = 1;
+    int hop = 0;
+    if (phase + 100u >= r_peak && phase < r_peak) {
+        hop = 1;                    /* anticipation: sink 1 px before the beat */
+    } else if (since_r < 200u) {
+        scale = 2;                  /* pop on the beat */
+        hop = -1;
+    } else if (since_r < 500u) {
+        /* follow-through: the hop settles back over 300 ms, ease-out */
+        hop = -1 + ease_out((int)((since_r - 200u) * 256u / 300u)) / 256;
+    }
+    draw_heart(c, 64, 44 + hop, scale, true);
 
     kso_draw_text(c, 2, 44, "BPM", true);
 
@@ -163,11 +205,21 @@ static void render_left(kso_canvas_t *c, const kso_state_t *s) {
 static void render_right(kso_canvas_t *c, const kso_state_t *s) {
     draw_trace(c, s, 44, 34);
 
-    /* fresh key press (< 200 ms): extra event spike on the leading edge */
-    if (s->last_press_ms != 0u && s->now_ms >= s->last_press_ms &&
-        s->now_ms - s->last_press_ms < 200u) {
-        kso_vline(c, 62, 6, 46, true);
-        kso_fill_rect(c, 60, 3, 5, 3, true);
+    /* Fresh key press: event spike on the leading edge, fading through Bayer
+     * dither over 300 ms (follow-through) instead of snapping off. */
+    if (s->last_press_ms != 0u && s->now_ms >= s->last_press_ms) {
+        uint32_t age = s->now_ms - s->last_press_ms;
+        if (age < 300u) {
+            int op = (int)((300u - age) * 16u / 300u);
+            for (int j = 0; j < 46; j++) {
+                if (dither_on(62, 6 + j, op)) kso_px(c, 62, 6 + j, true);
+            }
+            for (int j = 0; j < 3; j++) {
+                for (int i = 0; i < 5; i++) {
+                    if (dither_on(60 + i, 3 + j, op)) kso_px(c, 60 + i, 3 + j, true);
+                }
+            }
+        }
     }
 
     kso_hline(c, 2, 60, 60, true);

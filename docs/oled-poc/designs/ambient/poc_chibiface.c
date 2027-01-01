@@ -11,8 +11,51 @@
  *        periodic blink, energy bar and key counter at the bottom.
  * Right: smaller face, mood word (CHILL / HYPE / PANIC) with blinking
  *        cursor, layer name, 3x-scaled WPM digits.
+ *
+ * Motion: (docs/oled-poc/MOTION_SPEC.md, "Premium Minimal")
+ *   Easing: the blink is now a 300ms three-phase phrase every 4200ms —
+ *     100ms closing (half-lid anticipation), 100ms shut, 100ms opening —
+ *     instead of a binary 200ms blackout. The panic sweat drop falls on an
+ *     ease_in curve (gravity accelerates) and Bayer-fades as it drops.
+ *   Layers: HERO = the expression itself (tier changes + blink phrase);
+ *     SUPPORT = the bob, ahoge flick and sweat drop; TEXTURE = the slow
+ *     idle bob drift. The mood word and counters are status text and stay
+ *     static (restraint).
+ *   Timing: all periods quantized to 100ms (blink 4200ms, sweat fall 800ms,
+ *     bob 3200ms, ahoge/mouth 300ms phases).
  */
 #include "oled_canvas.h"
+
+/* --- Motion helpers (docs/oled-poc/MOTION_SPEC.md) ---------------------- */
+
+/* 4x4 Bayer ordered-dither matrix: simulates opacity levels 0..16 on 1-bit. */
+static const uint8_t BAYER4[16] = {
+     0,  8,  2, 10,
+    12,  4, 14,  6,
+     3, 11,  1,  9,
+    15,  7, 13,  5
+};
+
+/* Ordered-dither test: pixel (x,y) lights when its Bayer threshold < level. */
+static inline bool bayer_on(int x, int y, int level) {
+    if (level <= 0) return false;
+    if (level >= 16) return true;
+    return BAYER4[((y & 3) << 2) + (x & 3)] < (uint8_t)level;
+}
+
+/* Ease-out (decelerate into rest): t in [0,256] -> [0,256]. */
+static inline int ease_out(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    return (kso_sin32((uint32_t)((t * 8) / 256)) * 256) / 127;
+}
+
+/* Ease-in (accelerate away): t in [0,256] -> [0,256]. */
+static inline int ease_in(int t) {
+    return 256 - ease_out(256 - t);
+}
+
+/* Ease-in-out (symmetric): t in [0,256] -> [0,256]. */
 
 /* Typing energy 0..8 from wpm + recency. */
 static int energy_of(const kso_state_t *s) {
@@ -39,14 +82,20 @@ static const char *mood_word(int tier) {
     return "PANIC";
 }
 
-/* Periodic blink: eyes shut for 200 ms every 4.2 s. */
-static bool blink_now(uint32_t now_ms) {
-    return (now_ms % 4200u) >= 4000u;
+/* Periodic blink as a 300ms three-phase phrase every 4200ms: 100ms closing
+ * (half-lid anticipation), 100ms shut, 100ms opening. Returns the eye style
+ * override (-1 = none, 3 = shut, 4 = half-lid). */
+static int blink_style(uint32_t now_ms) {
+    uint32_t bp = now_ms % 4200u;
+    if (bp < 3900u) return -1;
+    if (bp < 4000u) return 4;   /* closing: half-lid */
+    if (bp < 4100u) return 3;   /* shut */
+    return 4;                   /* opening: half-lid */
 }
 
-/* Gentle bob, about -2..2 px on a ~0.9 s period. */
+/* Gentle bob, about -2..2 px on a 3.2 s period (100ms-quantized). */
 static int bob_of(uint32_t now_ms, uint32_t phase) {
-    return (kso_sin32(now_ms / 140u + phase) * 3) / 127;
+    return (kso_sin32(now_ms / 100u + phase) * 3) / 127;
 }
 
 /* Ring outline of radius r, ~1.5 px thick. */
@@ -61,10 +110,15 @@ static void ring_outline(kso_canvas_t *c, int cx, int cy, int r) {
     }
 }
 
-/* One eye centred at (ex, ey). style: 0 open, 1 caret ^, 2 angle >/<, 3 shut. */
+/* One eye centred at (ex, ey). style: 0 open, 1 caret ^, 2 angle >/<,
+ * 3 shut, 4 half-lid (blink closing/opening frame). */
 static void eye(kso_canvas_t *c, int ex, int ey, int style, bool left_side) {
     if (style == 3) {
         kso_hline(c, ex - 2, ey, 5, true);
+        return;
+    }
+    if (style == 4) {
+        kso_fill_rect(c, ex - 1, ey, 3, 2, true);
         return;
     }
     if (style == 0) {
@@ -110,7 +164,7 @@ static void mouth(kso_canvas_t *c, int cx, int my, int tier, uint32_t now_ms) {
 
 /* Chibi head: outline, hair fringe + ahoge, eyes, mouth, optional sweat. */
 static void chibi_face(kso_canvas_t *c, int cx, int cy, int r, int tier,
-                      bool blink, uint32_t now_ms) {
+                      uint32_t now_ms) {
     ring_outline(c, cx, cy, r);
 
     /* hair fringe across the forehead */
@@ -126,7 +180,9 @@ static void chibi_face(kso_canvas_t *c, int cx, int cy, int r, int tier,
 
     int ex = r / 2 + 2;
     int ey = cy - 2;
-    int style = (blink && tier < 3) ? 3 : (tier == 0 ? 0 : (tier == 1 ? 1 : 2));
+    int bstyle = blink_style(now_ms);
+    int style = (bstyle >= 0 && tier < 3) ? bstyle
+              : (tier == 0 ? 0 : (tier == 1 ? 1 : 2));
     eye(c, cx - ex, ey, style, true);
     eye(c, cx + ex, ey, style, false);
 
@@ -137,11 +193,18 @@ static void chibi_face(kso_canvas_t *c, int cx, int cy, int r, int tier,
 
     mouth(c, cx, cy + r / 2 + 1, tier, now_ms);
 
-    if (tier == 3) {                        /* sweat drop sliding down */
+    if (tier == 3) {                        /* sweat drop: ease_in fall
+                                             * (gravity) + Bayer fade-out */
         int sx = cx + r - 3;
-        int sy = cy - r + 2 + (int)((now_ms / 150u) % 8u);
-        kso_px(c, sx, sy, true);
-        kso_fill_circle(c, sx, sy + 2, 1, true);
+        uint32_t sp = now_ms % 800u;
+        int p = (int)(sp * 256u / 800u);
+        int sy = cy - r + 2 + 8 * ease_in(p) / 256;
+        int level = 16 - (int)(sp * 16u / 800u);
+        if (bayer_on(sx, sy, level)) kso_px(c, sx, sy, true);
+        if (bayer_on(sx, sy + 1, level)) kso_px(c, sx, sy + 1, true);
+        if (bayer_on(sx - 1, sy + 2, level)) kso_px(c, sx - 1, sy + 2, true);
+        if (bayer_on(sx, sy + 2, level)) kso_px(c, sx, sy + 2, true);
+        if (bayer_on(sx + 1, sy + 2, level)) kso_px(c, sx + 1, sy + 2, true);
     }
 }
 
@@ -185,7 +248,7 @@ static void render_left(kso_canvas_t *c, const kso_state_t *s) {
     int cy = 54 + bob_of(s->now_ms, 0u);
 
     kso_draw_text_centered(c, 32, 2, "CHIBI", true);
-    chibi_face(c, 32, cy, 15, tier, blink_now(s->now_ms), s->now_ms);
+    chibi_face(c, 32, cy, 15, tier, s->now_ms);
 
     /* energy bar */
     kso_rect(c, 8, 108, 48, 8, true);
@@ -202,7 +265,7 @@ static void render_right(kso_canvas_t *c, const kso_state_t *s) {
     const char *mood = mood_word(tier);
     int cy = 30 + bob_of(s->now_ms, 16u);
 
-    chibi_face(c, 16, cy, 10, tier, blink_now(s->now_ms), s->now_ms);
+    chibi_face(c, 16, cy, 10, tier, s->now_ms);
 
     /* mood word + blinking cursor */
     kso_draw_text(c, 32, 24, mood, true);

@@ -10,7 +10,9 @@
  * Motion: swing = 100 ms wind-up (anticipation) + ease-in strike + overshoot
  * settle (follow-through); impact star retimed to the strike landing; chips
  * drift on sine arcs; durability bar eases down after each press; periods
- * quantized to 100 ms frames.
+ * quantized to 100 ms frames. The sparkle fields twinkle and the LOW warning
+ * breathes through the 4x4 Bayer matrix (kmo_dither_px / kmo_fade_*_level)
+ * instead of hard on/off blinks.
  */
 #include "oled_canvas.h"
 #include "kso_motion.h"
@@ -38,12 +40,30 @@ static void pk_sparkles(kso_canvas_t *c, const kso_state_t *s, uint32_t seed, in
                         int y0, int y1) {
     for (int i = 0; i < count; i++) {
         uint32_t h = pk_hash((uint32_t)i * 2u + seed);
-        if (((s->now_ms / 200u + h) % 5u) != 0u) continue;
         int x = 2 + (int)(h % 60u);
         int y = y0 + (int)((h >> 8) % (uint32_t)(y1 - y0));
-        kso_px(c, x, y, true);
-        kso_px(c, x + 1, y, true);
-        kso_px(c, x, y + 1, true);
+        /* Bayer-dithered twinkle (was a hard on/off blink) */
+        uint32_t tw = (s->now_ms / 100u + h) % 32u;
+        int lvl = tw < 16u ? 16 - (int)tw : (int)tw - 16;
+        kmo_dither_px(c, x, y, lvl);
+        kmo_dither_px(c, x + 1, y, lvl);
+        kmo_dither_px(c, x, y + 1, lvl);
+    }
+}
+
+/* Text drawn through the Bayer matrix so it can fade (1-bit "opacity"). */
+static void pk_dither_text_centered(kso_canvas_t *c, int cx, int y, const char *text, int level) {
+    int x = cx - kso_text_width(text) / 2;
+    for (; *text; text++, x += 6) {
+        unsigned char u = (unsigned char)*text;
+        if (u < 32u || u > 126u) u = '?';
+        const uint8_t *cols = KSO_FONT_5X7[u - 32u];
+        for (int col = 0; col < 5; col++) {
+            uint8_t bits = cols[col];
+            for (int row = 0; row < 7; row++) {
+                if (bits & (uint8_t)(1u << row)) kmo_dither_px(c, x + col, y + row, level);
+            }
+        }
     }
 }
 
@@ -158,8 +178,13 @@ static void pk_render_right(kso_canvas_t *c, const kso_state_t *s) {
     pk_draw_u32(c, 26, 34, (uint32_t)shown);
     kso_draw_text(c, 46, 34, "%", true);
 
-    if (dur < 30 && ((s->now_ms / 300u) % 2u) == 0u) {
-        kso_draw_text_centered(c, 32, 48, "LOW", true);
+    if (dur < 30) {
+        /* LOW warning breathes through the Bayer matrix (800 ms cycle)
+           instead of a hard on/off blink. */
+        uint32_t bt = s->now_ms % 800u;
+        int lvl = bt < 400u ? kmo_fade_in_level(bt, 400u)
+                            : kmo_fade_out_level(bt - 400u, 400u);
+        pk_dither_text_centered(c, 32, 48, "LOW", lvl);
     }
 
     /* mini pickaxe icon */

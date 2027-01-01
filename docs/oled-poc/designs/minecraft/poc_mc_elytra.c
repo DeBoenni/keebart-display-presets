@@ -10,7 +10,10 @@
  * (ease-in-out) over 300 ms instead of snapping between 1x and 2x, the wing's
  * trailing edge lags the leading edge by 100 ms (follow-through), and the
  * altitude needle trails the numeric readout by 100 ms. Wind streaks and
- * motion ticks keep constant velocity on purpose (restraint).
+ * motion ticks keep constant velocity on purpose (restraint). The extra
+ * boost speed lines fade in and out through the 4x4 Bayer matrix
+ * (kmo_dither_hline / kmo_fade_*_level) synced to the eased boost ramp,
+ * instead of popping on and off.
  */
 #include "oled_canvas.h"
 #include "kso_motion.h"
@@ -74,7 +77,12 @@ static void el_streaks(kso_canvas_t *c, const kso_state_t *s) {
     } else if (since < 1800u) {
         boost_pm = 2000u - (uint32_t)kmo_ease_in_out(since - 1500u, 300u);
     }
-    bool boost = since < 1500u; /* extra speed lines while typing is recent */
+    /* Boost-line density: Bayer-dithered fade in/out synced to the eased
+       boost ramp (was a binary on/off pop). */
+    int xtr = 0;
+    if (since < 300u) xtr = kmo_fade_in_level(since, 300u);
+    else if (since < 1500u) xtr = 16;
+    else if (since < 1800u) xtr = kmo_fade_out_level(since - 1500u, 300u);
     int count = 6 + (int)(s->wpm / 30u);
     if (count > 10) count = 10;
     for (int i = 0; i < count; i++) {
@@ -85,12 +93,12 @@ static void el_streaks(kso_canvas_t *c, const kso_state_t *s) {
         int span = 64 + len + 4;
         int x = span - 1 - (int)((s->now_ms * speed / 1000u) % (uint32_t)span);
         kso_hline(c, x, y, len, true);
-        if (boost) kso_hline(c, x + 2, y + 1, len, true);
+        if (xtr > 0) kmo_dither_hline(c, x + 2, y + 1, len, xtr);
     }
-    if (boost) {
+    if (xtr > 0) {
         for (int i = 0; i < 4; i++) {
             int y = 14 + i * 15 + (int)(s->now_ms / 80u % 4u);
-            kso_hline(c, 2, y, 9, true);
+            kmo_dither_hline(c, 2, y, 9, xtr);
         }
     }
 }

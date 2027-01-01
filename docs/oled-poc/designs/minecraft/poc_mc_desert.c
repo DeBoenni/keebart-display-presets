@@ -11,6 +11,9 @@
  *       rolls, slows at the far side) and each ground contact leaves
  *       ease-out dust puffs that linger 300 ms (follow-through). The
  *       mirage shimmer stays ambient; sun and cactus stay static anchors.
+ *       The apex beacon and the dust puffs fade through the 4x4 Bayer
+ *       matrix (kmo_dither_px / kmo_fade_*_level) instead of hard on/off
+ *       blinks, so the beacon breathes and the puffs dissolve.
  */
 #include "oled_canvas.h"
 #include "kso_motion.h"
@@ -83,8 +86,11 @@ static void ds_tumbleweed(kso_canvas_t *c, uint32_t now) {
     uint32_t since = (ph & 15u) * (DS_TUMBLE_MS / 64u);
     if (since < 300u) {
         int d = 1 + kmo_ease_out(since, 300u) * 3 / 1000;
-        kso_px(c, x - 6 - d, 105, true);
-        kso_px(c, x + 6 + d, 105, true);
+        /* puffs dissolve through the Bayer matrix over their 300 ms life
+           instead of popping off in one frame */
+        int lvl = kmo_fade_out_level(since, 300u);
+        kmo_dither_px(c, x - 6 - d, 105, lvl);
+        kmo_dither_px(c, x + 6 + d, 105, lvl);
     }
     kso_fill_circle(c, x, y, 5, true);
     kso_fill_circle(c, x, y, 3, false);
@@ -131,8 +137,12 @@ static void ds_render_right(kso_canvas_t *c, const kso_state_t *s) {
     if (h > 0) kso_fill_rect(c, 52, 108 - h, 8, h, true);
     ds_draw_u32(c, 50, 114, s->wpm);
 
-    /* Blinking apex beacon and heat shimmer over the sand. */
-    if (((s->now_ms / 200u) & 1u) == 0u) kso_px(c, 22, 44, true);
+    /* Apex beacon: Bayer-dithered fade pulse (800 ms cycle) instead of a
+       hard on/off blink; heat shimmer over the sand stays ambient. */
+    uint32_t bt = s->now_ms % 800u;
+    int lvl = bt < 400u ? kmo_fade_in_level(bt, 400u)
+                        : kmo_fade_out_level(bt - 400u, 400u);
+    kmo_dither_px(c, 22, 44, lvl);
     for (int k = 0; k < 2; k++) {
         int y = 100 + k * 5;
         for (int x = 2; x < 44; x++) {

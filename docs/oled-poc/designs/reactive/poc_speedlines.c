@@ -12,8 +12,58 @@
  * Right: a big chibi face whose eyebrows raise with press recency, pupils
  *        wander, blinks on a slow clock, shows an anger mark when energy is
  *        high, plus a WPM strip along the bottom.
+ *
+ * Motion: HERO = the last-key glyph pop (left) / the face reaction (right).
+ *   SUPPORT = radial speed lines and the anger mark. TEXTURE = pupil wander,
+ *   hair tuft, blink clock (ambient loops).
+ *   Easing: burst amplitude decays on an ease-out curve (fast hit, gentle
+ *   settle) instead of a linear ramp; the sweat drop falls ease-in.
+ *   Anticipation + follow-through: on each press the glyph crouches to 2x
+ *   for 100 ms, overshoots to 4x for 100 ms, then settles at 3x — the one
+ *   "wow" moment per press.
+ *   Stagger: radial lines react to the burst 100 ms apart per ring group
+ *   (capped at 500 ms), so the burst ripples outward instead of hitting all
+ *   24 lines at once. The anger mark fades in by Bayer density as energy
+ *   crosses its threshold.
+ *   All durations are multiples of 100 ms.
  */
 #include "oled_canvas.h"
+
+/* ---------- motion helpers (docs/oled-poc/MOTION_SPEC.md) ---------- */
+
+/* t in [0,256] -> [0,256]. Quarter-sine decelerate, linearly interpolated
+ * between kso_sin32 table entries for full 256-step resolution. */
+static int ease_out(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    uint32_t ph = (uint32_t)t / 32u;
+    uint32_t frac = (uint32_t)t % 32u;
+    int a = kso_sin32(ph);
+    int b = kso_sin32(ph + 1u);
+    int s = a + ((b - a) * (int)frac) / 32;
+    return (s * 256) / 127;
+}
+
+/* t in [0,256] -> [0,256]. Accelerate away (mirror of ease_out). */
+static int ease_in(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    return 256 - ease_out(256 - t);
+}
+
+/* 4x4 Bayer ordered dither: simulates opacity levels 0..16 on a 1-bit panel. */
+static const uint8_t BAYER4[16] = {
+     0,  8,  2, 10,
+    12,  4, 14,  6,
+     3, 11,  1,  9,
+    15,  7, 13,  5
+};
+
+static bool dither_on(int x, int y, int level) {
+    if (level <= 0) return false;
+    if (level >= 16) return true;
+    return (int)BAYER4[((unsigned)y & 3u) * 4u + ((unsigned)x & 3u)] < level;
+}
 
 /* ms since the last press; saturates when no usable timestamp exists. */
 static uint32_t since_press(const kso_state_t *s) {
@@ -21,11 +71,20 @@ static uint32_t since_press(const kso_state_t *s) {
     return s->now_ms - s->last_press_ms;
 }
 
-/* Burst amplitude 0..10, strongest right after a keypress. */
-static int burst_amp(const kso_state_t *s) {
+/* Burst amplitude 0..10, strongest right after a keypress. Decays on an
+ * ease-out curve (fast hit, gentle settle). `delay_ms` staggers the
+ * reaction: a line group with a delay has not reacted while since < delay. */
+static int burst_amp_at(const kso_state_t *s, uint32_t delay_ms) {
     uint32_t d = since_press(s);
+    if (d < delay_ms) return 0;
+    d -= delay_ms;
     if (d >= 1500u) return 0;
-    return (int)((1500u - d) / 150u);
+    int eased = 256 - ease_out((int)(d * 256u / 1500u));
+    return eased * 10 / 256;
+}
+
+static int burst_amp(const kso_state_t *s) {
+    return burst_amp_at(s, 0u);
 }
 
 /* Typing energy 0..8 from wpm + recency. */
@@ -67,9 +126,14 @@ static void spoke_dashed(kso_canvas_t *c, int cx, int cy, int a, int r0, int r1)
     }
 }
 
-/* Anger mark: filled blob with a plus carved out. */
-static void anger_mark(kso_canvas_t *c, int x, int y) {
-    kso_fill_rect(c, x, y, 10, 10, true);
+/* Anger mark: filled blob with a plus carved out. `level` gates the fill
+ * through the Bayer matrix so the mark can fade in by density. */
+static void anger_mark(kso_canvas_t *c, int x, int y, int level) {
+    for (int j = 0; j < 10; j++) {
+        for (int i = 0; i < 10; i++) {
+            if (dither_on(x + i, y + j, level)) kso_px(c, x + i, y + j, true);
+        }
+    }
     kso_vline(c, x + 5, y + 3, 4, false);
     kso_hline(c, x + 3, y + 5, 6, false);
 }
@@ -86,15 +150,16 @@ static void draw_wpm3(kso_canvas_t *c, int x, int y, uint8_t wpm) {
 
 static void render_left(kso_canvas_t *c, const kso_state_t *s) {
     int cx = 32, cy = 60;
-    int burst = burst_amp(s);
     int wpm = s->wpm > 120 ? 120 : (int)s->wpm;
 
-    /* 24 main radial lines with pulsing length */
+    /* 24 main radial lines with pulsing length; each ring group reacts to
+     * the burst 100 ms after the previous one (stagger, cap 500 ms) */
     for (int i = 0; i < 24; i++) {
         int a = (i * 32) / 24;
-        int pulse = kso_sin32(s->now_ms / 70u + (uint32_t)i * 5u);
-        int r0 = 14 + (kso_sin32(s->now_ms / 130u + (uint32_t)i * 3u) * 2) / 127;
-        int len = 12 + pulse * (6 + burst) / 127;
+        int pulse = kso_sin32(s->now_ms / 100u + (uint32_t)i * 5u);
+        int r0 = 14 + (kso_sin32(s->now_ms / 100u + (uint32_t)i * 3u) * 2) / 127;
+        int lburst = burst_amp_at(s, (uint32_t)(i % 6) * 100u);
+        int len = 12 + pulse * (6 + lburst) / 127;
         if (len < 4) len = 4;
         spoke(c, cx, cy, a, r0, r0 + len);
     }
@@ -106,11 +171,22 @@ static void render_left(kso_canvas_t *c, const kso_state_t *s) {
         spoke_dashed(c, cx, cy, a, 10, 16 + wpm / 12);
     }
 
-    /* big 3x last-key glyph in the middle */
+    /* big last-key glyph in the middle. Press pop: 100 ms anticipation
+     * crouch (2x), 100 ms overshoot (4x), then settle at 3x — the design's
+     * one "wow" moment per press. */
     char ch = s->last_key[0] ? s->last_key[0] : '#';
-    draw_glyph(c, cx - 7, cy - 10, ch, 3, true);
+    uint32_t since = since_press(s);
+    int scale = 3;
+    if (since < 100u) scale = 2;                 /* anticipation crouch */
+    else if (since < 200u) scale = 4;            /* pop overshoot */
+    draw_glyph(c, cx - (5 * scale) / 2, cy - (7 * scale) / 2, ch, scale, true);
 
-    if (energy_of(s) >= 5) anger_mark(c, 44, 34);
+    /* anger mark fades in by Bayer density as energy crosses the threshold */
+    int energy = energy_of(s);
+    if (energy >= 5) {
+        int level = energy >= 7 ? 16 : 8 + (energy - 5) * 4;
+        anger_mark(c, 44, 34, level);
+    }
 
     kso_draw_text_centered(c, 32, 2, "SPEED", true);
     kso_draw_text(c, 4, 120, "WPM", true);
@@ -131,7 +207,7 @@ static void render_right(kso_canvas_t *c, const kso_state_t *s) {
     int cx = 32, cy = 56;
     int burst = burst_amp(s);
     int energy = energy_of(s);
-    bool blink = (s->now_ms % 2800u) < 160u;
+    bool blink = (s->now_ms % 2800u) < 200u;
 
     face_ring(c, cx, cy, 24);
     /* hair tuft wiggles */
@@ -168,11 +244,15 @@ static void render_right(kso_canvas_t *c, const kso_state_t *s) {
         kso_px(c, cx + 5, cy + 11, true); kso_px(c, cx + 7, cy + 9, true);
     }
 
-    if (energy >= 5) anger_mark(c, 50, 26);
+    if (energy >= 5) {
+        int level = energy >= 7 ? 16 : 8 + (energy - 5) * 4;
+        anger_mark(c, 50, 26, level);
+    }
 
-    /* sweat drop while the burst is high */
+    /* sweat drop while the burst is high: ease-in fall on a 600 ms loop */
     if (burst >= 8) {
-        int sy = 30 + (int)((s->now_ms / 150u) % 6u);
+        uint32_t fp = s->now_ms % 600u;
+        int sy = 30 + ease_in((int)(fp * 256u / 600u)) * 5 / 256;
         kso_px(c, 12, sy, true);
         kso_px(c, 11, sy + 1, true); kso_px(c, 12, sy + 1, true); kso_px(c, 13, sy + 1, true);
     }

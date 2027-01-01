@@ -8,8 +8,38 @@
  *
  * Left:  metronome body, swinging arm, tick arc and beat dots.
  * Right: beat counter, BPM readout, beat cells and a phase bar.
+ *
+ * Motion: the arm swing is a true pendulum sine (natural ease at both
+ *         extremes — the arc layer); ease-out drives the beat-cell pop.
+ *         HERO = swinging arm; SUPPORT = beat cells (200 ms ease-out pop,
+ *         100 ms Bayer-dithered fade at the beat end); TEXTURE = phase bar
+ *         (continuous progress, intentionally linear). Anticipation: the
+ *         weight pulls in 1 px during the 100 ms before each swing reversal.
+ *         All durations are multiples of 100 ms.
  */
 #include "oled_canvas.h"
+
+/* --- Motion language (docs/oled-poc/MOTION_SPEC.md) -----------------------
+ * The arm is a pendulum sine (natural easing at the extremes); ease-out
+ * drives the beat-cell pop and Bayer dithering fades the cells out.
+ * All durations are multiples of 100 ms.
+ */
+static int ease_out(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    return (kso_sin32((uint32_t)((t * 8) / 256)) * 256) / 127;
+}
+
+static const uint8_t BAYER4[16] = {
+     0,  8,  2, 10,
+    12,  4, 14,  6,
+     3, 11,  1,  9,
+    15,  7, 13,  5
+};
+
+static bool dither_on(int x, int y, int opacity) {
+    return BAYER4[(y & 3) * 4 + (x & 3)] < opacity;
+}
 
 #define MN_CX  32
 #define MN_CY  24
@@ -69,7 +99,18 @@ static void mn_left(kso_canvas_t *c, const kso_state_t *s) {
 
     mn_point(swing, MN_ARM, &qx, &qy);                  /* arm and weight */
     kso_line(c, MN_CX, MN_CY, qx, qy, true);
-    kso_fill_rect(c, qx - 2, qy - 3, 5, 6, true);
+    /* Anticipation: during the 100 ms before the swing reverses at an
+     * extreme, the weight pulls in 1 px (counter-move before the turn). */
+    uint32_t ph_ms = s->now_ms % period;
+    uint32_t e1 = period / 4u;
+    uint32_t e2 = 3u * period / 4u;
+    uint32_t d1 = ph_ms > e1 ? ph_ms - e1 : e1 - ph_ms;
+    uint32_t d2 = ph_ms > e2 ? ph_ms - e2 : e2 - ph_ms;
+    uint32_t d3 = (period - ph_ms) + e1;   /* wrap past the period end */
+    uint32_t dmin = d1 < d2 ? d1 : d2;
+    if (d3 < dmin) dmin = d3;
+    if (dmin < 100u) kso_fill_rect(c, qx - 2, qy - 2, 5, 4, true);
+    else kso_fill_rect(c, qx - 2, qy - 3, 5, 6, true);
     kso_fill_circle(c, MN_CX, MN_CY, 2, true);
 
     kso_draw_text_centered(c, 32, 114, "METRO", true);
@@ -94,10 +135,34 @@ static void mn_right(kso_canvas_t *c, const kso_state_t *s) {
     kso_draw_text(c, 2, 16, "BEAT", true);
     kso_draw_text(c, 32, 16, b, true);
 
-    for (int i = 0; i < 4; i++) {                       /* one cell per beat */
-        int lit = ((beat & 3) == i) && phase < 10u;
-        if (lit) kso_fill_rect(c, 4 + i * 14, 30, 13, 14, true);
-        else kso_rect(c, 4 + i * 14, 30, 13, 14, true);
+    /* one cell per beat: 200 ms ease-out pop at the beat start, solid through
+     * the middle, then a 100 ms Bayer-dithered fade at the beat end
+     * (follow-through) */
+    uint32_t into = s->now_ms % period;
+    for (int i = 0; i < 4; i++) {
+        bool current = (beat & 3) == i;
+        kso_rect(c, 4 + i * 14, 30, 13, 14, true);
+        if (!current) continue;
+        if (into < 200u) {
+            int g = ease_out((int)(into * 256u / 200u));
+            int fw = 13 * g / 256;
+            int fh = 14 * g / 256;
+            if (fw > 0 && fh > 0) {
+                kso_fill_rect(c, 4 + i * 14 + (13 - fw) / 2,
+                              30 + (14 - fh) / 2, fw, fh, true);
+            }
+        } else if (into + 100u >= period) {
+            int op = (int)((period - into) * 16u / 100u);
+            for (int j = 0; j < 14; j++) {
+                for (int k = 0; k < 13; k++) {
+                    if (dither_on(4 + i * 14 + k, 30 + j, op)) {
+                        kso_px(c, 4 + i * 14 + k, 30 + j, true);
+                    }
+                }
+            }
+        } else {
+            kso_fill_rect(c, 4 + i * 14, 30, 13, 14, true);
+        }
     }
 
     kso_rect(c, 4, 50, 56, 14, true);                   /* phase bar */

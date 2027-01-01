@@ -1,12 +1,27 @@
-// Animation: events
+// Animation: balanced
 /*
  * PoC 225 — "Catchment Oath" (OLED 64x128, Sofle Choc Pro).
  *
- * Events mode: redraw only on key/status change (lowest power). The complete
- * frame is a pure function of the state snapshot; there is no clock-driven
- * motion and no persistent state. The combined press counter walks one filled
- * droplet through three catchment chambers. Modifier and lock bits are outer
+ * Balanced mode: ~10 fps while active, 2 fps after 10 s idle. Every frame is
+ * a pure function of the state snapshot and now_ms; no persistent state. The
+ * combined press counter walks one filled droplet through three catchment
+ * chambers with eased, arcing motion. Modifier and lock bits are outer
  * seals: filled means sealed/active, outlined means unsealed/inactive.
+ *
+ * Motion: ease-in-out family. HERO: the catchment droplet — on each press it
+ * dips for one 100 ms frame (anticipation), travels to its new chamber on an
+ * eased arc (ease_in_out plus a perpendicular sine offset, 400 ms), and the
+ * destination vessel settles with a 200 ms Bayer-dithered ripple that fades
+ * on ease_in (follow-through). SUPPORT: the WATER/DRY caption crossfades
+ * through a 4x4 Bayer dither over 200 ms (ease_out) on the first press.
+ * STAGGER + FOLLOW-THROUGH: after the droplet lands, the two other vessels
+ * answer with smaller Bayer ripples 100 ms and 200 ms later — the catchment
+ * echo travels through the connecting channels (300 ms total, under the
+ * 500 ms cap). TEXTURE: mineral grains and the hex frame hold still as the
+ * anchor; on the ledger, a light band sweeps up each inflow column on a
+ * 3200 ms loop — the R column trailing the L column by one 100 ms frame —
+ * inverting pixels through the Bayer dither. All durations are multiples
+ * of 100 ms; exactly one hero per frame.
  *
  * Left:  a large symmetrical hexagonal sigil with three original outlined
  *        vessels, connecting channels, eight labeled outer seal marks, one
@@ -24,6 +39,55 @@
 #define OATH_VESSEL_LOW 66
 #define OATH_DROP_W 5
 #define OATH_DROP_H 7
+
+#define OATH_ANTICIPATION_MS 100u /* 1-frame dip before the droplet travels */
+#define OATH_TRAVEL_MS       400u /* eased arc between chambers */
+
+/* --- Motion helpers (docs/oled-poc/MOTION_SPEC.md) --- */
+
+/* 4x4 Bayer ordered-dither matrix; pixel painted if threshold < level. */
+static const uint8_t BAYER4[16] = {
+     0,  8,  2, 10,
+    12,  4, 14,  6,
+     3, 11,  1,  9,
+    15,  7, 13,  5
+};
+
+/* Ordered-dither pixel: level 0..16 simulates opacity on the 1-bit panel. */
+static inline void dither_px(kso_canvas_t *c, int x, int y, int level, bool on) {
+    if (level <= 0) return;
+    if (level >= 16 ||
+        BAYER4[((unsigned)y & 3u) * 4u + ((unsigned)x & 3u)] < (uint8_t)level)
+        kso_px(c, x, y, on);
+}
+
+/* t in [0,256] -> [0,256]: fast start, gentle settle (enters/landings). */
+static inline int ease_out(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    return (kso_sin32((uint32_t)((t * 8) / 256)) * 256) / 127;
+}
+
+/* t in [0,256] -> [0,256]: gentle start, fast end (exits). */
+static inline int ease_in(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    return 256 - ease_out(256 - t);
+}
+
+/* t in [0,256] -> [0,256]: symmetric S-curve (moves/repositions). */
+static inline int ease_in_out(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    int c = kso_sin32((uint32_t)((t * 16) / 256) + 8u); /* cos: 127 -> -127 */
+    return (127 - c) * 128 / 127;
+}
+
+/* Elapsed time as 0..256 progress over a 100 ms-quantized duration. */
+static inline int progress256(uint32_t elapsed_ms, uint32_t duration_ms) {
+    if (duration_ms == 0u || elapsed_ms >= duration_ms) return 256;
+    return (int)(elapsed_ms * 256u / duration_ms);
+}
 
 /* Original 5x7 droplet, row-major MSB-first 1bpp. */
 static const uint8_t OATH_DROPLET[OATH_DROP_H] = {
@@ -83,12 +147,31 @@ static void oath_draw_u32_right(kso_canvas_t *c, int right, int y,
     }
 }
 
-/* Fixed-width text clipping: events mode never needs a scrolling marquee. */
+/* Fixed-width text clipping: short captions never need a scrolling marquee. */
 static void oath_draw_clipped(kso_canvas_t *c, int x, int y,
                               const char *text, int max_chars) {
     int i;
     for (i = 0; i < max_chars && text[i] != '\0'; i++) {
         kso_draw_char(c, x + i * 6, y, text[i], true);
+    }
+}
+
+/* Centered text gated through the Bayer dither for crossfade captions. */
+static void oath_dither_text_centered(kso_canvas_t *c, int cx, int y,
+                                      const char *text, int level) {
+    int x = cx - kso_text_width(text) / 2;
+    for (const char *p = text; *p; p++, x += 6) {
+        unsigned char u = (unsigned char)*p;
+        const uint8_t *cols;
+        if (u < 32u || u > 126u) u = '?';
+        cols = KSO_FONT_5X7[u - 32u];
+        for (int col = 0; col < 5; col++) {
+            uint8_t bits = cols[col];
+            for (int row = 0; row < 7; row++) {
+                if (bits & (uint8_t)(1u << row))
+                    dither_px(c, x + col, y + row, level, true);
+            }
+        }
     }
 }
 
@@ -167,15 +250,100 @@ static void oath_grains(kso_canvas_t *c) {
     }
 }
 
-/* Exactly one filled droplet; the combined counter selects its chamber. */
-static void oath_droplet(kso_canvas_t *c, uint32_t total) {
+/* HERO: exactly one filled droplet; the combined counter selects its
+ * chamber. Anticipation: a 100 ms dip at the old chamber. Travel: a 400 ms
+ * ease_in_out arc (perpendicular sine offset) to the new chamber.
+ * Follow-through: a 200 ms Bayer-dithered ripple settles around the
+ * destination vessel after the droplet lands. */
+static void oath_droplet(kso_canvas_t *c, const kso_state_t *s, uint32_t total) {
     uint32_t chamber = total % 3u;
     int cx = chamber == 0u ? 32 : (chamber == 1u ? 21 : 43);
     int top = chamber == 0u ? OATH_VESSEL_TOP : OATH_VESSEL_LOW;
+    uint32_t age = s->last_press_ms != 0u ?
+                   s->now_ms - s->last_press_ms : 1000u;
+    int x = cx - 2;
+    int y = top + 11;
+
+    if (total > 0u && age < OATH_ANTICIPATION_MS + OATH_TRAVEL_MS) {
+        uint32_t pch = (total - 1u) % 3u;
+        int px = pch == 0u ? 32 : (pch == 1u ? 21 : 43);
+        int ptop = pch == 0u ? OATH_VESSEL_TOP : OATH_VESSEL_LOW;
+        if (age < OATH_ANTICIPATION_MS) {
+            /* Anticipation: 1-frame dip at the previous chamber. */
+            x = px - 2;
+            y = ptop + 12;
+        } else {
+            int t = ease_in_out(progress256(age - OATH_ANTICIPATION_MS,
+                                            OATH_TRAVEL_MS));
+            int arc;
+            x = (px - 2) + (x - (px - 2)) * t / 256;
+            y = (ptop + 11) + (y - (ptop + 11)) * t / 256;
+            /* Arc: perpendicular sine offset so the path curves. */
+            arc = kso_sin32((uint32_t)(t / 8)) * 3 / 127;
+            x += arc;
+            y -= arc / 2;
+        }
+    }
 
     kso_fill_rect(c, cx - 2, top + 11, OATH_DROP_W, OATH_DROP_H, false);
-    kso_blit_mask(c, cx - 2, top + 11, OATH_DROP_W, OATH_DROP_H,
-                  OATH_DROPLET, true);
+    for (int j = 0; j < OATH_DROP_H; j++) {
+        for (int i = 0; i < OATH_DROP_W; i++) {
+            if (OATH_DROPLET[j] & (uint8_t)(0x80u >> i))
+                kso_px(c, x + i, y + j, true);
+        }
+    }
+
+    /* Follow-through ripple around the destination vessel. */
+    if (total > 0u &&
+        age >= OATH_ANTICIPATION_MS + OATH_TRAVEL_MS &&
+        age < OATH_ANTICIPATION_MS + OATH_TRAVEL_MS + 200u) {
+        uint32_t since = age - OATH_ANTICIPATION_MS - OATH_TRAVEL_MS;
+        int level = 16 - (ease_in(progress256(since, 200u)) * 16) / 256;
+        int rx = 8 + (int)(since / 100u) * 2;
+        for (uint32_t i = 0u; i < 16u; i++) {
+            int rip_x = cx + kso_sin32(i * 2u + 8u) * rx / 127;
+            int rip_y = top + 14 + kso_sin32(i * 2u) * (rx / 2) / 127;
+            dither_px(c, rip_x, rip_y, level, true);
+        }
+    }
+}
+
+/* STAGGER + FOLLOW-THROUGH: after the droplet lands, the two other vessels
+ * answer with a smaller Bayer ripple 100 ms and 200 ms later — the
+ * catchment echo travels through the connecting channels (300 ms total,
+ * under the 500 ms cap), each echo fading on ease_in. */
+static void oath_echo_ripples(kso_canvas_t *c, const kso_state_t *s,
+                              uint32_t total) {
+    uint32_t land = OATH_ANTICIPATION_MS + OATH_TRAVEL_MS; /* 500 ms */
+    uint32_t chamber;
+    uint32_t age;
+    int echo = 0;
+
+    if (total == 0u || s->last_press_ms == 0u) return;
+    age = s->now_ms - s->last_press_ms;
+    chamber = total % 3u;
+    for (uint32_t v = 0u; v < 3u; v++) {
+        uint32_t start;
+        uint32_t since;
+        int level;
+        int cx;
+        int top;
+        int rx;
+        if (v == chamber) continue;
+        echo++;
+        start = land + (uint32_t)echo * 100u;
+        if (age < start || age >= start + 200u) continue;
+        since = age - start;
+        level = 16 - (ease_in(progress256(since, 200u)) * 16) / 256;
+        cx = v == 0u ? 32 : (v == 1u ? 21 : 43);
+        top = v == 0u ? OATH_VESSEL_TOP : OATH_VESSEL_LOW;
+        rx = 6 + (int)(since / 100u) * 2;
+        for (uint32_t i = 0u; i < 12u; i++) {
+            int rip_x = cx + kso_sin32(i * 2u + 8u) * rx / 127;
+            int rip_y = top + 14 + kso_sin32(i * 2u) * (rx / 2) / 127;
+            dither_px(c, rip_x, rip_y, level, true);
+        }
+    }
 }
 
 static void oath_outer_seals(kso_canvas_t *c, const kso_state_t *s) {
@@ -203,16 +371,32 @@ static void render_left(kso_canvas_t *c, const kso_state_t *s) {
     oath_vessel(c, 32, OATH_VESSEL_TOP);
     oath_vessel(c, 21, OATH_VESSEL_LOW);
     oath_vessel(c, 43, OATH_VESSEL_LOW);
-    oath_droplet(c, total);
+    oath_droplet(c, s, total);
+    oath_echo_ripples(c, s, total);
     oath_outer_seals(c, s);
 
-    kso_draw_text_centered(c, 32, 108, water ? "WATER" : "DRY", true);
+    /* SUPPORT: the WATER/DRY caption crossfades through the Bayer dither
+     * over 200 ms (ease_out) when the first press changes it. */
+    if (water && total == 1u) {
+        uint32_t age = s->last_press_ms != 0u ?
+                       s->now_ms - s->last_press_ms : 1000u;
+        if (age < 200u) {
+            int level = (ease_out(progress256(age, 200u)) * 16) / 256;
+            oath_dither_text_centered(c, 32, 108, "DRY", 16 - level);
+            oath_dither_text_centered(c, 32, 108, "WATER", level);
+        } else {
+            kso_draw_text_centered(c, 32, 108, "WATER", true);
+        }
+    } else {
+        kso_draw_text_centered(c, 32, 108, water ? "WATER" : "DRY", true);
+    }
     kso_draw_text_centered(c, 32, 119, "L + R", true);
 }
 
 /* One ledger column: eight counter-derived inflow segments and a numeric total. */
 static void oath_inflow_column(kso_canvas_t *c, int x, char label,
-                               uint32_t value) {
+                               uint32_t value, uint32_t now_ms,
+                               uint32_t phase_offset) {
     int level = (int)(value % 9u);
     char text[2] = { label, '\0' };
 
@@ -228,6 +412,21 @@ static void oath_inflow_column(kso_canvas_t *c, int x, char label,
         }
     }
     oath_draw_u32_right(c, x + 25, 56, value, 4);
+
+    /* TEXTURE + STAGGER: a light band sweeps up the column on a 3200 ms
+     * loop (32 x 100 ms steps), the R column trailing the L column by one
+     * frame via phase_offset. It inverts pixels only where the Bayer
+     * threshold passes, so it shimmers over filled and empty segments
+     * alike — liquid catching the light — and fades at both loop ends. */
+    {
+        uint32_t pos = (now_ms / 100u + phase_offset) % 32u;
+        int band_y = 50 - (int)(pos * 21u / 32u);
+        int glisten = 8 + (kso_sin32(pos) * 8) / 127;
+        for (int bx = x + 4; bx < x + 22; bx++) {
+            dither_px(c, bx, band_y, glisten,
+                      !kso_get_px(c, bx, band_y));
+        }
+    }
 }
 
 static void oath_wpm_pips(kso_canvas_t *c, uint8_t wpm) {
@@ -257,8 +456,8 @@ static void render_right(kso_canvas_t *c, const kso_state_t *s) {
 
     kso_draw_text_centered(c, 32, 2, "LEDGER", true);
     kso_draw_text_centered(c, 32, 11, "INFLOW", true);
-    oath_inflow_column(c, 3, 'L', s->left_presses);
-    oath_inflow_column(c, 35, 'R', s->right_presses);
+    oath_inflow_column(c, 3, 'L', s->left_presses, s->now_ms, 0u);
+    oath_inflow_column(c, 35, 'R', s->right_presses, s->now_ms, 1u);
     oath_wpm_pips(c, s->wpm);
 
     kso_draw_text(c, 2, 83, "LAYER", true);

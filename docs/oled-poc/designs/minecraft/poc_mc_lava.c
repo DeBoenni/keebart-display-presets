@@ -15,7 +15,9 @@
  *        one-frame anticipation dip before popping, and the pop ring bursts
  *        with ease-out while a one-frame splash trails it (follow-through);
  *        magma heat pixels accelerate upward (ease-in) on a sine arc instead
- *        of a straight line.
+ *        of a straight line. The pop rings and heat pixels fade through the
+ *        4x4 Bayer matrix (kmo_dither_px / kmo_fade_*_level) at the ends of
+ *        their cycles instead of popping on and off.
  */
 #include "oled_canvas.h"
 #include "kso_motion.h"
@@ -91,8 +93,17 @@ static void lv_bubbles(kso_canvas_t *c, uint32_t t) {
             uint32_t pt = age - pop_at;
             uint32_t pdur = period - pop_at;
             int r = 1 + kmo_ease_out(pt, pdur) * 19 / 1000;
-            kso_fill_circle(c, x, surf, r, true);
-            if (r > 1) kso_fill_circle(c, x, surf, r - 1, false);
+            /* ring dissolves through the Bayer matrix over its final 100 ms
+               instead of vanishing at the cycle wrap */
+            int lvl = pt > pdur - 100u ? kmo_fade_out_level(pt - (pdur - 100u), 100u) : 16;
+            for (int dy = -r; dy <= r; dy++) {
+                for (int dx = -r; dx <= r; dx++) {
+                    int d2 = dx * dx + dy * dy;
+                    if (d2 <= r * r && d2 > (r - 1) * (r - 1)) {
+                        kmo_dither_px(c, x + dx, surf + dy, lvl);
+                    }
+                }
+            }
             if (pt >= 100u && pt < 200u) { /* trailing splash */
                 kso_px(c, x - 2, surf - 2, true);
                 kso_px(c, x + 2, surf - 2, true);
@@ -145,13 +156,17 @@ static void lv_magma(kso_canvas_t *c, uint32_t t) {
         uint32_t period = 800u + (h & 7u) * 150u;
         uint32_t age = (t + (h >> 4u) * 173u) % period;
         /* Heat pixels accelerate upward (ease-in) and sway on a sine arc
-         * instead of rising in a straight line. */
+         * instead of rising in a straight line; they fade in/out through
+         * the Bayer matrix at the ends of their rise. */
         int prog = kmo_ease_in_long(age, period);
         int y = 104 - prog * 78 / 1000;
         int x = 14 + (int)((h >> 8u) % 36u)
               + kso_sin32(age / 90u + i * 5u) * 3 / 127;
-        kso_px(c, x, y, true);
-        if ((h & 1u) != 0u) kso_px(c, x, y - 1, true);
+        int lvl = age < 100u ? kmo_fade_in_level(age, 100u)
+                : age > period - 100u ? kmo_fade_out_level(age - (period - 100u), 100u)
+                : 16;
+        kmo_dither_px(c, x, y, lvl);
+        if ((h & 1u) != 0u) kmo_dither_px(c, x, y - 1, lvl);
     }
 }
 

@@ -10,18 +10,39 @@
  *         [-1.25, 1.2], banded escape counts with rotating band phase.
  * Right: a zoomed tendril window plus the seed c printed as fixed-point
  *         digits and the max-iter label.
+ *
+ * Motion: the seed rotation and band clock are quantized to 100 ms (one
+ * phase step per frame); the morph itself is a continuous ambient loop and
+ * stays linear per spec. Hero: the morphing set. Support: seed digits,
+ * readouts. Texture: the escape bands — the hard binary band test becomes
+ * a Bayer-dithered density gradient (8 bands, level 16 down to 2), so the
+ * set reads as soft contours instead of robotic on/off stripes.
+ * Follow-through: the band phase lags the seed morph by one 100 ms frame.
+ * Anticipation: every 8000 ms the band phase dips one step back for
+ * 100 ms before catching up — a subtle wind-up before the next morph beat.
  */
 #include "oled_canvas.h"
+#include "kso_motion.h"
 
 #define FP 256
 #define ESC2 (4 * FP * FP)   /* escape radius 2.0 squared, in fixed point */
 #define MAXIT 24
 
-/* Seed c = 0.75 * (cos a, sin a) with a = ~157.5 deg + slow rotation. */
+/* Seed c = 0.75 * (cos a, sin a) with a = ~157.5 deg + slow rotation.
+ * One phase step per 100 ms (quantized). */
 static void seed_c(uint32_t now_ms, int *cr, int *ci) {
-    uint32_t a = 14u + now_ms / 128u;      /* 14/32 circle ~ 157.5 deg */
+    uint32_t a = 14u + now_ms / 100u;      /* 14/32 circle ~ 157.5 deg */
     *cr = 192 * kso_sin32(a + 8u) / 127;   /* cos, radius 0.75 in fixed point */
     *ci = 192 * kso_sin32(a) / 127;         /* sin */
+}
+
+/* Band phase: lags the seed morph by one 100 ms frame (follow-through),
+ * with a one-step anticipation dip during the first 100 ms of each 8 s. */
+static int band_phase(uint32_t now_ms) {
+    uint32_t f = now_ms / 100u;
+    int phase = (int)((f - 1u) & 7u);
+    if (now_ms % 8000u < 100u) phase = (phase + 7) & 7;
+    return phase;
 }
 
 /* Escape iteration count for z0 = (zr, zi) / FP with constant c. */
@@ -36,7 +57,8 @@ static int julia_count(int zr, int zi, int cr, int ci) {
     return MAXIT;
 }
 
-/* Draw a 64x64 escape-time window at (0,0); (cx,cy) center, (dx,dy) per px. */
+/* Draw a 64x64 escape-time window at (0,0); (cx,cy) center, (dx,dy) per px.
+ * Bands are Bayer-dithered density gradients, not binary stripes. */
 static void draw_window(kso_canvas_t *c, int cx, int cy, int dx, int dy,
                         int phase, int cr, int ci) {
     for (int py = 0; py < 64; py++) {
@@ -44,7 +66,10 @@ static void draw_window(kso_canvas_t *c, int cx, int cy, int dx, int dy,
         for (int px = 0; px < 64; px++) {
             int zr = cx + (px - 32) * dx;
             int it = julia_count(zr, zi, cr, ci);
-            if (it < MAXIT && ((it + phase) & 7) < 4) kso_px(c, px, py, true);
+            if (it < MAXIT) {
+                int idx = (it + phase) & 7;
+                kmo_dither_px(c, px, py, 16 - idx * 2);
+            }
         }
     }
 }
@@ -79,7 +104,7 @@ static void fmt_fixed(char *buf, int v) {
 static void render_left(kso_canvas_t *c, const kso_state_t *s) {
     int cr, ci;
     seed_c(s->now_ms, &cr, &ci);
-    int phase = (int)((s->now_ms >> 6) & 7u);
+    int phase = band_phase(s->now_ms);
     kso_rect(c, 0, 0, 64, 64, true);
     /* x in [-1.5, 1.45], y in [-1.25, 1.2] */
     draw_window(c, 0, 0, 12, 10, phase, cr, ci);
@@ -96,7 +121,7 @@ static void render_left(kso_canvas_t *c, const kso_state_t *s) {
 static void render_right(kso_canvas_t *c, const kso_state_t *s) {
     int cr, ci;
     seed_c(s->now_ms, &cr, &ci);
-    int phase = (int)((s->now_ms >> 6) & 7u);
+    int phase = band_phase(s->now_ms);
     char buf[8];
     kso_rect(c, 0, 0, 64, 64, true);
     /* zoomed tendril window, range 0.75 x 0.75 around (0.1, 0) */

@@ -13,7 +13,9 @@
  * rides an eased half-sine arc (fast launch, gentle landing); the tug dip
  * eases in and settles one frame after release (follow-through); catch sparks
  * expand and the fish popup rises on ease-out curves; ripple rings expand
- * with ease-out (overflow-safe long variant on the right).
+ * with ease-out (overflow-safe long variant on the right). The tug '!' alert,
+ * catch sparks and all ripple/plip rings fade through the 4x4 Bayer matrix
+ * (kmo_dither_px / kmo_fade_*_level) instead of hard on/off blinks.
  */
 #include "oled_canvas.h"
 #include "kso_motion.h"
@@ -114,22 +116,39 @@ static void fi_render_left(kso_canvas_t *c, const kso_state_t *s) {
     kso_px(c, bx, by - 3, true);
     kso_px(c, bx, by - 4, true);
 
-    if (tug && dt >= FI_CAST_MS && (now / 150u) % 2u == 0u) {
-        kso_draw_char(c, bx - 2, by - 16, '!', true);
+    if (tug && dt >= FI_CAST_MS) {
+        /* '!' alert pulses through the Bayer matrix (600 ms cycle) instead
+           of a hard on/off blink */
+        uint32_t bt = now % 600u;
+        int lvl = bt < 300u ? kmo_fade_in_level(bt, 300u)
+                            : kmo_fade_out_level(bt - 300u, 300u);
+        const uint8_t *cols = KSO_FONT_5X7['!' - 32];
+        for (int col = 0; col < 5; col++) {
+            uint8_t bits = cols[col];
+            for (int row = 0; row < 7; row++) {
+                if (bits & (uint8_t)(1u << row)) {
+                    kmo_dither_px(c, bx - 2 + col, by - 16 + row, lvl);
+                }
+            }
+        }
     }
 
     /* catch: press inside the active tug window -> spark + fish popup */
     uint32_t win_start = tug_cycle * FI_TUG_PERIOD;
     bool press_in_window = s->last_press_ms >= win_start && s->last_press_ms < win_start + FI_TUG_LEN;
     if (tug && press_in_window && dt < FI_CATCH_MS) {
-        /* spark burst expands fast then settles (ease-out follow-through) */
+        /* spark burst expands fast then settles (ease-out follow-through);
+           sparks dissolve through the Bayer matrix over the final 400 ms */
         int rad = 2 + kmo_ease_out(dt, 600u) * 6 / 1000;
+        int lvl = dt > FI_CATCH_MS - 400u
+            ? kmo_fade_out_level(dt - (FI_CATCH_MS - 400u), 400u)
+            : 16;
         for (uint32_t k = 0; k < 8u; k++) {
             uint32_t ph = k * 4u + dt / 60u;
             int sx = bx + kso_sin32(ph) * rad / 127;
             int sy = by - 6 + kso_sin32(ph + 8u) * rad / 127;
-            kso_px(c, sx, sy, true);
-            kso_px(c, sx + 1, sy, true);
+            kmo_dither_px(c, sx, sy, lvl);
+            kmo_dither_px(c, sx + 1, sy, lvl);
         }
         /* fish popup rises with ease-out and holds */
         int rise = kmo_ease_out(dt, FI_CATCH_MS) * 6 / 1000;
@@ -139,15 +158,18 @@ static void fi_render_left(kso_canvas_t *c, const kso_state_t *s) {
         kso_draw_text(c, 4, 7, "CAUGHT!", true);
     }
 
-    /* resting plip rings every ~1.2 s, expanding with ease-out */
+    /* resting plip rings every ~1.2 s, expanding with ease-out; each ring
+       fades through the Bayer matrix over the last 300 ms of its cycle */
     if (dt >= FI_CAST_MS && !tug) {
-        int rp = kmo_ease_out(now % 1200u, 1200u) * 5 / 1000;
+        uint32_t cyc = now % 1200u;
+        int rp = kmo_ease_out(cyc, 1200u) * 5 / 1000;
         if (rp >= 1) {
+            int lvl = cyc > 900u ? kmo_fade_out_level(cyc - 900u, 300u) : 16;
             for (uint32_t k = 0; k < 12u; k++) {
                 uint32_t ph = k * 32u / 12u;
                 int x = bx + kso_sin32(ph) * rp / 127 * 4;
                 int y = by + 2 + kso_sin32(ph + 8u) * rp / 127;
-                kso_px(c, x, y, true);
+                kmo_dither_px(c, x, y, lvl);
             }
         }
     }
@@ -173,19 +195,22 @@ static void fi_render_right(kso_canvas_t *c, const kso_state_t *s) {
         fi_water_line(c, now + (uint32_t)r * 370u, y0, 3);
     }
 
-    /* ripple rings from hashed splash points, expanding with ease-out */
+    /* ripple rings from hashed splash points, expanding with ease-out;
+       each ring fades through the Bayer matrix over its final 400 ms */
     for (uint32_t i = 0; i < 3u; i++) {
         int cx = 8 + (int)(fi_hash(i * 3u + 1u) % 48u);
         int cy = surf + 8 + (int)(fi_hash(i * 3u + 2u) % 58u);
         uint32_t per = 2600u + (fi_hash(i * 7u) & 7u) * 200u;
-        int r = kmo_ease_out_long(now % per, per) * 18 / 1000;
+        uint32_t u = now % per;
+        int r = kmo_ease_out_long(u, per) * 18 / 1000;
+        int lvl = u > per - 400u ? kmo_fade_out_level(u - (per - 400u), 400u) : 16;
         for (int rr = r; rr >= r * 2 / 3; rr -= 2) {
             if (rr < 2) break;
             for (uint32_t k = 0; k < 16u; k++) {
                 uint32_t ph = k * 2u;
                 int x = cx + kso_sin32(ph) * rr / 127;
                 int y = cy + kso_sin32(ph + 8u) * rr / 127;
-                kso_px(c, x, y, true);
+                kmo_dither_px(c, x, y, lvl);
             }
         }
     }

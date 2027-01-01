@@ -3,20 +3,56 @@
  * PoC 51 — "Bongo Cat" (OLED 64x128, Sofle Choc Pro).
  *
  * Balanced mode: the scene is static while idle except a slow head bob
- * (a 19 s sine from now_ms/600), and every keypress throws a 140 ms pulse
+ * (a 19 s sine from now_ms/600), and every keypress throws a pulse
  * that slams one paw onto the desk with a burst flash. The slammed paw
  * alternates with the parity of (left_presses + right_presses), so fast
  * typing reads as drumming. Every frame is a pure function of the state.
  *
  * Left:  cat facing right; a MEOW! speech bubble while caps-word is armed.
  * Right: mirrored cat facing left; TEMPO (wpm) and HITS (total presses).
+ *
+ * Motion: (docs/oled-poc/MOTION_SPEC.md, "Premium Minimal")
+ *   Easing: each strike is a 300ms three-beat phrase — 100ms anticipation
+ *     (the striking paw raises 2px, a counter-move), 100ms slam (paw on the
+ *     desk, burst at full density), 100ms follow-through (burst Bayer-fades
+ *     toward half density on an ease_out ramp and the head dips 1px, 100ms
+ *     after impact). The pulse window was quantized 140ms -> 300ms.
+ *   Layers: HERO = the alternating paw strike + impact burst (the one wow);
+ *     SUPPORT = the head bob and hit counters; TEXTURE = the slow idle
+ *     head-bob drift. The MEOW! bubble is a state indicator and stays
+ *     static (restraint: no loop-animated labels).
+ *   Timing: all beats are multiples of 100ms.
  */
 #include "oled_canvas.h"
 
 #define BC_DESK_Y    100        /* desk surface line */
-#define BC_PULSE_MS  140u       /* press pulse window */
+#define BC_PULSE_MS  300u       /* press phrase: 100 anti + 100 slam + 100 settle */
 #define BC_PAW_W     9
 #define BC_PAW_H     6
+
+/* --- Motion helpers (docs/oled-poc/MOTION_SPEC.md) ---------------------- */
+
+/* 4x4 Bayer ordered-dither matrix: simulates opacity levels 0..16 on 1-bit. */
+static const uint8_t BAYER4[16] = {
+     0,  8,  2, 10,
+    12,  4, 14,  6,
+     3, 11,  1,  9,
+    15,  7, 13,  5
+};
+
+/* Ordered-dither test: pixel (x,y) lights when its Bayer threshold < level. */
+static inline bool bayer_on(int x, int y, int level) {
+    if (level <= 0) return false;
+    if (level >= 16) return true;
+    return BAYER4[((y & 3) << 2) + (x & 3)] < (uint8_t)level;
+}
+
+/* Ease-out (decelerate into rest): t in [0,256] -> [0,256]. */
+static inline int ease_out(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    return (kso_sin32((uint32_t)((t * 8) / 256)) * 256) / 127;
+}
 
 /* Press pulse: live for BC_PULSE_MS after the last keypress. */
 static bool bc_pulse(const kso_state_t *s) {
@@ -71,21 +107,23 @@ static void bc_paw(kso_canvas_t *c, int px, int py, int sdir, bool down) {
     kso_fill_circle(c, tx, ty, 2, true);
 }
 
-/* Impact flash: solid dome arc plus three sparks above the stick tip. */
-static void bc_burst(kso_canvas_t *c, int cx, int cy) {
-    int lx = 0, ly = 0;
-    for (int t = 16; t <= 32; t += 2) {
+/* Impact flash: dome arc plus three sparks above the stick tip, plotted
+ * pixel-by-pixel so the Bayer matrix can fade the burst (follow-through). */
+static void bc_burst(kso_canvas_t *c, int cx, int cy, int level) {
+    for (int t = 16; t <= 32; t++) {
         int ax = cx + kso_sin32((uint32_t)(t + 8)) * 4 / 127;
         int ay = cy + kso_sin32((uint32_t)t) * 4 / 127;
-        if (t > 16) kso_line(c, lx, ly, ax, ay, true);
-        lx = ax; ly = ay;
+        if (bayer_on(ax, ay, level)) kso_px(c, ax, ay, true);
     }
     for (int i = 0; i < 3; i++) {
         int t = 19 + i * 3;
         int cph = kso_sin32((uint32_t)(t + 8));
         int sph = kso_sin32((uint32_t)t);
-        kso_line(c, cx + cph * 6 / 127, cy + sph * 6 / 127,
-                    cx + cph * 9 / 127, cy + sph * 9 / 127, true);
+        for (int r = 6; r <= 9; r++) {
+            int px = cx + cph * r / 127;
+            int py = cy + sph * r / 127;
+            if (bayer_on(px, py, level)) kso_px(c, px, py, true);
+        }
     }
 }
 
@@ -94,13 +132,26 @@ static void bc_cat(kso_canvas_t *c, const kso_state_t *s, int cx, int dir) {
     kso_hline(c, 0, BC_DESK_Y, (int)KSO_WIDTH, true);       /* desk surface */
 
     bool pulse = bc_pulse(s);
+    uint32_t since = pulse ? s->now_ms - s->last_press_ms : 0u;
     bool even = ((s->left_presses + s->right_presses) & 1u) == 0u;
-    bool left_down = pulse && even;      /* even hit -> screen-left paw */
-    bool right_down = pulse && !even;
+    bool strike_left = pulse && even;      /* even hit -> screen-left paw */
+    bool strike_right = pulse && !even;
+
+    /* three-beat phrase: 100ms anticipation raise, 100ms slam, 100ms settle */
+    bool antic = pulse && since < 100u;
+    bool down = pulse && since >= 100u;
+    int burst_level = 0;
+    if (pulse && since >= 100u && since < 200u) {
+        burst_level = 16;                  /* impact frame: full density */
+    } else if (pulse && since >= 200u) {
+        int p = (int)((since - 200u) * 256u / 100u);
+        burst_level = 16 - 8 * ease_out(p) / 256;   /* follow-through fade */
+    }
 
     bc_oval(c, cx + dir * 3, 72, 13, 20);                   /* oval body */
 
     int bob = kso_sin32(s->now_ms / 600u) * 4 / 127;        /* gentle head bob */
+    if (pulse && since >= 200u) bob += 1;   /* follow-through: head dips 1px */
     int hx = cx + dir * 14, hy = 54 + bob;
     bc_tri(c, hx - dir * 8, hy - 20, hx - dir * 13, hx - dir * 3, hy - 7);
     bc_tri(c, hx + dir * 5, hy - 19, hx + dir * 0, hx + dir * 10, hy - 6);
@@ -110,10 +161,20 @@ static void bc_cat(kso_canvas_t *c, const kso_state_t *s, int cx, int dir) {
     for (int i = 0; i < 5; i++)                             /* small w mouth */
         kso_px(c, hx + dir * (1 + i), hy + 4 + (i & 1), false);
 
-    bc_paw(c, cx - 14, left_down ? BC_DESK_Y - 4 : 86, -1, left_down);
-    bc_paw(c, cx + 14, right_down ? BC_DESK_Y - 4 : 86, 1, right_down);
-    if (left_down) bc_burst(c, cx - 21, BC_DESK_Y - 4);
-    if (right_down) bc_burst(c, cx + 21, BC_DESK_Y - 4);
+    int ly = 86, ry = 86;
+    bool ldown = false, rdown = false;
+    if (strike_left) {
+        if (antic) ly = 84;                     /* anticipation: paw raises 2px */
+        else if (down) { ly = BC_DESK_Y - 4; ldown = true; }
+    }
+    if (strike_right) {
+        if (antic) ry = 84;
+        else if (down) { ry = BC_DESK_Y - 4; rdown = true; }
+    }
+    bc_paw(c, cx - 14, ly, -1, ldown);
+    bc_paw(c, cx + 14, ry, 1, rdown);
+    if (ldown) bc_burst(c, cx - 21, BC_DESK_Y - 4, burst_level);
+    if (rdown) bc_burst(c, cx + 21, BC_DESK_Y - 4, burst_level);
 }
 
 static void bc_u32(kso_canvas_t *c, int x, int y, uint32_t v) {

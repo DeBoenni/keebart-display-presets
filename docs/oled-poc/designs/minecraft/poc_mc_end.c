@@ -15,7 +15,9 @@
  *        half-sine arc (rising to mid-sky at mid-crossing, settling at the
  *        far edge) instead of a linear sweep with an unrelated bob; the end
  *        rod and beam sway trail the island's bob by one frame
- *        (follow-through).
+ *        (follow-through). Both starfields twinkle by Bayer-dithered density
+ *        (kmo_dither_px) and the THE END caption breathes through the same
+ *        matrix instead of random hard on/off flickers.
  */
 #include "oled_canvas.h"
 #include "kso_motion.h"
@@ -104,7 +106,10 @@ static void ed_render_left(kso_canvas_t *c, const kso_state_t *s) {
         uint32_t h = ed_hash(i * 5u + 2u);
         int x = (int)(h % 64u);
         int y = 14 + (int)((h >> 8u) % 40u);
-        if ((ed_hash(i + now / 400u) & 255u) > 100u) kso_px(c, x, y, true);
+        /* Bayer-dithered twinkle (was a random hard on/off blink) */
+        uint32_t tw = (now / 100u + i * 7u) % 32u;
+        int lvl = tw < 16u ? 16 - (int)tw : (int)tw - 16;
+        kmo_dither_px(c, x, y, lvl);
     }
     int top = 82 + kso_sin32(now / 700u) * 3 / 127;
     ed_island(c, now);
@@ -115,6 +120,22 @@ static void ed_render_left(kso_canvas_t *c, const kso_state_t *s) {
     kso_draw_text_centered(c, 32, 3, "ENDER", true);
 }
 
+/* Text drawn through the Bayer matrix so it can fade (1-bit "opacity"). */
+static void ed_dither_text_centered(kso_canvas_t *c, int cx, int y, const char *text, int level) {
+    int x = cx - kso_text_width(text) / 2;
+    for (; *text; text++, x += 6) {
+        unsigned char u = (unsigned char)*text;
+        if (u < 32u || u > 126u) u = '?';
+        const uint8_t *cols = KSO_FONT_5X7[u - 32u];
+        for (int col = 0; col < 5; col++) {
+            uint8_t bits = cols[col];
+            for (int row = 0; row < 7; row++) {
+                if (bits & (uint8_t)(1u << row)) kmo_dither_px(c, x + col, y + row, level);
+            }
+        }
+    }
+}
+
 static void ed_render_right(kso_canvas_t *c, const kso_state_t *s) {
     uint32_t now = s->now_ms;
     kso_round_rect(c, 12, 34, 40, 56, 8, true);
@@ -123,11 +144,16 @@ static void ed_render_right(kso_canvas_t *c, const kso_state_t *s) {
         uint32_t h = ed_hash(i * 3u + 1u);
         int x = (int)(h % 64u);
         int y = 14 + (int)((h >> 8u) % 100u);
-        if ((ed_hash(i + now / 400u) & 255u) > 90u) kso_px(c, x, y, true);
+        /* Bayer-dithered twinkle (was a random hard on/off blink) */
+        uint32_t tw = (now / 100u + i * 3u) % 32u;
+        int lvl = tw < 16u ? 16 - (int)tw : (int)tw - 16;
+        kmo_dither_px(c, x, y, lvl);
     }
-    if ((ed_hash(now / 250u) & 255u) > 40u) {
-        kso_draw_text_centered(c, 32, 60, "THE END", true);
-    }
+    /* THE END caption breathes via Bayer density (levels 8..16, 100 ms
+     * steps) instead of a random hard on/off flicker. */
+    uint32_t ct = (now / 100u) % 32u;
+    int tri = ct < 16u ? (int)ct : 32 - (int)ct;
+    ed_dither_text_centered(c, 32, 60, "THE END", 8 + tri / 2);
     kso_fill_rect(c, 0, 0, 64, 12, false);
     kso_hline(c, 0, 12, 64, true);
     kso_draw_text_centered(c, 32, 3, "GATEWAY", true);

@@ -11,16 +11,52 @@
  * Right: target close-up with an orbiting disc, accumulating rim hit pips,
  *        and a throw counter. WPM sets trail length; a recent press adds a
  *        press-seeded spark burst on the corresponding half.
+ *
+ * Motion: decelerate (ease-out) family on every throw leg and the spark
+ *         bursts; each straight leg bows on a sine arc (perpendicular offset).
+ *         Hero = the disc's ricochet path; support = wall sparks, target
+ *         flashes, afterimage trail; texture = orbit rings and rim pips.
+ *         Anticipation: the final 100 ms of the cycle winds the disc up
+ *         against the launch direction. Follow-through: wall sparks Bayer-fade
+ *         over 600 ms after each impact while the trail settles behind the
+ *         disc. Stagger: trail afterimages sample every 100 ms and rim pips
+ *         advance one per 400 ms. All durations are multiples of 100 ms.
  */
 #include "oled_canvas.h"
 
 #define MV_CYCLE_MS 6400u
 #define MV_SPARK_MS 600u
-#define MV_TARGET_FLASH_MS 360u
+#define MV_TARGET_FLASH_MS 400u
 #define MV_ORBIT_CX 32
 #define MV_ORBIT_CY 54
 #define MV_ORBIT_R 23
 #define MV_PIP_R 29
+
+/* --- Motion language (docs/oled-poc/MOTION_SPEC.md) ----------------------
+ * Ease-out on the 32-step sine table, t in [0,256] -> [0,256]; Bayer 4x4
+ * ordered dither simulates opacity on the 1-bit panel.
+ * ------------------------------------------------------------------------ */
+static const uint8_t BAYER4[16] = {
+     0,  8,  2, 10,
+    12,  4, 14,  6,
+     3, 11,  1,  9,
+    15,  7, 13,  5
+};
+
+static int ease_out(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    return (kso_sin32((uint32_t)((t * 8) / 256)) * 256) / 127;
+}
+
+/* Lit when the ordered Bayer threshold is below level (0..16). */
+static void dither_px(kso_canvas_t *c, int x, int y, int level) {
+    if (level <= 0) return;
+    if (level >= 16 ||
+        BAYER4[((unsigned)y & 3u) * 4u + ((unsigned)x & 3u)] < (unsigned)level) {
+        kso_px(c, x, y, true);
+    }
+}
 
 typedef struct {
     int x;
@@ -36,24 +72,34 @@ static uint32_t mv_hash(uint32_t i, uint32_t seed) {
     return ((i + 1u) * 2654435761u + seed * 97u + 97u) >> 24;
 }
 
-static int mv_lerp(int a, int b, uint32_t t, uint32_t span) {
-    return a + (b - a) * (int)t / (int)span;
-}
-
-/* Launch, two side-wall ricochets, then a descending 1.25-turn spiral. */
+/* Launch, two side-wall ricochets, then a descending 1.25-turn spiral.
+ * Every leg eases out (fast throw, decelerating into the wall) and bows on
+ * a sine arc; the cycle ends with a 100 ms wind-up counter-move. */
 static void mv_path_pos(uint32_t phase, mv_point_t *p) {
     phase %= MV_CYCLE_MS;
     if (phase < 1000u) {
-        p->x = mv_lerp(32, 7, phase, 1000u);
-        p->y = mv_lerp(110, 92, phase, 1000u);
+        int t = ease_out((int)(phase * 256u / 1000u));
+        int arc = kso_sin32(phase * 16u / 1000u) * 4 / 127;
+        p->x = 32 + (7 - 32) * t / 256;
+        p->y = 110 + (92 - 110) * t / 256 + arc;
+        /* Anticipation: the launch starts from the wound-up counter-pose. */
+        if (phase < 100u) {
+            int wind = 256 - ease_out((int)(phase * 256u / 100u));
+            p->x += wind * 3 / 256;
+            p->y += wind * 2 / 256;
+        }
     } else if (phase < 2000u) {
         uint32_t t = phase - 1000u;
-        p->x = mv_lerp(7, 56, t, 1000u);
-        p->y = mv_lerp(92, 60, t, 1000u);
+        int e = ease_out((int)(t * 256u / 1000u));
+        int arc = kso_sin32(t * 16u / 1000u) * 4 / 127;
+        p->x = 7 + (56 - 7) * e / 256;
+        p->y = 92 + (60 - 92) * e / 256 - arc;
     } else if (phase < 3000u) {
         uint32_t t = phase - 2000u;
-        p->x = mv_lerp(56, 7, t, 1000u);
-        p->y = mv_lerp(60, 24, t, 1000u);
+        int e = ease_out((int)(t * 256u / 1000u));
+        int arc = kso_sin32(t * 16u / 1000u) * 4 / 127;
+        p->x = 56 + (7 - 56) * e / 256;
+        p->y = 60 + (24 - 60) * e / 256 + arc;
     } else {
         uint32_t t = phase - 3000u;
         uint32_t span = MV_CYCLE_MS - 3000u;
@@ -61,6 +107,14 @@ static void mv_path_pos(uint32_t phase, mv_point_t *p) {
         int radius = 25 - (int)(t * 15u / span);
         p->x = 32 + kso_sin32(angle) * radius / 127;
         p->y = 24 + (int)(t * 86u / span);
+        /* Anticipation: the final 100 ms winds up against the launch
+         * direction, meeting the counter-pose the launch starts from. */
+        if (phase >= MV_CYCLE_MS - 100u) {
+            int wind = ease_out((int)((phase - (MV_CYCLE_MS - 100u)) *
+                                      256u / 100u));
+            p->x += (35 - p->x) * wind / 256;
+            p->y += (112 - p->y) * wind / 256;
+        }
     }
 }
 
@@ -107,21 +161,22 @@ static void mv_disc(kso_canvas_t *c, int cx, int cy) {
 static void mv_sparks(kso_canvas_t *c, int cx, int cy, uint32_t age,
                       uint32_t seed, int count) {
     if (age >= MV_SPARK_MS) return;
+    /* Ease-out burst with a Bayer fade and a gravity droop (follow-through
+     * after each wall impact). */
+    int level = 16 - (int)(age * 16u / MV_SPARK_MS);
+    int grow = ease_out((int)(age * 256u / MV_SPARK_MS));
     for (int i = 0; i < count; i++) {
         uint32_t h = mv_hash((uint32_t)i, seed);
         uint32_t dir = (h + (uint32_t)i * 5u) & 31u;
         uint32_t speed = 5u + (h >> 5) % 5u;
-        int dist = 1 + (int)(age * speed / MV_SPARK_MS);
+        int dist = 1 + grow * (int)speed / 256;
         int x = cx + kso_sin32(dir) * dist / 127;
         int y = cy + kso_sin32(dir + 8u) * dist / 127
                 + (int)(age * age / 30000u);
-        bool on = age < 420u || ((h + age / 80u) & 1u) == 0u;
-        if (on) {
-            kso_px(c, x, y, true);
-            if (age < 180u && (i & 1) == 0) kso_px(c, x + 1, y, true);
-        }
+        dither_px(c, x, y, level);
+        if (age < 200u && (i & 1) == 0) dither_px(c, x + 1, y, level);
     }
-    if (age < 120u) kso_fill_circle(c, cx, cy, 2, true);
+    if (age < 100u) kso_fill_circle(c, cx, cy, 2, true);
 }
 
 static uint32_t mv_cycle_age(uint32_t phase, uint32_t event_phase) {
@@ -153,8 +208,10 @@ static int mv_trail_len(uint8_t wpm) {
 
 static void mv_left_trail(kso_canvas_t *c, uint32_t phase, uint8_t wpm) {
     int n = mv_trail_len(wpm);
+    if (n > 10) n = 10;
     for (int i = n; i >= 1; i--) {
-        uint32_t back = (uint32_t)i * 55u;
+        /* Stagger: afterimages sample the path every 100 ms back. */
+        uint32_t back = (uint32_t)i * 100u;
         uint32_t sample = (phase + MV_CYCLE_MS - back % MV_CYCLE_MS) % MV_CYCLE_MS;
         mv_point_t p;
         mv_path_pos(sample, &p);

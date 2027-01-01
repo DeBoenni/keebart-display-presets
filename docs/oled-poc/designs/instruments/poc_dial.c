@@ -8,8 +8,37 @@
  *
  * Left:  180 degree speedometer, ticks, 0/75/150 labels and a needle.
  * Right: vertical segment ladder, big WPM digits and the layer name.
+ *
+ * Motion: easing family = ease-out for the needle (300 ms into each new
+ *         target, replacing constant-step chasing). HERO = speedometer
+ *         needle; SUPPORT = segment ladder (next cell breathes via Bayer
+ *         dither on a 400 ms cycle); TEXTURE = needle tremble and live
+ *         marker (sine loops). Anticipation: for the first 100 ms after the
+ *         target changes the needle counter-moves 1 quarter step away from
+ *         it. All durations are multiples of 100 ms.
  */
 #include "oled_canvas.h"
+
+/* --- Motion language (docs/oled-poc/MOTION_SPEC.md) -----------------------
+ * Ease-out drives the needle; the ladder chase cell fades via 4x4 Bayer
+ * ordered dithering. All durations are multiples of 100 ms.
+ */
+static int ease_out(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    return (kso_sin32((uint32_t)((t * 8) / 256)) * 256) / 127;
+}
+
+static const uint8_t BAYER4[16] = {
+     0,  8,  2, 10,
+    12,  4, 14,  6,
+     3, 11,  1,  9,
+    15,  7, 13,  5
+};
+
+static bool dither_on(int x, int y, int opacity) {
+    return BAYER4[(y & 3) * 4 + (x & 3)] < opacity;
+}
 
 #define DL_CX   32
 #define DL_CY   68
@@ -17,8 +46,10 @@
 #define DL_FULL 150                 /* full scale in wpm */
 #define DL_Q    64                  /* needle travel in quarter steps */
 
-static int dl_steps;                /* smoothed needle position, 0..DL_Q */
-static uint32_t dl_ms;
+static int dl_steps;                /* eased needle position, 0..DL_Q */
+static int dl_from;                 /* position when the current ease started */
+static int dl_target_q;             /* target of the current ease */
+static uint32_t dl_start;           /* when the current ease started */
 
 /* Needle position 0..DL_Q from wpm, clamped at full scale. */
 static int dl_target(const kso_state_t *s) {
@@ -27,19 +58,19 @@ static int dl_target(const kso_state_t *s) {
     return w * DL_Q / DL_FULL;
 }
 
-/* Quarter-step smoothing, so the needle eases instead of jumping. */
+/* Needle easing: 300 ms ease-out into each new target, so the needle
+ * decelerates into place instead of chasing with constant-size steps. */
 static int dl_needle(const kso_state_t *s) {
-    uint32_t dt = s->now_ms - dl_ms;
-    dl_ms = s->now_ms;
-    if (dt > 120u) dt = 120u;
-    int gap = dl_target(s) - dl_steps;
-    if (gap > 0) {
-        int step = gap * (int)dt / 30 + 1;
-        dl_steps += step < gap ? step : gap;
-    } else if (gap < 0) {
-        int step = -gap * (int)dt / 60 + 1;
-        dl_steps -= step < -gap ? step : -gap;
+    int target = dl_target(s);
+    if (target != dl_target_q) {
+        dl_from = dl_steps;
+        dl_target_q = target;
+        dl_start = s->now_ms;
     }
+    uint32_t el = s->now_ms - dl_start;
+    if (el >= 300u) dl_steps = dl_target_q;
+    else dl_steps = dl_from + (dl_target_q - dl_from) *
+                    ease_out((int)(el * 256u / 300u)) / 256;
     return dl_steps;
 }
 
@@ -53,11 +84,17 @@ static void dl_point(int q, int r, int *ox, int *oy) {
     *oy = DL_CY - cs * r / 127;
 }
 
-/* Tremble around the smoothed needle, scaled by typing speed. */
+/* Tremble around the smoothed needle, scaled by typing speed.
+ * Anticipation: for the first 100 ms after the target changes, the needle
+ * counter-moves 1 quarter step away from the new target. */
 static int dl_live(const kso_state_t *s, int base) {
     int w = (int)s->wpm;
     if (w > 120) w = 120;
     int q = base + kso_sin32(s->now_ms / 26u) * (1 + w / 60) / 127;
+    uint32_t el = s->now_ms - dl_start;
+    if (el < 100u && dl_target_q != dl_from) {
+        q += dl_target_q > dl_from ? -1 : 1;
+    }
     if (q < 0) return 0;
     return q > DL_Q ? DL_Q : q;
 }
@@ -134,16 +171,23 @@ static void dl_right(kso_canvas_t *c, const kso_state_t *s) {
     for (int i = 0; i < 3; i++) dl_big_char(c, 16 + i * 12, 8, n[i]);
     kso_hline(c, 14, 34, 36, true);
 
-    /* segment ladder: lit cells up to the speed, one cell chasing above them */
+    /* segment ladder: lit cells up to the speed; the cell above the level
+     * breathes via Bayer dither on a 400 ms cycle instead of a hard blink */
     int lit = w * 10 / DL_FULL;
     if (lit > 10) lit = 10;
-    int chase = ((s->now_ms / 200u) & 1u) != 0u;
+    uint32_t cyc = s->now_ms % 400u;
+    int cop = cyc < 200u ? (int)(cyc * 16u / 200u) : (int)((400u - cyc) * 16u / 200u);
     for (int i = 0; i < 10; i++) {
         int y = 42 + i * 5;
-        bool on = i < lit;
-        if (i == lit && chase) on = true;
-        if (on) kso_fill_rect(c, 6, y, 21, 4, true);
+        if (i < lit) kso_fill_rect(c, 6, y, 21, 4, true);
         else kso_rect(c, 6, y, 21, 4, true);
+        if (i == lit) {
+            for (int j = 0; j < 4; j++) {
+                for (int k = 0; k < 21; k++) {
+                    if (dither_on(6 + k, y + j, cop)) kso_px(c, 6 + k, y + j, true);
+                }
+            }
+        }
     }
     /* live marker across the ladder, so a steady speed still pulses */
     int mark = lit * 5 + 42 + kso_sin32(s->now_ms / 26u) * 8 / 127;

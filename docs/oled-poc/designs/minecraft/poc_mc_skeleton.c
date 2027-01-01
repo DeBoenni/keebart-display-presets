@@ -10,7 +10,10 @@
  * Motion: the bow draw eases out into a full-draw hold (anticipation); the
  *        string snaps back ease-out with a decaying wobble (follow-through);
  *        the arrow flies a half-sine arc (rises then falls, constant
- *        horizontal speed) and the hit spark bursts ease-out.
+ *        horizontal speed) and the hit spark bursts ease-out. The arrow
+ *        trail fades by Bayer density with distance and the hit spark rays
+ *        dissolve through the 4x4 Bayer matrix (kmo_dither_px /
+ *        kmo_fade_out_level) over their final 200 ms.
  */
 #include "oled_canvas.h"
 #include "kso_motion.h"
@@ -120,25 +123,34 @@ static void sk_render_right(kso_canvas_t *c, const kso_state_t *s) {
         int ay = 70 - kso_sin32(t * 16u / (SK_FLY_MS - SK_DRAW_MS)) * 8 / 127;
         for (int k = 1; k <= 4; k++) {
             int tx = ax - k * 4;
-            if (tx >= 0 && ((k + (int)(t / 120u)) & 1) == 0) {
-                kso_px(c, tx, ay + k, true);
-            }
+            /* trail fades by Bayer density with distance behind the arrow
+               (was a binary dash pattern) */
+            if (tx >= 0) kmo_dither_px(c, tx, ay + k, 16 - k * 3);
         }
         kso_hline(c, ax - 6, ay, 7, true);
         kso_px(c, ax + 1, ay, true);
         kso_px(c, ax - 6, ay - 1, true);
     } else if (p >= SK_FLY_MS && p < SK_SPARK_MS) {
-        /* hit spark where the arrow lands */
+        /* hit spark where the arrow lands; rays dissolve through the Bayer
+           matrix over their final 200 ms */
         uint32_t u = p - SK_FLY_MS;
         /* ease-out burst: rays snap out fast, then settle */
         int len = kmo_ease_out(u, SK_SPARK_MS - SK_FLY_MS) * 8 / 1000;
         if (len > 8) len = 8;
+        int lvl = u > 300u ? kmo_fade_out_level(u - 300u, 200u) : 16;
         for (int i = 0; i < 8; i++) {
             uint32_t h = sk_hash((uint32_t)i * 7u + 11u);
-            kso_line(c, 55, 70, 55 + kso_sin32(h & 31u) * len / 127,
-                     70 + kso_sin32((h & 31u) + 8u) * len / 127, true);
+            int dx = kso_sin32(h & 31u) * len / 127;
+            int dy = kso_sin32((h & 31u) + 8u) * len / 127;
+            int adx = dx < 0 ? -dx : dx;
+            int ady = dy < 0 ? -dy : dy;
+            int steps = adx > ady ? adx : ady;
+            if (steps < 1) steps = 1;
+            for (int j = 0; j <= steps; j++) {
+                kmo_dither_px(c, 55 + dx * j / steps, 70 + dy * j / steps, lvl);
+            }
         }
-        kso_hline(c, 48, 70, 8, true); /* stuck arrow */
+        kmo_dither_hline(c, 48, 70, 8, lvl); /* stuck arrow */
     }
 
     /* score strip: hits count the right-hand presses */

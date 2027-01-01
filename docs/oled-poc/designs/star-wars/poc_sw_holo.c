@@ -16,6 +16,13 @@
  * Right: an original dome-on-body projector droid with a glowing eye lens,
  *        a rotating hologram ring and beam, WPM signal-strength bars, and a
  *        scrolling TRANSMISSION label. Keypresses make the hologram surge.
+ *
+ * Motion: hero = hologram surge on press — anticipation = ring contracts 1px
+ * for 100ms before expanding; follow-through = outer surge ring lingers
+ * 100ms after the core settles, Bayer-dithered. Support = projector cone
+ * scanlines (hash dropout, continuous). Texture = droid eye lens pulse
+ * (slow sine). Figure scanline fade uses Bayer dither density rather than
+ * binary row drop for smoother hologram decay. All durations 100ms-quantized.
  */
 #include "oled_canvas.h"
 
@@ -24,6 +31,29 @@
 #define DROID_W 32
 #define DROID_H 42
 #define SURGE_MS 200u
+#define SURGE_ANTIC_MS 100u
+#define SURGE_FOLLOW_MS 100u
+
+/* ---- Motion utilities (MOTION_SPEC.md): easing + Bayer dither ---- */
+
+static const uint8_t BAYER4[16] = {
+     0,  8,  2, 10,
+    12,  4, 14,  6,
+     3, 11,  1,  9,
+    15,  7, 13,  5
+};
+
+/* t in [0,256] -> [0,256]: fast start, gentle settle (enters/landings). */
+static int ease_out(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    return (kso_sin32((uint32_t)((t * 8) / 256)) * 256) / 127;
+}
+
+/* Bayer-dithered pixel test: on if threshold < opacity (0..16). */
+static bool dither_px(int x, int y, int opacity) {
+    return (int)BAYER4[(y & 3) * 4 + (x & 3)] < opacity;
+}
 
 /* Original 24x52 hooded messenger, row-major MSB-first 1bpp.
  * The raised arm and folded robe are geometric shapes, not a copied sprite. */
@@ -170,7 +200,9 @@ static void draw_cone(kso_canvas_t *c, uint32_t now_ms, bool dropout) {
     }
 }
 
-/* Draw just the rows that pass hash(row, now_ms/90), optionally tearing them. */
+/* Draw just the rows that pass hash(row, now_ms/90), optionally tearing them.
+ * Motion: scanline dropout uses Bayer-dithered density per row (smoother
+ * hologram decay) rather than binary row on/off. */
 static void draw_figure(kso_canvas_t *c, uint32_t now_ms, bool dropout) {
     if (dropout) return;
     uint32_t tick = now_ms / 90u;
@@ -179,13 +211,19 @@ static void draw_figure(kso_canvas_t *c, uint32_t now_ms, bool dropout) {
 
     for (int row = 0; row < FIGURE_H; row += 2) {
         uint32_t h = holo_hash((uint32_t)row, tick);
-        if ((h & 7u) == 0u) continue;       /* random scanline dropout */
+        /* Bayer density: rows fade via dither threshold, not binary skip. */
+        int opacity = 16 - (int)((h & 7u) * 2u);  /* 2..16 density per row */
         int tear = 0;
         if (((h >> 8) & 7u) == 0u) {
             tear = (int)((h >> 16) & 3u) - 2; /* -2..1 pixel horizontal tear */
         }
-        kso_blit_mask(c, 20 + sway + tear, 25 + bob + row,
-                      FIGURE_W, 1, FIGURE_MASK[row], true);
+        int bx = 20 + sway + tear;
+        int by = 25 + bob + row;
+        for (int col = 0; col < FIGURE_W; col++) {
+            if ((FIGURE_MASK[row][col >> 3] & (uint8_t)(0x80u >> (col & 7))) == 0u)
+                continue;
+            if (dither_px(bx + col, by, opacity)) kso_px(c, bx + col, by, true);
+        }
     }
 }
 
@@ -220,10 +258,37 @@ static void draw_droid_hologram(kso_canvas_t *c, const kso_state_t *s,
     uint32_t phase = s->now_ms / 160u;
     int bob = kso_sin32(s->now_ms / 280u) * 2 / 127;
     int cy = 26 + bob;
-    int radius = surge ? 10 : 8;
+
+    /* Anticipation + follow-through on the surge ring radius.
+     * 0-100ms: contract 1px (inhale). 100-300ms: expand with ease-out.
+     * 300-400ms: outer ring lingers with Bayer fade (follow-through). */
+    uint32_t age = s->last_press_ms != 0u
+        ? s->now_ms - s->last_press_ms : UINT32_MAX;
+    int radius = 8;
+    int outer_opacity = 0;
+    if (surge || age < SURGE_MS + SURGE_FOLLOW_MS) {
+        if (age < SURGE_ANTIC_MS) {
+            radius = 7;  /* anticipation: contract */
+        } else if (age < SURGE_MS + SURGE_ANTIC_MS) {
+            int p = (int)((age - SURGE_ANTIC_MS) * 256u / SURGE_MS);
+            radius = 7 + (ease_out(p) * 5) / 256;  /* expand 7->12 eased */
+        } else {
+            radius = 8;
+            outer_opacity = 16 - (int)((age - SURGE_MS - SURGE_ANTIC_MS)
+                                       * 16u / SURGE_FOLLOW_MS);
+        }
+    }
 
     holo_ring(c, 32, cy, radius, phase, surge);
-    if (surge) holo_ring(c, 32, cy, radius + 3, phase + 3u, true);
+    /* Follow-through: outer ring Bayer-fades 100ms after the surge peaks. */
+    if (outer_opacity > 0) {
+        int orad = radius + 3;
+        for (int a = 0; a < 32; a++) {
+            int x = 32 + kso_sin32((uint32_t)a + phase + 3u) * orad / 127;
+            int y = cy - kso_sin32((uint32_t)a + phase + 3u + 8u) * orad / 127;
+            if (dither_px(x, y, outer_opacity)) kso_px(c, x, y, true);
+        }
+    }
 
     /* Two widening beam edges connect the projection to the dome. */
     for (int y = cy + radius; y < 44; y += 2) {

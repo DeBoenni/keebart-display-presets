@@ -11,7 +11,10 @@
  * settle) and its motes reveal staggered 40 ms apart, the player pops back
  * in with ease-out-back overshoot out of the arrival poof, and the blossom
  * head lags the stalk sway by 100 ms (follow-through). The cooldown ring
- * stays linear — it is a progress indicator (restraint).
+ * stays linear — it is a progress indicator (restraint). The poof ring and
+ * its motes fade out through the 4x4 Bayer matrix (kmo_dither_px,
+ * kmo_fade_out_level) over their final 200 ms instead of vanishing in one
+ * frame.
  */
 #include "oled_canvas.h"
 #include "kso_motion.h"
@@ -56,9 +59,18 @@ static void ch_player(kso_canvas_t *c, int px, int gy, uint32_t now) {
 static void ch_poof(kso_canvas_t *c, int cx, int cy, uint32_t age, uint32_t dur) {
     if (age > dur) return;
     int r = 1 + kmo_ease_out(age, dur) * 24 / 1000;
+    /* Bayer-dithered fade-out over the final 200 ms of the poof (was a
+       one-frame binary vanish). */
+    int lvl = age > dur - 200u ? kmo_fade_out_level(age - (dur - 200u), 200u) : 16;
     if (r > 3) {
-        kso_fill_circle(c, cx, cy, r, true);
-        kso_fill_circle(c, cx, cy, r - 2, false);
+        for (int dy = -r; dy <= r; dy++) {
+            for (int dx = -r; dx <= r; dx++) {
+                int d2 = dx * dx + dy * dy;
+                if (d2 <= r * r && d2 > (r - 2) * (r - 2)) {
+                    kmo_dither_px(c, cx + dx, cy + dy, lvl);
+                }
+            }
+        }
     }
     int drift = kmo_ease_out(age, dur) * 6 / 1000;
     for (int i = 0; i < 14; i++) {
@@ -66,8 +78,8 @@ static void ch_poof(kso_canvas_t *c, int cx, int cy, uint32_t age, uint32_t dur)
         uint32_t a = age / 50u * 2u + (uint32_t)i * 9u + (ch_hash((uint32_t)i) & 7u);
         int x = cx + kso_sin32(a) * r / 127;
         int y = cy + kso_sin32(a + 8u) * r / 127 - drift;
-        kso_px(c, x, y, true);
-        if ((i & 1) == 0) kso_px(c, x + 1, y, true);
+        kmo_dither_px(c, x, y, lvl);
+        if ((i & 1) == 0) kmo_dither_px(c, x + 1, y, lvl);
     }
 }
 

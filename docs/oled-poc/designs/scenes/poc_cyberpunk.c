@@ -13,8 +13,78 @@
  *        a four-rotor delivery drone bobbing on sin32, a steaming bowl,
  *        and a typing-driven sign chase. Last key and modifier pips report
  *        the live state.
+ *
+ * Motion: easing family is decelerate-first (ease_out) for the drone's rise,
+ * accelerate (ease_in) for dissolves, symmetric (ease_in_out) for the
+ * drone's descent; continuous loops (rain, train, chase, marquee) keep
+ * linear motion by design, quantized to 100 ms frames.
+ * HERO right = the delivery drone: a 2000 ms hover cycle with 100 ms
+ *              anticipation dips before each move, an ease-out rise, a hold,
+ *              and an ease-in-out descent.
+ * HERO left  = the neon signs: each glyph's brightness rides a sine wave
+ *              staggered exactly one frame (100 ms) per glyph, rendered
+ *              through 4x4 Bayer density (solid -> dithered -> hollow tube).
+ * SUPPORT    = rain (2-4 px per 100 ms frame, Bayer dissolve at the street),
+ *              chase dots, bowl steam, rotor alternation.
+ * TEXTURE    = building windows, street shimmer (200 ms sine gate).
+ * All beat durations are multiples of 100 ms; the drone hover is the one
+ * wow moment, everything else stays subliminal.
  */
 #include "oled_canvas.h"
+
+/* --- Motion toolkit (docs/oled-poc/MOTION_SPEC.md) --------------------- */
+/* 4x4 Bayer threshold matrix: pixel (x,y) is lit at opacity `level` (0..16)
+   when BAYER4[(y&3)*4 + (x&3)] < level. Simulated opacity on 1-bit. */
+static const uint8_t BAYER4[16] = {
+     0,  8,  2, 10,
+    12,  4, 14,  6,
+     3, 11,  1,  9,
+    15,  7, 13,  5
+};
+
+/* Easing on the 32-step sine table; t in [0,256] maps to [0,256]. */
+static int ease_out(int t) {          /* decelerate into rest: enters, rises */
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    return (kso_sin32((uint32_t)(t / 32)) * 256) / 127;
+}
+
+static int ease_in(int t) {           /* accelerate away: exits, dissolves */
+    return 256 - ease_out(256 - t);
+}
+
+static int ease_in_out(int t) {       /* symmetric slow ends: repositions */
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    return 128 - (kso_sin32((uint32_t)(t / 16) + 8u) * 128) / 127;
+}
+
+/* Ordered-dither gate: is pixel (x,y) lit at opacity level 0..16? */
+static bool dither_px(int x, int y, int level) {
+    if (level <= 0) return false;
+    if (level >= 16) return true;
+    return BAYER4[((y & 3) << 2) + (x & 3)] < (uint8_t)level;
+}
+
+/* Eased hover waypoint: 2000 ms cycle with 100 ms anticipation dips before
+   each move and holds between (all beats on 100 ms frames). Returns the y
+   offset from the rest position (negative = up), `amp` px above rest. */
+static int hover_offset(uint32_t t, int amp) {
+    uint32_t cyc = t % 2000u;
+    if (cyc < 100u) return 0;                            /* hold at rest */
+    if (cyc < 200u) return 1;                            /* anticipation dip */
+    if (cyc < 600u) {                                    /* rise, ease-out */
+        int p = ease_out((int)((cyc - 200u) * 256u / 400u));
+        return 1 - (p * (amp + 1)) / 256;                /* 1 -> -amp */
+    }
+    if (cyc < 1000u) return -amp;                        /* hold high */
+    if (cyc < 1100u) return -amp + 1;                    /* anticipation dip */
+    if (cyc < 1500u) {                                   /* descend, ease-in-out */
+        int p = ease_in_out((int)((cyc - 1100u) * 256u / 400u));
+        return (-amp + 1) + (p * (amp - 1)) / 256;       /* -amp+1 -> 0 */
+    }
+    return 0;                                            /* hold at rest */
+}
 
 /* Deterministic integer hash for windows, rain and street reflections. */
 static uint32_t cyber_hash(uint32_t n) {
@@ -33,18 +103,21 @@ static int cyber_energy(const kso_state_t *s) {
     return energy;
 }
 
-/* A recent press and higher WPM make the chase clock run faster. */
+/* A recent press and higher WPM make the chase clock run faster. Quantized
+   to 100 ms frames: 400 ms per step at rest, 100 ms at full typing speed. */
 static uint32_t cyber_chase_phase(const kso_state_t *s) {
     uint32_t wpm = s->wpm > 120u ? 120u : (uint32_t)s->wpm;
-    uint32_t pace = 260u - wpm;
-    if (s->now_ms - s->last_press_ms < 1200u) pace -= 80u;
-    if (pace < 70u) pace = 70u;
+    uint32_t pace = 400u - (wpm / 40u) * 100u;
+    if (s->now_ms - s->last_press_ms < 1200u) pace -= 100u;
+    if (pace < 100u) pace = 100u;
     return s->now_ms / pace;
 }
 
-static uint32_t cyber_sign_phase(const kso_state_t *s) {
-    uint32_t pace = 520u - (uint32_t)cyber_energy(s) * 25u;
-    return s->now_ms / pace;
+/* Sign wave clock quantized to 100 ms frames (600 ms calm -> 100 ms hot). */
+static uint32_t cyber_sign_pace(const kso_state_t *s) {
+    int energy = cyber_energy(s);
+    if (energy > 5) energy = 5;
+    return 600u - (uint32_t)energy * 100u;
 }
 
 /* Unsigned decimal, no padding; the largest buffer is only eleven bytes. */
@@ -71,35 +144,49 @@ static bool cyber_glyph_bit(char ch, int col, int row) {
     return (KSO_FONT_5X7[u - 32u][col] & (uint8_t)(1u << row)) != 0u;
 }
 
-/* Filled phases use the SDK glyph; hollow phases retain only its edge bits. */
-static void cyber_neon_glyph(kso_canvas_t *c, int x, int y, char ch, bool filled) {
-    if (filled) {
+/* Neon glyph at Bayer density 0..16: solid at 16, edge-only (hollow tube)
+   at 5 or below, ordered-dithered in between so the sign can breathe. */
+static void cyber_neon_glyph(kso_canvas_t *c, int x, int y, char ch, int density) {
+    if (density >= 16) {
         kso_draw_char(c, x, y, ch, true);
+        return;
+    }
+    if (density <= 5) {
+        for (int col = 0; col < 5; col++) {
+            for (int row = 0; row < 7; row++) {
+                if (!cyber_glyph_bit(ch, col, row)) continue;
+                if (!cyber_glyph_bit(ch, col - 1, row) ||
+                    !cyber_glyph_bit(ch, col + 1, row) ||
+                    !cyber_glyph_bit(ch, col, row - 1) ||
+                    !cyber_glyph_bit(ch, col, row + 1)) {
+                    kso_px(c, x + col, y + row, true);
+                }
+            }
+        }
         return;
     }
     for (int col = 0; col < 5; col++) {
         for (int row = 0; row < 7; row++) {
-            if (!cyber_glyph_bit(ch, col, row)) continue;
-            if (!cyber_glyph_bit(ch, col - 1, row) ||
-                !cyber_glyph_bit(ch, col + 1, row) ||
-                !cyber_glyph_bit(ch, col, row - 1) ||
-                !cyber_glyph_bit(ch, col, row + 1)) {
+            if (cyber_glyph_bit(ch, col, row) && dither_px(x + col, y + row, density))
                 kso_px(c, x + col, y + row, true);
-            }
         }
     }
 }
 
-/* A dark sign plate keeps alternating hollow and filled glyphs legible. */
+/* A dark sign plate keeps the glyphs legible. Each glyph's brightness rides
+   a sine wave that lags the previous glyph by exactly one frame (100 ms),
+   so the sign reads as a traveling neon surge rather than a flat blink.
+   Signs after the first are staggered a further 100 ms via now_ms offsets. */
 static void cyber_neon_sign(kso_canvas_t *c, int x, int y, const char *text,
-                            int count, uint32_t phase) {
+                            int count, uint32_t now_ms, uint32_t pace) {
     if (count <= 0) return;
     int w = count * 6 + 3;
     kso_fill_rect(c, x - 2, y - 2, w, 11, false);
     kso_rect(c, x - 2, y - 2, w, 11, true);
     for (int i = 0; i < count; i++) {
-        bool filled = ((phase + (uint32_t)i) & 1u) != 0u;
-        cyber_neon_glyph(c, x + i * 6, y, text[i], filled);
+        uint32_t local = now_ms - (uint32_t)i * 100u;   /* 1-frame stagger */
+        int density = 8 + (kso_sin32(local / pace) * 8) / 127;
+        cyber_neon_glyph(c, x + i * 6, y, text[i], density);
     }
 }
 
@@ -129,24 +216,36 @@ static void cyber_building(kso_canvas_t *c, int x, int top, int w, int bottom,
     }
 }
 
-/* Short diagonal drops use hashed x, phase, speed and length. */
+/* Short diagonal drops use hashed x, phase, speed and length. Speed is
+   quantized to whole pixels per 100 ms frame (2-4 px/frame); drops near the
+   street dissolve through a Bayer fade with an ease-in density falloff. */
 static void cyber_rain(kso_canvas_t *c, uint32_t now_ms, uint32_t seed,
                        int count, int top, int bottom) {
     int span = bottom - top + 12;
     for (int i = 0; i < count; i++) {
         uint32_t h = cyber_hash(seed + (uint32_t)i * 17u);
         int x = (int)(h % 72u) - 4;
-        uint32_t speed = 22u + ((h >> 8) % 24u);
+        uint32_t speed = 2u + ((h >> 8) % 3u);          /* px per 100 ms frame */
         uint32_t offset = (h >> 16) % (uint32_t)span;
-        int y = top - 6 + (int)((now_ms / speed + offset) % (uint32_t)span);
+        int y = top - 6 + (int)(((now_ms / 100u + offset) * speed) % (uint32_t)span);
         int len = 3 + (int)((h >> 24) & 3u);
-        kso_line(c, x, y, x - 2, y + len, true);
+        int density = 16;
+        if (y > bottom - 8) {                           /* dissolve at street */
+            int p = (y - (bottom - 8)) * 256 / 8;
+            density = 16 - (ease_in(p) * 16) / 256;
+        }
+        for (int k = 0; k <= len; k++) {
+            int px = x - (k * 2) / len;
+            if (dither_px(px, y + k, density)) kso_px(c, px, y + k, true);
+        }
     }
 }
 
-/* The train is a clipped rect with a dark window band and two wheel dots. */
+/* The train is a clipped rect with a dark window band and two wheel dots.
+   A continuous loop, so it keeps linear motion (spec: linear is reserved
+   for continuous loops), quantized to 100 ms frames. */
 static void cyber_train(kso_canvas_t *c, uint32_t now_ms) {
-    int x = -16 + (int)((now_ms / 55u + 7u) % 92u);
+    int x = -16 + (int)((now_ms / 100u + 7u) % 92u);
     kso_hline(c, x + 1, 23, 13, true);
     kso_fill_rect(c, x, 24, 15, 6, true);
     kso_fill_rect(c, x + 2, 26, 11, 2, false);
@@ -180,12 +279,13 @@ static void cyber_mod_pips(kso_canvas_t *c, int x, int y, uint8_t mods) {
     }
 }
 
-/* Four armed rotor dots, a small body and a hanging delivery package. */
+/* Four armed rotor dots, a small body and a hanging delivery package.
+   The body rides the eased hover cycle (anticipation dip, ease-out rise,
+   hold, ease-in-out descent); the rotor clock is quantized to 100 ms. */
 static void cyber_drone(kso_canvas_t *c, const kso_state_t *s, int energy) {
-    uint32_t bob_pace = 240u - (uint32_t)energy * 12u;
-    uint32_t rotor_pace = 160u - (uint32_t)energy * 8u;
+    uint32_t rotor_pace = 200u - (uint32_t)(energy > 1 ? 1 : energy) * 100u;
     int cx = 32 + (kso_sin32(s->now_ms / 900u + 4u) * 6) / 127;
-    int cy = 19 + (kso_sin32(s->now_ms / bob_pace) * 4) / 127;
+    int cy = 19 + hover_offset(s->now_ms, 4);
 
     for (int i = 0; i < 4; i++) {
         int side = (i & 1) ? 1 : -1;
@@ -214,7 +314,8 @@ static void cyber_drone(kso_canvas_t *c, const kso_state_t *s, int energy) {
 
 /* A cup outline, wavy noodles and three rising sine-wobbled steam wisps. */
 static void cyber_bowl(kso_canvas_t *c, uint32_t now_ms, int energy) {
-    uint32_t steam_pace = 260u - (uint32_t)energy * 12u;
+    /* Steam clock quantized to 100 ms frames (400 ms calm -> 100 ms hot). */
+    uint32_t steam_pace = 400u - (uint32_t)(energy > 3 ? 3 : energy) * 100u;
     uint32_t steam = now_ms / steam_pace;
     for (int i = 0; i < 3; i++) {
         uint32_t rise = (steam + (uint32_t)i * 2u) % 4u;
@@ -228,7 +329,7 @@ static void cyber_bowl(kso_canvas_t *c, uint32_t now_ms, int energy) {
     }
     for (int i = 0; i < 7; i++) {
         int x = 20 + i * 4;
-        int y = 84 + (kso_sin32(now_ms / 240u + (uint32_t)i * 3u) * 2) / 127;
+        int y = 84 + (kso_sin32(now_ms / 200u + (uint32_t)i * 3u) * 2) / 127;
         kso_px(c, x, y, true);
     }
 
@@ -246,7 +347,7 @@ static void cyber_bowl(kso_canvas_t *c, uint32_t now_ms, int energy) {
 
 static void render_left(kso_canvas_t *c, const kso_state_t *s) {
     int energy = cyber_energy(s);
-    uint32_t sign_phase = cyber_sign_phase(s);
+    uint32_t sign_pace = cyber_sign_pace(s);
 
     /* Rear outlines first, then overlapping solid foreground silhouettes. */
     cyber_building(c, -6, 44, 22, 110, 11u, false);
@@ -268,9 +369,11 @@ static void render_left(kso_canvas_t *c, const kso_state_t *s) {
     }
     cyber_train(c, s->now_ms);
 
-    cyber_neon_sign(c, 22, 65, "OPEN", 4, sign_phase);
-    cyber_neon_sign(c, 3, 82, "24H", 3, sign_phase + 1u);
-    cyber_neon_sign(c, 43, 88, "BAR", 3, sign_phase + 2u);
+    /* Neon signs: glyphs staggered one frame (100 ms) apart inside each
+       sign, and the signs themselves staggered 100 ms from each other. */
+    cyber_neon_sign(c, 22, 65, "OPEN", 4, s->now_ms, sign_pace);
+    cyber_neon_sign(c, 3, 82, "24H", 3, s->now_ms + 100u, sign_pace);
+    cyber_neon_sign(c, 43, 88, "BAR", 3, s->now_ms + 200u, sign_pace);
     cyber_chase(c, 2, 104, 12, cyber_chase_phase(s), s->mods);
 
     /* Wet street reflections shimmer on a sine phase. */
@@ -280,7 +383,7 @@ static void render_left(kso_canvas_t *c, const kso_state_t *s) {
         int x = (int)(h % 61u);
         int y = 114 + (int)((h >> 8) % 3u);
         int w = 2 + (int)((h >> 16) % 5u);
-        if (kso_sin32(s->now_ms / 180u + (uint32_t)i * 5u) >= -64) {
+        if (kso_sin32(s->now_ms / 200u + (uint32_t)i * 5u) >= -64) {
             kso_hline(c, x, y, w, true);
         }
     }

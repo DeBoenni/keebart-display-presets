@@ -12,7 +12,9 @@
  * (anticipation), then bursts them outward on an ease-out curve with an eased
  * flash ring; the enchant line popup is staggered one frame behind the burst
  * and slides up with ease-out; the XP bar eases to its new fill over 200 ms
- * after each press.
+ * after each press. The flash ring dissolves through the 4x4 Bayer matrix
+ * (kmo_dither_px / kmo_fade_out_level) over its final 400 ms and the orbiting
+ * sparkles twinkle by Bayer density instead of hard on/off blinks.
  */
 #include "oled_canvas.h"
 #include "kso_motion.h"
@@ -97,14 +99,18 @@ static void en_render_left(kso_canvas_t *c, const kso_state_t *s) {
         kso_draw_char(c, x - 2, y - 3, g, true);
     }
 
-    /* burst flash ring around the book, expanding with ease-out */
+    /* burst flash ring around the book, expanding with ease-out; the ring
+     * dissolves through the Bayer matrix over its final 400 ms */
     if (dt < EN_BURST_MS) {
         int r = 6 + kmo_ease_out(dt, EN_BURST_MS) * 26 / 1000;
+        int lvl = dt > EN_BURST_MS - 400u
+            ? kmo_fade_out_level(dt - (EN_BURST_MS - 400u), 400u)
+            : 16;
         for (uint32_t k = 0; k < 16u; k++) {
             int x = 32 + kso_sin32(k * 2u) * r / 127;
             int y = by + 4 + kso_sin32(k * 2u + 8u) * r / 127;
-            kso_px(c, x, y, true);
-            kso_px(c, x + 1, y, true);
+            kmo_dither_px(c, x, y, lvl);
+            kmo_dither_px(c, x + 1, y, lvl);
         }
     }
 
@@ -146,13 +152,15 @@ static void en_render_right(kso_canvas_t *c, const kso_state_t *s) {
     }
     if (fill > 0) kso_fill_rect(c, 9, 91, fill, 6, true);
 
-    /* orbiting sparkles */
+    /* orbiting sparkles, twinkling by Bayer density (was hard on/off) */
     for (uint32_t i = 0; i < 4u; i++) {
         uint32_t ph = (now / 160u + i * 8u) & 31u;
         int x = 32 + kso_sin32(ph) * 28 / 127;
         int y = 112 + kso_sin32(ph + 8u) * 10 / 127;
-        kso_px(c, x, y, true);
-        kso_px(c, x + 1, y, true);
+        uint32_t tw = (now / 100u + i * 5u) % 32u;
+        int lvl = tw < 16u ? 16 - (int)tw : (int)tw - 16;
+        kmo_dither_px(c, x, y, lvl);
+        kmo_dither_px(c, x + 1, y, lvl);
     }
 }
 

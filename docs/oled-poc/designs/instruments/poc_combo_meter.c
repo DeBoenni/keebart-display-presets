@@ -13,8 +13,37 @@
  *        charge passes, a spark riding the empty part, BURST/IDLE caption.
  * Right: combo at 3x, session best, horizontal decay bar, WPM at 2x with its
  *        run gauge, eight burst pips, session keys.
+ *
+ * Motion: easing family = ease-out for the charge tube (300 ms into each new
+ *         level); continuous loops stay linear per spec. HERO = charge tube;
+ *         SUPPORT = decay bar (Bayer-dithered leading edge) and burst pips
+ *         (staggered 100 ms, cap 500 ms, next pip breathing via dither);
+ *         TEXTURE = spark (sine glide). Anticipation: a fresh press dips the
+ *         charge 1 px for 100 ms before it rises. All durations are multiples
+ *         of 100 ms.
  */
 #include "oled_canvas.h"
+
+/* --- Motion language (docs/oled-poc/MOTION_SPEC.md) -----------------------
+ * Ease-out drives the charge tube; fades use 4x4 Bayer ordered dithering.
+ * All durations are multiples of 100 ms.
+ */
+static int ease_out(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    return (kso_sin32((uint32_t)((t * 8) / 256)) * 256) / 127;
+}
+
+static const uint8_t BAYER4[16] = {
+     0,  8,  2, 10,
+    12,  4, 14,  6,
+     3, 11,  1,  9,
+    15,  7, 13,  5
+};
+
+static bool dither_on(int x, int y, int opacity) {
+    return BAYER4[(y & 3) * 4 + (x & 3)] < opacity;
+}
 
 #define CHARGE_MAX    64
 #define CHARGE_FLOOR  8      /* charge of a fresh run, so the tube is never dead */
@@ -72,6 +101,34 @@ static void best_track(const kso_state_t *s, int combo) {
     }
 }
 
+static int charge_disp;      /* eased tube fill, px */
+static int charge_from;
+static int charge_target;
+static uint32_t charge_start;
+static bool charge_primed;
+
+/* Charge tube easing: 300 ms ease-out into each new level, so the column
+ * rises with weight instead of jumping when the decay curve moves. */
+static int charge_eased(const kso_state_t *s, int target) {
+    if (!charge_primed) {
+        charge_primed = true;
+        charge_disp = target;
+        charge_from = target;
+        charge_target = target;
+        charge_start = s->now_ms;
+    }
+    if (target != charge_target) {
+        charge_from = charge_disp;
+        charge_target = target;
+        charge_start = s->now_ms;
+    }
+    uint32_t el = s->now_ms - charge_start;
+    if (el >= 300u) charge_disp = charge_target;
+    else charge_disp = charge_from + (charge_target - charge_from) *
+                       ease_out((int)(el * 256u / 300u)) / 256;
+    return charge_disp;
+}
+
 /* Up to four digits of v, scaled by `scale` and centred on cx. */
 static void draw_num(kso_canvas_t *c, int cx, int y, int v, int scale) {
     char rev[4];
@@ -100,7 +157,11 @@ static void draw_num(kso_canvas_t *c, int cx, int y, int v, int scale) {
 static void render_left(kso_canvas_t *c, const kso_state_t *s) {
     uint32_t t = s->now_ms;
     int burst = silence_ms(s) < BURST_MS;
-    int fh = base_charge(s) * decay_percent(s) / 100 * (TUBE_H - 4) / CHARGE_MAX;
+    int target = base_charge(s) * decay_percent(s) / 100 * (TUBE_H - 4) / CHARGE_MAX;
+    int fh = charge_eased(s, target);
+    /* Anticipation: a fresh press dips the charge 1 px for 100 ms before it
+     * rises to the new level. */
+    if (silence_ms(s) < 100u && fh > 1) fh -= 1;
     int fill_top = TUBE_Y + TUBE_H - 2 - fh;
 
     kso_draw_text_centered(c, 32, 2, "CHARGE", true);
@@ -116,8 +177,9 @@ static void render_left(kso_canvas_t *c, const kso_state_t *s) {
         kso_hline(c, TUBE_X + TUBE_W + 1, ty, passed ? 3 : 1, true);
     }
 
-    /* spark riding the empty part above the fill */
-    int spark = TUBE_Y + 2 + (int)((t / 45u) & 15u);
+    /* spark riding the empty part above the fill: sine glide, eased at the
+     * ends, instead of a linear sawtooth */
+    int spark = TUBE_Y + 2 + (kso_sin32(t / 60u) + 127) * 14 / 254;
     if (spark >= fill_top) spark = fill_top - 2;
     if (spark < TUBE_Y + 2) spark = TUBE_Y + 2;
     kso_hline(c, TUBE_X + 9, spark, 10, true);
@@ -126,7 +188,7 @@ static void render_left(kso_canvas_t *c, const kso_state_t *s) {
 
     /* floor plate, then the caption: BURST while keys keep landing */
     kso_hline(c, TUBE_X, TUBE_Y + TUBE_H + 3, TUBE_W, true);
-    if (burst && ((t / 120u) & 1u) == 0u) {
+    if (burst && ((t / 100u) & 1u) == 0u) {
         kso_hline(c, TUBE_X + 4, TUBE_Y + TUBE_H + 6, TUBE_W - 8, true);
     }
     if (burst) kso_fill_round_rect(c, 8, 114, 48, 12, 4, true);
@@ -152,22 +214,44 @@ static void render_right(kso_canvas_t *c, const kso_state_t *s) {
     kso_draw_text(c, 2, 35, "BEST", true);
     if (g_best == 0u) kso_draw_text(c, 38, 35, "--", true);
     else draw_num(c, 40, 35, (int)g_best, 1);
-    if (fresh && ((t / 160u) & 1u)) kso_fill_rect(c, 54, 34, 7, 9, true);
+    if (fresh && ((t / 200u) & 1u)) kso_fill_rect(c, 54, 34, 7, 9, true);
 
     /* decay bar: the burst fades out over DECAY_MS of silence */
     kso_draw_text(c, 2, 47, "DECAY", true);
     draw_num(c, 52, 47, decay, 1);
     kso_rect(c, 2, 57, 60, 9, true);
     int bw = decay * 56 / 100;
-    if (bw > 0) kso_fill_rect(c, 4, 59, bw, 5, true);
+    if (bw > 0) {
+        /* solid core plus a Bayer-dithered leading edge, so the bar melts
+         * instead of ending on a hard column */
+        int solid = bw > 2 ? bw - 2 : bw;
+        kso_fill_rect(c, 4, 59, solid, 5, true);
+        for (int j = 0; j < 5; j++) {
+            for (int i = solid; i < bw && i < 56; i++) {
+                if (dither_on(4 + i, 59 + j, 16 - (i - solid) * 8)) {
+                    kso_px(c, 4 + i, 59 + j, true);
+                }
+            }
+        }
+    }
 
-    /* eight burst pips: lit by energy, the next one blinks on the beat */
+    /* eight burst pips: lit by energy, staggered 100 ms per pip (cap 500 ms);
+     * the next pip breathes via Bayer dither instead of a hard blink */
+    uint32_t quiet = silence_ms(s);
     for (int i = 0; i < 8; i++) {
         int x = 1 + i * 8;
-        int lit = i < energy;
-        if (i == energy && energy > 0 && ((t / 140u) & 1u)) lit = 1;
+        uint32_t delay = (uint32_t)(i < 5 ? i : 5) * 100u;
+        int lit = i < energy && quiet >= delay;
         if (lit) kso_fill_rect(c, x, 70, 6, 6, true);
         else kso_rect(c, x, 70, 6, 6, true);
+        if (i == energy && energy > 0 && quiet >= delay) {
+            int op = 8 + (kso_sin32(t / 100u) + 127) * 8 / 254;
+            for (int j = 0; j < 6; j++) {
+                for (int k = 0; k < 6; k++) {
+                    if (dither_on(x + k, 70 + j, op)) kso_px(c, x + k, 70 + j, true);
+                }
+            }
+        }
     }
 
     kso_draw_text(c, 2, 82, "WPM", true);

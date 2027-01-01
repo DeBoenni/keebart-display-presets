@@ -8,6 +8,16 @@
  * each press adds 25%, and a press received at full charge vents the coil.
  * The firmware's rolling WPM plus recent activity drives the overheat warning.
  *
+ * Motion: ease-out on the detent ramp, discharge bloom and shock front;
+ * ease-in on the vent fade and cooling-drip fall (gravity); Bayer dither
+ * for all fades. HERO: the charge/vent cycle — each left press ramps the
+ * newest 25% detent in over 300 ms (a counter with weight), and a full-
+ * charge press vents in an eased bloom + shock front. Anticipation: the
+ * core dips 1 px on the press frame before swelling. SUPPORT: cooling
+ * drips stagger 100 ms apart (500 ms cap) and outlive the flash (follow-
+ * through). TEXTURE: corona dither and idle coolant bob (continuous loops).
+ * Beat durations are multiples of 100 ms.
+ *
  * Left:  an original emitter close-up with a central circle and four
  *        concentric coil rings filling from inside out. Hashed corona dither
  *        thickens with charge; a full-charge press makes a flash and an
@@ -21,12 +31,51 @@
 
 #define PLASMA_CHARGE_DETENTS 5u
 #define PLASMA_DISCHARGE_MS   1200u
-#define PLASMA_FLASH_MS       180u
+#define PLASMA_FLASH_MS       200u
 #define PLASMA_OVERHEAT_WPM   80u
 #define PLASMA_OVERHEAT_MS    4000u
 #define PLASMA_CX             32
 #define PLASMA_CY             59
 #define PLASMA_COIL_COUNT     4
+
+/* --- Motion language (docs/oled-poc/MOTION_SPEC.md) --------------------
+ * Easing helpers on the integer sine, 4x4 Bayer dither for 1-bit fades.
+ * All beat durations are multiples of 100 ms (one frame at 10 fps).
+ * -------------------------------------------------------------------- */
+
+/* 4x4 Bayer matrix: simulated opacity 0..16 on a 1-bit panel. */
+static const uint8_t BAYER4[16] = {
+     0,  8,  2, 10,
+    12,  4, 14,  6,
+     3, 11,  1,  9,
+    15,  7, 13,  5
+};
+
+/* True when pixel (x, y) lights at the given dither opacity (0..16). */
+static bool bayer_lit(int x, int y, int opacity) {
+    if (opacity <= 0) return false;
+    if (opacity >= 16) return true;
+    return BAYER4[(y & 3) * 4 + (x & 3)] < opacity;
+}
+
+/* Ease-out (decelerate into rest): t in [0, 256] -> [0, 256]. */
+static int ease_out(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    int phase = (t * 8) / 256;  /* first quarter of the sine table */
+    return (kso_sin32((uint32_t)phase) * 256) / 127;
+}
+
+/* Ease-in (accelerate away): for exits, fade-outs and gravity falls. */
+static int ease_in(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    return 256 - ease_out(256 - t);
+}
+
+/* Edge latch for the animated detent (8 bytes, same pattern as drop-pod). */
+static uint32_t plasma_last_left;
+static uint32_t plasma_edge_ms;
 
 static const int8_t PLASMA_COIL_R[PLASMA_COIL_COUNT] = {10, 16, 22, 28};
 
@@ -64,6 +113,26 @@ static uint32_t plasma_press_age(const kso_state_t *s) {
 /* 0, 25, 50, 75, 100; the wrap to zero is the just-fired detent. */
 static uint32_t plasma_charge(const kso_state_t *s) {
     return (s->left_presses % PLASMA_CHARGE_DETENTS) * 25u;
+}
+
+/* Animated charge: on a left-press edge the newest detent ramps in over
+ * 300 ms on an ease-out curve instead of snapping (a counter with weight);
+ * the wrap to zero drains from FULL on the same curve. */
+static uint32_t plasma_shown_charge(const kso_state_t *s) {
+    uint32_t charge = plasma_charge(s);
+    uint32_t age;
+    int p;
+    if (s->left_presses != plasma_last_left) {
+        plasma_last_left = s->left_presses;
+        plasma_edge_ms = s->now_ms;
+    }
+    age = s->now_ms - plasma_edge_ms;
+    if (age >= 300u) return charge;
+    p = ease_out((int)(age * 256u / 300u));
+    if (charge == 0u) {
+        return s->left_presses == 0u ? 0u : 100u - 100u * (uint32_t)p / 256u;
+    }
+    return (charge - 25u) + 25u * (uint32_t)p / 256u;
 }
 
 static bool plasma_discharging(const kso_state_t *s, uint32_t press_age) {
@@ -179,6 +248,10 @@ static void plasma_corona(kso_canvas_t *c, const kso_state_t *s,
 static void plasma_core(kso_canvas_t *c, const kso_state_t *s, uint32_t charge) {
     int pulse = kso_sin32(s->now_ms / 160u) > 110 ? 1 : 0;
     int r = 2 + (int)(charge * 3u / 100u) + pulse;
+    /* Anticipation: the core dips 1 px on the press frame before swelling
+     * into the new detent. */
+    if (s->left_presses != 0u && s->now_ms - plasma_edge_ms < 100u) r -= 1;
+    if (r < 1) r = 1;
     plasma_ring(c, PLASMA_CX, PLASMA_CY, 7, true);
     kso_fill_circle(c, PLASMA_CX, PLASMA_CY, r, true);
     kso_blit_mask(c, PLASMA_CX - 3, PLASMA_CY - 3, 7, 7,
@@ -191,8 +264,13 @@ static void plasma_discharge(kso_canvas_t *c, uint32_t age, uint32_t seed) {
     if (age >= PLASMA_DISCHARGE_MS) return;
 
     if (age < PLASMA_FLASH_MS) {
-        int core_r = 5 + (int)(age / 45u);
-        int outer = 25 + (int)(age / 12u);
+        int core_r = 5 + (int)(age / 50u);
+        /* Ease-out bloom: the star expands fast, then decelerates. */
+        int outer = 25 + ease_out((int)(age * 256u / PLASMA_FLASH_MS)) * 15 / 256;
+        int opacity = 16;
+        if (age >= 100u) {
+            opacity = 16 - ease_in((int)((age - 100u) * 256u / 100u)) * 16 / 256;
+        }
         kso_fill_circle(c, PLASMA_CX, PLASMA_CY, core_r, true);
         kso_fill_circle(c, PLASMA_CX, PLASMA_CY, 2, false);
         for (uint32_t i = 0u; i < 16u; i++) {
@@ -200,22 +278,23 @@ static void plasma_discharge(kso_canvas_t *c, uint32_t age, uint32_t seed) {
             int x0, y0, x1, y1;
             plasma_radial_point(PLASMA_CX, PLASMA_CY, 7, a, &x0, &y0);
             plasma_radial_point(PLASMA_CX, PLASMA_CY, outer, a, &x1, &y1);
-            kso_line(c, x0, y0, x1, y1, true);
+            if (bayer_lit(x1, y1, opacity)) kso_line(c, x0, y0, x1, y1, true);
         }
         plasma_ring(c, PLASMA_CX, PLASMA_CY, outer - 3, true);
     }
 
-    if (age >= 60u) {
-        int r = 9 + (int)(age * 34u / PLASMA_DISCHARGE_MS);
-        uint32_t fade = age * 255u / PLASMA_DISCHARGE_MS;
-        uint32_t shimmer = age / 80u;
+    if (age >= 100u) {
+        /* Ease-out shock front with a Bayer fade across the full vent. */
+        int r = 9 + ease_out((int)(age * 256u / PLASMA_DISCHARGE_MS)) * 34 / 256;
+        int opacity = 16 - ease_in((int)(age * 256u / PLASMA_DISCHARGE_MS)) * 16 / 256;
+        uint32_t shimmer = age / 100u;
         for (uint32_t i = 0u; i < 32u; i++) {
             uint32_t h = plasma_hash(i * 19u + seed * 13u + shimmer * 47u);
-            if (h < fade) continue;
             int x0, y0, x1, y1;
             plasma_radial_point(PLASMA_CX, PLASMA_CY, r, i, &x0, &y0);
             plasma_radial_point(PLASMA_CX, PLASMA_CY, r, (i + 1u) & 31u, &x1, &y1);
-            if (age < 360u) {
+            if (!bayer_lit(x0, y0, opacity)) continue;
+            if (age < 400u) {
                 kso_line(c, x0, y0, x1, y1, true);
             } else {
                 kso_px(c, x0, y0, true);
@@ -301,21 +380,27 @@ static void plasma_wpm(kso_canvas_t *c, uint8_t wpm) {
     plasma_text_2x(c, x, 65, digits);
 }
 
-/* Post-discharge droplets have individual delays, travel, and hashed fade. */
+/* Post-discharge droplets have individual delays, gravity-eased travel,
+ * and a Bayer fade. Support stagger: 100 ms apart, capped at 500 ms; the
+ * last drip lands 1200 ms in — one frame after the vent ends (follow-
+ * through). */
 static void plasma_cooling_drips(kso_canvas_t *c, uint32_t age, uint32_t seed) {
     for (uint32_t i = 0u; i < 6u; i++) {
-        uint32_t delay = i * 65u;
+        uint32_t delay = i < 5u ? i * 100u : 500u;
         if (age < delay) continue;
         uint32_t t = age - delay;
-        if (t >= 720u) continue;
+        if (t >= 700u) continue;
         uint32_t h = plasma_hash(i * 31u + seed * 17u);
         int x = 5 + (int)i * 10 + (int)(h & 3u) - 1;
-        int y = 113 + (int)(t * 18u / 720u);
-        if (t > 420u && plasma_hash(t / 60u + i * 23u) < (t - 420u) * 255u / 300u) {
-            continue;
+        /* Ease-in fall: droplets accelerate under gravity. */
+        int y = 113 + ease_in((int)(t * 256u / 700u)) * 18 / 256;
+        int opacity = 16;
+        if (t >= 400u) {
+            opacity = 16 - ease_in((int)((t - 400u) * 256u / 300u)) * 16 / 256;
         }
+        if (!bayer_lit(x, y, opacity)) continue;
         kso_px(c, x, y, true);
-        kso_vline(c, x, y + 1, t < 360u ? 3 : 1, true);
+        kso_vline(c, x, y + 1, t < 400u ? 3 : 1, true);
     }
 }
 
@@ -329,6 +414,8 @@ static void plasma_idle_coolant(kso_canvas_t *c, uint32_t now_ms) {
 static void render_left(kso_canvas_t *c, const kso_state_t *s) {
     uint32_t age = plasma_press_age(s);
     uint32_t charge = plasma_charge(s);
+    /* Animated detent: the newest 25% ramps in over 300 ms (ease-out). */
+    uint32_t shown = plasma_shown_charge(s);
     bool discharging = plasma_discharging(s, age);
     bool overheat = plasma_overheat(s, age);
 
@@ -336,9 +423,9 @@ static void render_left(kso_canvas_t *c, const kso_state_t *s) {
     kso_draw_text_centered(c, 32, 11, "EMITTER", true);
     kso_hline(c, 4, 20, 56, true);
 
-    plasma_corona(c, s, charge, overheat);
-    plasma_coils(c, s, charge);
-    plasma_core(c, s, charge);
+    plasma_corona(c, s, shown, overheat);
+    plasma_coils(c, s, shown);
+    plasma_core(c, s, shown);
     if (discharging) plasma_discharge(c, age, s->left_presses);
 
     kso_hline(c, 2, 102, 60, true);
@@ -366,15 +453,16 @@ static void render_left(kso_canvas_t *c, const kso_state_t *s) {
 static void render_right(kso_canvas_t *c, const kso_state_t *s) {
     uint32_t age = plasma_press_age(s);
     uint32_t charge = plasma_charge(s);
+    uint32_t shown = plasma_shown_charge(s);
     bool discharging = plasma_discharging(s, age);
     bool overheat = plasma_overheat(s, age);
 
     kso_draw_text_centered(c, 32, 2, "PLASMA", true);
     kso_draw_text_centered(c, 32, 11, "CHARGE", true);
-    plasma_gauge(c, charge);
+    plasma_gauge(c, shown);
 
     kso_draw_text_centered(c, 42, 22, "CELL", true);
-    plasma_percent(c, charge);
+    plasma_percent(c, shown);
     kso_draw_text_centered(c, 42, 55, "WPM", true);
     plasma_wpm(c, s->wpm);
     const char *cell_status = discharging ? "VENT" :

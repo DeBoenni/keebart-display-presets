@@ -12,6 +12,9 @@
  *        counter-dip (anticipation); the flash ring pops with ease-out-back
  *        overshoot; smoke debris and both blast rings expand ease-out and
  *        settle (follow-through). All durations stay multiples of 100 ms.
+ *        The smoke and blast-ring tails fade through the 4x4 Bayer matrix
+ *        (kmo_dither_px / kmo_fade_out_level) instead of a binary dash
+ *        pattern, so debris dissolves rather than popping off.
  */
 #include "oled_canvas.h"
 #include "kso_motion.h"
@@ -111,11 +114,14 @@ static void cr_render_left(kso_canvas_t *c, const kso_state_t *s) {
             int px = cx + dx * dist / 40;
             int py = cy + dy * dist / 40 - prog * 41 / 1000;
             int r = 2 + prog * 5 / 1000;
+            /* Bayer-dithered fade over the tail (was a binary dash-out). */
+            int slvl = p > 900u
+                ? kmo_fade_out_level(p - 900u, CR_BOOM_MS - CR_FLASH_MS - 900u)
+                : 16;
             for (int a = 0; a < 16; a++) {
-                if (p > 900u && ((a + (int)(p / 150u)) & 3) == 0) continue;
                 int x = px + kso_sin32((uint32_t)a * 2u) * r / 127;
                 int y = py + kso_sin32((uint32_t)a * 2u + 8u) * r / 127;
-                kso_px(c, x, y, true);
+                kmo_dither_px(c, x, y, slvl);
             }
         }
     } else {
@@ -126,22 +132,24 @@ static void cr_render_left(kso_canvas_t *c, const kso_state_t *s) {
 static void cr_render_right(kso_canvas_t *c, const kso_state_t *s) {
     uint32_t age = s->now_ms - s->last_press_ms;
 
-    /* blast ring on a recent keypress, dashed out as it fades */
+    /* blast ring on a recent keypress, Bayer-dithered as it fades */
     if (age < CR_BOOM_MS) {
         /* ease-out-long: the shockwave decelerates as it expands */
         int prog = kmo_ease_out_long(age, CR_BOOM_MS);
         int r = prog * 65 / 1000;
+        /* density fades through the Bayer matrix over the tail instead of
+           a binary dash pattern popping pixels off */
+        int lvl = age > 1200u ? kmo_fade_out_level(age - 1200u, CR_BOOM_MS - 1200u) : 16;
         for (int a = 0; a < 32; a++) {
-            if (age > 1200u && ((a + (int)(age / 300u)) & 3) == 0) continue;
             int x = 32 + kso_sin32((uint32_t)a) * r / 127;
             int y = 58 + kso_sin32((uint32_t)a + 8u) * r / 127;
-            kso_px(c, x, y, true);
+            kmo_dither_px(c, x, y, lvl);
         }
         int r2 = prog * 37 / 1000;
         for (int a = 0; a < 32; a += 2) {
             int x = 32 + kso_sin32((uint32_t)a) * r2 / 127;
             int y = 58 + kso_sin32((uint32_t)a + 8u) * r2 / 127;
-            kso_px(c, x, y, true);
+            kmo_dither_px(c, x, y, lvl);
         }
     } else {
         /* idle pulse so the panel keeps breathing */

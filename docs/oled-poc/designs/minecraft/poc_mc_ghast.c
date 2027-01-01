@@ -13,7 +13,9 @@
  *        the tear flies a half-sine arc (rises then falls); the blast ring
  *        expands ease-out and its six rays reveal staggered one per frame,
  *        each growing ease-out on its own clock; the spawn spark falls
- *        ease-in like gravity.
+ *        ease-in like gravity. The spawn spark and the blast ring dissolve
+ *        through the 4x4 Bayer matrix (kmo_dither_px / kmo_fade_out_level)
+ *        instead of a hard cut / binary dash pattern.
  */
 #include "oled_canvas.h"
 #include "kso_motion.h"
@@ -68,14 +70,16 @@ static void gh_render_left(kso_canvas_t *c, const kso_state_t *s) {
         kso_vline(c, x + sway, bot, len, true);
     }
 
-    /* spawn sparkle at full wail, where the tear leaves the mouth */
+    /* spawn sparkle at full wail, where the tear leaves the mouth;
+       the spark dissolves through the Bayer matrix as it falls */
     if (sc >= GH_FIRE && sc < GH_FIRE + 300u) {
         uint32_t h = gh_hash(sc / 60u);
         int sx = 32 + (int)(h % 9u) - 4;
         /* ease-in fall: the spark accelerates downward like gravity */
         int sy = cy + 26 + kmo_ease_in(sc - GH_FIRE, 300u) * 14 / 1000;
-        kso_px(c, sx, sy, true);
-        kso_px(c, sx + 1, sy, true);
+        int lvl = kmo_fade_out_level(sc - GH_FIRE, 300u);
+        kmo_dither_px(c, sx, sy, lvl);
+        kmo_dither_px(c, sx + 1, sy, lvl);
     }
 
     /* sparse drifting ash */
@@ -114,14 +118,16 @@ static void gh_render_right(kso_canvas_t *c, const kso_state_t *s) {
         uint32_t u = sc - GH_FIRE - GH_FLY_MS;
         int lx = 54;
         int ly = 44;
-        /* ease-out: the shockwave ring decelerates as it expands */
+        /* ease-out: the shockwave ring decelerates as it expands;
+           density fades through the Bayer matrix over the tail (was a
+           binary dash pattern) */
         int r = kmo_ease_out(u, GH_BLAST_MS) * 23 / 1000;
         if (r > 18) r = 18;
+        int lvl = u > 400u ? kmo_fade_out_level(u - 400u, GH_BLAST_MS - 400u) : 16;
         for (int a = 0; a < 16; a++) {
-            if (u > 400u && ((a + (int)(u / 100u)) & 3) == 0) continue;
             int px = lx + kso_sin32((uint32_t)a * 2u) * r / 127;
             int py = ly + kso_sin32((uint32_t)a * 2u + 8u) * r / 127;
-            kso_px(c, px, py, true);
+            kmo_dither_px(c, px, py, lvl);
         }
         /* stagger: one ray per frame, each growing ease-out on its own clock */
         for (int i = 0; i < 6; i++) {

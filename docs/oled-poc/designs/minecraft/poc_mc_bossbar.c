@@ -13,7 +13,9 @@
  * flashes for one impact frame after each hit (follow-through); skull
  * projectiles sweep on eased paths along a half-sine arc instead of straight
  * lines; the hovering skull dips for one frame before each volley
- * (anticipation).
+ * (anticipation). The low-HP warnings (bar fill and border flash) are
+ * Bayer-dithered density pulses (kmo_dither_px / kmo_fade_*_level) instead of
+ * hard on/off blinks, so the alarm breathes rather than strobes.
  */
 #include "oled_canvas.h"
 #include "kso_motion.h"
@@ -58,7 +60,6 @@ static void bb_render_left(kso_canvas_t *c, const kso_state_t *s) {
     uint32_t dt = now - s->last_press_ms;
     int hp = bb_hp(s);
     bool low = hp < BB_MAX_HP / 4;
-    bool bar_on = !low || ((now / 250u) % 2u == 0u);
 
     /* boss bar panel: name strip + notched health bar */
     kso_rect(c, 1, 3, 62, 24, true);
@@ -66,7 +67,22 @@ static void bb_render_left(kso_canvas_t *c, const kso_state_t *s) {
     kso_hline(c, 2, 13, 60, true);
     kso_rect(c, 3, 16, 58, 9, true);
     int fill = 56 * hp / BB_MAX_HP;
-    if (fill > 0) kso_fill_rect(c, 4, 17, fill, 7, bar_on);
+    if (fill > 0) {
+        if (low) {
+            /* Low-HP alarm: Bayer-dithered density pulse on the fill
+             * (1000 ms cycle) instead of a hard on/off blink. */
+            uint32_t bt = now % 1000u;
+            int lvl = bt < 500u ? kmo_fade_in_level(bt, 500u)
+                                : kmo_fade_out_level(bt - 500u, 500u);
+            for (int yy = 17; yy < 24; yy++) {
+                for (int xx = 4; xx < 4 + fill; xx++) {
+                    kmo_dither_px(c, xx, yy, lvl);
+                }
+            }
+        } else {
+            kso_fill_rect(c, 4, 17, fill, 7, true);
+        }
+    }
     for (int nx = 9; nx < 58; nx += 6) kso_vline(c, nx, 16, 9, false);
 
     /* impact frame: bar border flashes on the press that landed the hit
@@ -135,10 +151,22 @@ static void bb_render_right(kso_canvas_t *c, const kso_state_t *s) {
         kso_px(c, x + 10, y + 3, true);
     }
 
-    /* border flash while the boss is low */
-    if (low && ((now / 250u) % 2u == 0u)) {
-        kso_rect(c, 0, 0, 64, 128, true);
-        kso_rect(c, 1, 1, 62, 126, true);
+    /* border pulse while the boss is low: Bayer-dithered perimeter fade
+     * (1000 ms cycle) instead of a hard double-rect blink */
+    if (low) {
+        uint32_t bt = now % 1000u;
+        int lvl = bt < 500u ? kmo_fade_in_level(bt, 500u)
+                            : kmo_fade_out_level(bt - 500u, 500u);
+        kmo_dither_hline(c, 0, 0, 64, lvl);
+        kmo_dither_hline(c, 0, 127, 64, lvl);
+        kmo_dither_hline(c, 1, 1, 62, lvl / 2);
+        kmo_dither_hline(c, 1, 126, 62, lvl / 2);
+        for (int y = 0; y < 128; y++) {
+            kmo_dither_px(c, 0, y, lvl);
+            kmo_dither_px(c, 63, y, lvl);
+            kmo_dither_px(c, 1, y, lvl / 2);
+            kmo_dither_px(c, 62, y, lvl / 2);
+        }
     }
 
     kso_draw_text_centered(c, 32, 116, "WITHER", true);

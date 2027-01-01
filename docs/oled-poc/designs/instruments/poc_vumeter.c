@@ -8,8 +8,39 @@
  *
  * Left:  arc scale with ticks, needle, pivot dot and a decaying peak tick.
  * Right: two channel bars with peak trails, a numeric peak and dB labels.
+ *
+ * Motion: easing family = ease-out for the press boost decay (900 ms) on top
+ *         of the existing fast-attack/slow-release needle smoothing; the
+ *         peak-hold fall stays linear (real-meter behavior, quantized to
+ *         100 ms). HERO = needle; SUPPORT = channel bars (Bayer-dithered
+ *         peak trails) and live dot (sine glide, eased at both ends);
+ *         TEXTURE = needle tremble. Anticipation: the needle counter-moves
+ *         1 half step down during the first 100 ms after a press before
+ *         attacking upward. All durations are multiples of 100 ms.
  */
 #include "oled_canvas.h"
+
+/* --- Motion language (docs/oled-poc/MOTION_SPEC.md) -----------------------
+ * Ease-out drives the press boost decay; peak trails fade via 4x4 Bayer
+ * ordered dithering. The peak-hold fall stays linear (real-meter behavior).
+ * All durations are multiples of 100 ms.
+ */
+static int ease_out(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    return (kso_sin32((uint32_t)((t * 8) / 256)) * 256) / 127;
+}
+
+static const uint8_t BAYER4[16] = {
+     0,  8,  2, 10,
+    12,  4, 14,  6,
+     3, 11,  1,  9,
+    15,  7, 13,  5
+};
+
+static bool dither_on(int x, int y, int opacity) {
+    return BAYER4[(y & 3) * 4 + (x & 3)] < opacity;
+}
 
 #define VU_POS  16                  /* needle travel: 16 half steps = 90 deg */
 #define VU_CX   32
@@ -24,13 +55,16 @@ static uint32_t vu_level_ms;
 static uint32_t vu_peak_ms;
 static uint32_t vu_rpeak_ms;
 
-/* Level target 0..VU_POS: wpm plus a short boost right after a keypress. */
+/* Level target 0..VU_POS: wpm plus a short boost right after a keypress.
+ * The boost decays with ease-out (fast at first, gentle tail). */
 static int vu_target(const kso_state_t *s) {
     int w = (int)s->wpm;
     if (w > 150) w = 150;
     int lvl = w * VU_POS / 150;
     uint32_t since = s->now_ms - s->last_press_ms;      /* wrap-safe */
-    if (since < 900u) lvl += (int)((900u - since) / 220u);
+    if (since < 900u) {
+        lvl += ease_out((int)((900u - since) * 256u / 900u)) * 4 / 256;
+    }
     return lvl > VU_POS ? VU_POS : lvl;
 }
 
@@ -67,18 +101,24 @@ static int vu_hold(int level, uint32_t *stamp, int *hold, const kso_state_t *s) 
     if (level >= *hold) {
         *hold = level;
     } else {
-        int drop = (int)(dt / 120u);
+        int drop = (int)(dt / 100u);   /* quantized to the 100 ms frame grid */
         if (drop < 1) drop = 1;
         *hold = *hold > drop ? *hold - drop : 0;
     }
     return *hold;
 }
 
-/* Needle angle in half steps; the tremble grows with typing speed. */
+/* Needle angle in half steps; the tremble grows with typing speed.
+ * Anticipation: for the first 100 ms after a press, the needle
+ * counter-moves 1 half step down before attacking upward. */
 static int vu_angle(const kso_state_t *s, int level) {
     int w = (int)s->wpm;
     if (w > 120) w = 120;
     int a = level + kso_sin32(s->now_ms / 26u) * (1 + w / 40) / 127;
+    if (s->last_press_ms != 0u) {
+        uint32_t age = s->now_ms - s->last_press_ms;
+        if (age < 100u && vu_target(s) > level) a -= 1;
+    }
     if (a < 0) return 0;
     return a > VU_POS ? VU_POS : a;
 }
@@ -108,9 +148,10 @@ static void vu_left(kso_canvas_t *c, const kso_state_t *s) {
 
     vu_scale(c);
 
-    /* live dot: bounces between the ends of the scale */
-    uint32_t walk = (s->now_ms / 40u) % 34u;
-    vu_point((int)(walk > 17u ? 34u - walk : walk), VU_ARC - 7, &x, &y);
+    /* live dot: glides on a sine (eased at both ends) instead of a linear
+     * triangle walk */
+    int walk = (kso_sin32(s->now_ms / 50u) + 127) * VU_POS / 254;
+    vu_point(walk, VU_ARC - 7, &x, &y);
     kso_fill_circle(c, x, y, 1, true);
 
     vu_point(a, VU_ARM, &x, &y);                        /* needle and its tail */
@@ -144,13 +185,21 @@ static int vu_channel(const kso_state_t *s, uint32_t off) {
     return lvl > VU_POS ? VU_POS : lvl;
 }
 
-/* Channel bar: solid to the level, one pixel peak trail past it. */
+/* Channel bar: solid to the level, Bayer-dithered peak trail past it. */
 static void vu_bar(kso_canvas_t *c, int y, int lvl, int peak, char tag) {
     kso_rect(c, 10, y, 52, 16, true);
     int wl = lvl * 48 / VU_POS;
     int wp = peak * 48 / VU_POS;
     if (wl > 0) kso_fill_rect(c, 12, y + 2, wl, 12, true);
-    if (wp > wl) kso_hline(c, 12 + wl, y + 8, wp - wl, true);
+    if (wp > wl) {
+        /* peak trail fades through Bayer dither from the level to the peak
+         * instead of a solid line */
+        int span = wp - wl;
+        for (int i = 0; i < span; i++) {
+            int op = 16 - i * 16 / span;
+            if (dither_on(12 + wl + i, y + 8, op)) kso_px(c, 12 + wl + i, y + 8, true);
+        }
+    }
     kso_draw_char(c, 2, y + 5, tag, true);
 }
 

@@ -19,8 +19,42 @@
  *        circles, two flippers, ball.
  * Right: big SCORE, BALL x3 icons, multiplier, TILT warning / attract
  *        marquee, WPM.
+ *
+ * Motion: real physics already provides arcs and gravity; the upgrade is
+ *   the flippers — they now swing with ease_out (fast launch, decelerate
+ *   at the top) and return with ease_in over a 100 ms follow-through,
+ *   instead of snapping between two angles. Bumper hits decay over 200 ms
+ *   as a Bayer-dithered flash. Hero = ball, support = flippers/bumpers,
+ *   texture = table. Flipper window quantized to 200 ms; physics constants
+ *   (gravity, restitution) are not durations.
  */
 #include "oled_canvas.h"
+
+/* --- Motion kit (docs/oled-poc/MOTION_SPEC.md): easing + Bayer dither --- */
+static const uint8_t BAYER4[16] = {
+     0,  8,  2, 10,
+    12,  4, 14,  6,
+     3, 11,  1,  9,
+    15,  7, 13,  5
+};
+
+/* t in [0,256] -> [0,256]; decelerate into rest (flipper swing up). */
+static int ease_out(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    return (kso_sin32((uint32_t)((t * 8) / 256)) * 256) / 127;
+}
+
+/* t in [0,256] -> [0,256]; accelerate away (flipper return). */
+static int ease_in(int t) {
+    return 256 - ease_out(256 - t);
+}
+
+/* Ordered-dither pixel: lit when the Bayer threshold is below `level` (0..16). */
+static void dither_px(kso_canvas_t *c, int x, int y, int level) {
+    if (level <= 0) return;
+    if (level >= 16 || BAYER4[(y & 3) * 4 + (x & 3)] < level) kso_px(c, x, y, true);
+}
 
 #define SUB 256                     /* fixed-point sub-pixels per px */
 #define BALL_R (2 * SUB)
@@ -39,7 +73,7 @@
 #define DRAIN_Y 126
 #define FLIP_Y 112
 #define FLIP_LEN (13 * SUB)
-#define FLIP_WIN 150u               /* ms a flipper stays swung */
+#define FLIP_WIN 200u               /* ms a flipper stays swung (quantized) */
 
 static const int16_t BUM_X[3] = {26, 12, 46};
 static const int16_t BUM_Y[3] = {30, 55, 8};
@@ -90,8 +124,12 @@ static int flip_angle(int which, uint32_t now, int *swing) {
     if (fn != 0u && now >= ft) {
         uint32_t ph = now - ft;
         if (ph < FLIP_WIN) {
-            a = (ph < 60u) ? 0 : 29;        /* mid: horizontal, then up */
+            /* eased swing: fast launch, decelerate at the top (ease_out) */
+            a = 3 + 26 * ease_out((int)(ph * 256u / FLIP_WIN)) / 256;
             *swing = 1;
+        } else if (ph < FLIP_WIN + 100u) {
+            /* follow-through: 100 ms eased return to rest (ease_in) */
+            a = 29 - 26 * ease_in((int)((ph - FLIP_WIN) * 256u / 100u)) / 256;
         }
     }
     return a;
@@ -388,15 +426,18 @@ static void render_table(kso_canvas_t *c, const kso_state_t *s) {
         kso_hline(c, 58 + (i & 1), 124 + i, 5 - (i & 1), true);
     }
 
-    /* bumpers: solid flash when freshly hit, ring otherwise */
+    /* bumpers: ring always; hit flash decays over 200 ms as a Bayer dither */
     for (int i = 0; i < 3; i++) {
         int cx = BUM_X[i], cy = BUM_Y[i], r = BUM_R[i];
-        bool fresh = bump_at[i] != 0u && now >= bump_at[i] &&
-                     now - bump_at[i] < 180u;
-        if (fresh) kso_fill_circle(c, cx, cy, r, true);
-        else {
-            ring_px(c, cx, cy, r, true);
-            kso_px(c, cx, cy, true);
+        uint32_t age = (bump_at[i] != 0u && now >= bump_at[i]) ? now - bump_at[i] : 1000u;
+        ring_px(c, cx, cy, r, true);
+        kso_px(c, cx, cy, true);
+        if (age < 200u) {
+            int lvl = 16 - (int)(age * 16u / 200u);
+            for (int dy = -r + 1; dy <= r - 1; dy++)
+                for (int dx = -r + 1; dx <= r - 1; dx++)
+                    if (dx * dx + dy * dy <= (r - 1) * (r - 1))
+                        dither_px(c, cx + dx, cy + dy, lvl);
         }
     }
 
@@ -425,7 +466,7 @@ static void render_panel(kso_canvas_t *c, const kso_state_t *s) {
     kso_draw_text(c, 40, 58, mb, true);
 
     if (tilted_now(now)) {
-        bool block = ((now / 250u) & 1u) == 0u;
+        bool block = ((now / 200u) & 1u) == 0u;
         if (block) kso_fill_round_rect(c, 6, 74, 52, 20, 4, true);
         kso_draw_text_centered(c, 32, 79, "TILT", !block);
     } else {

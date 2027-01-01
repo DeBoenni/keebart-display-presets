@@ -10,11 +10,39 @@
  *        cockpit, scrolling desert track, and four staggered dotted dust puffs.
  * Right: cockpit POV with huge vibrating edge nacelles, perspective track dashes
  *        rushing toward the horizon, and a lap counter driven by total presses.
+ *
+ * Motion: ease-out on dust puff expansion (bursts fast, settles slow) with
+ * Bayer-dithered fade-out over the last 400ms of each puff's life. Hero =
+ * cockpit + turbine assembly (sine bounce, continuous). Support = dust puffs
+ * (staggered 400ms apart, eased arcs). Texture = desert track scroll
+ * (linear — correct for continuous ground motion). All durations 100ms-quantized.
  */
 #include "oled_canvas.h"
 
 #define PR_DUST_CYCLE_MS 1600u
 #define PR_TRACK_CYCLE   256u
+#define PR_DUST_FADE_MS  400u
+
+/* ---- Motion utilities (MOTION_SPEC.md): easing + Bayer dither ---- */
+
+static const uint8_t BAYER4[16] = {
+     0,  8,  2, 10,
+    12,  4, 14,  6,
+     3, 11,  1,  9,
+    15,  7, 13,  5
+};
+
+/* t in [0,256] -> [0,256]: fast start, gentle settle (enters/landings). */
+static int ease_out(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    return (kso_sin32((uint32_t)((t * 8) / 256)) * 256) / 127;
+}
+
+/* Bayer-dithered pixel: on if threshold < opacity (0..16). */
+static bool dither_px(int x, int y, int opacity) {
+    return (int)BAYER4[(y & 3) * 4 + (x & 3)] < opacity;
+}
 
 /* Original 12x8 cockpit mask, row-major MSB-first 1bpp (two bytes per row). */
 static const uint8_t PR_COCKPIT[16] = {
@@ -104,9 +132,17 @@ static void pr_ground(kso_canvas_t *c, uint32_t travel) {
     }
 }
 
-/* Eight sine-placed dots make an expanding ring without a filled-circle outline. */
+/* Eight sine-placed dots make an expanding ring without a filled-circle outline.
+ * Motion: radius eases out (fast burst, gentle settle); the last 400ms of life
+ * fades via Bayer dither instead of a binary pop-off. */
 static void pr_dust_puff(kso_canvas_t *c, int cx, int cy, int r,
                          uint32_t seed, uint32_t age) {
+    /* Bayer fade-opacities over the final PR_DUST_FADE_MS of life. */
+    int opacity = 16;
+    if (age > PR_DUST_CYCLE_MS - PR_DUST_FADE_MS) {
+        opacity = 16 - (int)((age - (PR_DUST_CYCLE_MS - PR_DUST_FADE_MS)) * 16u
+                             / PR_DUST_FADE_MS);
+    }
     for (uint32_t i = 0u; i < 8u; i++) {
         uint32_t angle = i * 4u + ((seed >> 24) & 3u);
         int dx = kso_sin32(angle) * r / 127;
@@ -114,21 +150,26 @@ static void pr_dust_puff(kso_canvas_t *c, int cx, int cy, int r,
         if (age > 1200u && ((i + age / 120u + (seed >> 8)) & 1u) != 0u) {
             continue;
         }
-        kso_px(c, cx + dx, cy + dy, true);
+        int px = cx + dx;
+        int py = cy + dy;
+        if (dither_px(px, py, opacity)) kso_px(c, px, py, true);
     }
 }
 
-/* Four puffs share a fixed 1.6 s life; one is born every 400 ms. */
+/* Four puffs share a fixed 1.6 s life; one is born every 400 ms (stagger).
+ * Radius and drift ease out so each puff bursts then hangs before fading. */
 static void pr_dust(kso_canvas_t *c, uint32_t now_ms, uint32_t speed) {
     for (uint32_t i = 0u; i < 4u; i++) {
         uint32_t local = now_ms + i * (PR_DUST_CYCLE_MS / 4u);
         uint32_t age = local % PR_DUST_CYCLE_MS;
         uint32_t birth = local / PR_DUST_CYCLE_MS;
         uint32_t h = (birth * 4u + i) * 2654435761u + 97u;
-        int r = 1 + (int)(age * 5u / PR_DUST_CYCLE_MS);
-        int drift = (int)(age * (10u + speed * 2u) / PR_DUST_CYCLE_MS);
+        int p = (int)(age * 256u / PR_DUST_CYCLE_MS);
+        int eased = ease_out(p);
+        int r = 1 + (eased * 5) / 256;
+        int drift = (eased * (int)(10u + speed * 2u)) / 256;
         int x = 26 - drift + (int)((h >> 24) % 3u) - 1;
-        int y = 97 - (int)(age * 10u / PR_DUST_CYCLE_MS);
+        int y = 97 - (eased * 10) / 256;
         pr_dust_puff(c, x, y, r, h, age);
     }
 }

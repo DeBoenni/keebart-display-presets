@@ -14,6 +14,13 @@
  * Right: a fixed intro card with an "A LONG TIME AGO" marquee, a small
  *        starfield, an original 11x11 signal-star mask, and a
  *        sine-driven blinking cursor block.
+ *
+ * Motion: the crawl itself is linear by design (constant-velocity perspective
+ * scroll is physically correct for approaching text). Hero = the crawl lines
+ * converging on the vanishing point. Support = vanishing glint pulse (ease-
+ * out sine swell, 200ms attack / 300ms decay). Texture = starfield twinkle.
+ * Far-line fade upgraded from hash dither to proper 4x4 Bayer ordered dither
+ * for smoother tonal falloff into the horizon. All durations 100ms-quantized.
  */
 #include "oled_canvas.h"
 
@@ -23,6 +30,29 @@
 #define CRAWL_BOTTOM_Y 128
 #define CRAWL_SPACING_Q (24 * 4)
 #define CRAWL_CYCLE_Q (CRAWL_LINES * CRAWL_SPACING_Q)
+#define GLINT_ATTACK_MS 200u
+#define GLINT_DECAY_MS  300u
+
+/* ---- Motion utilities (MOTION_SPEC.md): easing + Bayer dither ---- */
+
+static const uint8_t BAYER4[16] = {
+     0,  8,  2, 10,
+    12,  4, 14,  6,
+     3, 11,  1,  9,
+    15,  7, 13,  5
+};
+
+/* t in [0,256] -> [0,256]: fast start, gentle settle (enters/landings). */
+static int ease_out(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    return (kso_sin32((uint32_t)((t * 8) / 256)) * 256) / 127;
+}
+
+/* Bayer-dithered pixel test: on if threshold < opacity (0..16). */
+static bool dither_px(int x, int y, int opacity) {
+    return (int)BAYER4[(y & 3) * 4 + (x & 3)] < opacity;
+}
 
 /* Eight deterministic pseudo-random bits; salts decorrelate x, y and phase. */
 static uint32_t sw_hash(uint32_t i, uint32_t salt) {
@@ -94,7 +124,7 @@ static void starfield(kso_canvas_t *c, uint32_t now_ms, uint32_t salt, int count
 /* Project one 5x7 text line into the crawl's widening trapezoid. Horizontal
  * sampling narrows with depth. The vertical source-row step rises from one
  * to two to three, dropping intervening rows as the line nears the horizon. */
-static void crawl_text(kso_canvas_t *c, const char *text, int y, int line_index) {
+static void crawl_text(kso_canvas_t *c, const char *text, int y) {
     if (y < CRAWL_VANISH_Y || y >= CRAWL_BOTTOM_Y || text[0] == '\0') return;
 
     int source_w = kso_text_width(text);
@@ -128,12 +158,12 @@ static void crawl_text(kso_canvas_t *c, const char *text, int y, int line_index)
             uint8_t bits = KSO_FONT_5X7[u - 32u][col];
             if ((bits & (uint8_t)(1u << source_row)) == 0u) continue;
 
-            /* Spatial 1-bit fade: no temporal randomness and no gray tones. */
+            /* Spatial 1-bit fade via 4x4 Bayer ordered dither: smoother tonal
+             * falloff than hash dither as lines approach the horizon. */
             if (y < 48) {
-                uint32_t h = sw_hash((uint32_t)(y * 64 + x),
-                                     (uint32_t)line_index + 19u);
-                int threshold = depth_y * 255 / 28;
-                if ((int)h >= threshold) continue;
+                int opacity = 16 - (depth_y * 16) / 28;
+                if (opacity < 0) opacity = 0;
+                if (!dither_px(x, y + dy, opacity)) continue;
             }
             kso_px(c, x, y + dy, true);
         }
@@ -149,10 +179,19 @@ static uint32_t crawl_distance_q(const kso_state_t *s) {
     return distance % (uint32_t)CRAWL_CYCLE_Q;
 }
 
+/* Vanishing-point glint with eased pulse: 200ms ease-out attack, 300ms
+ * decay — a slow swell rather than a binary blink. Support layer. */
 static void vanishing_glint(kso_canvas_t *c, uint32_t now_ms) {
-    int pulse = kso_sin32(now_ms / 230u);
+    uint32_t cycle = GLINT_ATTACK_MS + GLINT_DECAY_MS;
+    uint32_t t = now_ms % cycle;
+    int brightness;
+    if (t < GLINT_ATTACK_MS) {
+        brightness = ease_out((int)(t * 256u / GLINT_ATTACK_MS));
+    } else {
+        brightness = 256 - ease_out((int)((t - GLINT_ATTACK_MS) * 256u / GLINT_DECAY_MS));
+    }
     kso_px(c, 32, CRAWL_VANISH_Y, true);
-    if (pulse > 70) {
+    if (brightness > 180) {
         kso_px(c, 31, CRAWL_VANISH_Y, true);
         kso_px(c, 33, CRAWL_VANISH_Y, true);
         kso_px(c, 32, CRAWL_VANISH_Y - 1, true);
@@ -171,7 +210,7 @@ static void render_left(kso_canvas_t *c, const kso_state_t *s) {
         uint32_t offset = (uint32_t)(CRAWL_LINES - 1 - i) * CRAWL_SPACING_Q;
         uint32_t position = (travel + offset) % (uint32_t)CRAWL_CYCLE_Q;
         int y = CRAWL_BOTTOM_Y - (int)(position / 4u);
-        crawl_text(c, lines[i], y, i);
+        crawl_text(c, lines[i], y);
     }
 }
 

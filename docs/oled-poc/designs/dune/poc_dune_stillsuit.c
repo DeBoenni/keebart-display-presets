@@ -13,6 +13,19 @@
  * Right: large vertical distiller and reservoir with inlet/outlet droplets and
  *        reserve graduations. L/R presses alternate the inlet, WPM drives the
  *        reclaim bubbles, and modifier/lock cells act as seal warnings.
+ *
+ * Motion: ease-out family. HERO: the reclaim surge — a fresh press eases the
+ * intensity up over 200 ms (ease_out) and releases over 300 ms (ease_in),
+ * and the active inlet droplet counter-moves 1 px for one 100 ms frame
+ * first (anticipation). SUPPORT: distiller bubbles rise on an ease-in curve
+ * (accelerating upward); loop and return-line droplets reverse direction
+ * with a 100 ms follow-through lag; flow steps quantize to 300/200/100 ms.
+ * STAGGER: a reclaim pulse travels around the torso loop — each of the four
+ * droplets flares 100 ms after the previous one (400 ms total, under the
+ * 500 ms cap), each flare a 200 ms Bayer there-and-back through the dither.
+ * TEXTURE: the reservoir meniscus fades through a 4x4 Bayer dither; reserve
+ * graduations hold still as the anchor. All durations are multiples of
+ * 100 ms; exactly one hero per frame.
  */
 #include "oled_canvas.h"
 
@@ -30,6 +43,46 @@
 #define ST_PIPE_TOP 24
 #define ST_PIPE_BOTTOM 90
 #define ST_PIPE_RANGE (ST_PIPE_BOTTOM - ST_PIPE_TOP)
+
+/* --- Motion helpers (docs/oled-poc/MOTION_SPEC.md) --- */
+
+/* 4x4 Bayer ordered-dither matrix; pixel painted if threshold < level. */
+static const uint8_t BAYER4[16] = {
+     0,  8,  2, 10,
+    12,  4, 14,  6,
+     3, 11,  1,  9,
+    15,  7, 13,  5
+};
+
+/* Ordered-dither pixel: level 0..16 simulates opacity on the 1-bit panel. */
+static inline void dither_px(kso_canvas_t *c, int x, int y, int level, bool on) {
+    if (level <= 0) return;
+    if (level >= 16 ||
+        BAYER4[((unsigned)y & 3u) * 4u + ((unsigned)x & 3u)] < (uint8_t)level)
+        kso_px(c, x, y, on);
+}
+
+/* t in [0,256] -> [0,256]: fast start, gentle settle (enters/landings). */
+static inline int ease_out(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    return (kso_sin32((uint32_t)((t * 8) / 256)) * 256) / 127;
+}
+
+/* t in [0,256] -> [0,256]: gentle start, fast end (exits). */
+static inline int ease_in(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    return 256 - ease_out(256 - t);
+}
+
+/* t in [0,256] -> [0,256]: symmetric S-curve (moves/repositions). */
+
+/* Elapsed time as 0..256 progress over a 100 ms-quantized duration. */
+static inline int progress256(uint32_t elapsed_ms, uint32_t duration_ms) {
+    if (duration_ms == 0u || elapsed_ms >= duration_ms) return 256;
+    return (int)(elapsed_ms * 256u / duration_ms);
+}
 
 /* Original 3x5 and 5x7 droplet masks, row-major and MSB-first. */
 static const uint8_t ST_DROP_SMALL[5] = {
@@ -69,17 +122,25 @@ static uint8_t reserve_level(const kso_state_t *s) {
     return (uint8_t)(level - decay);
 }
 
-/* Reclaim intensity is bounded so all animation divisors stay nonzero. */
+/* Reclaim intensity is bounded so all animation divisors stay nonzero.
+ * HERO: a fresh press eases the intensity up over 200 ms (ease_out) and
+ * releases over 300 ms (ease_in) instead of a binary +3 jump. */
 static int reclaim_intensity(const kso_state_t *s) {
     uint32_t idle = s->now_ms - s->last_press_ms;
     int intensity = (int)(s->wpm / 18u);
-    if (idle < 1500u) intensity += 3;
+    if (s->last_press_ms != 0u && idle < 1500u) {
+        int boost = ease_out(progress256(idle < 200u ? idle : 200u, 200u)) * 3 / 256;
+        if (idle > 1200u)
+            boost = boost * (256 - ease_in(progress256(idle - 1200u, 300u))) / 256;
+        intensity += boost;
+    }
     if (intensity > 8) intensity = 8;
     return intensity;
 }
 
+/* Quantized to 100 ms frames: 300/200/100 ms by intensity band. */
 static uint32_t flow_step_ms(int intensity) {
-    return 100u - (uint32_t)intensity * 8u;
+    return 300u - (uint32_t)(intensity / 3) * 100u;
 }
 
 /* Deterministic placement hash; no mutable random state is needed. */
@@ -186,7 +247,12 @@ static void render_left(kso_canvas_t *c, const kso_state_t *s) {
     kso_vline(c, 27, 58, 32, true);
     kso_vline(c, 36, 58, 32, true);
 
-    /* Each press advances the droplets; odd press counts reverse the loop. */
+    /* Each press advances the droplets; odd press counts reverse the loop.
+     * Follow-through: the direction reversal takes effect one frame
+     * (100 ms) after the press instead of instantly. */
+    uint32_t age = s->last_press_ms != 0u ?
+                   s->now_ms - s->last_press_ms : 1000u;
+    uint32_t dir_total = (age < 100u && total > 0u) ? total - 1u : total;
     for (uint32_t i = 0; i < 4u; i++) {
         uint32_t h = drop_hash(i, salt);
         uint32_t travel = s->now_ms / step + (total % 97u) * 7u +
@@ -194,12 +260,23 @@ static void render_left(kso_canvas_t *c, const kso_state_t *s) {
         int x;
         int y;
         int wobble;
-        if ((total & 1u) != 0u) {
+        if ((dir_total & 1u) != 0u) {
             travel = (uint32_t)ST_LOOP_PERIM - (travel % (uint32_t)ST_LOOP_PERIM);
         }
         loop_point(travel, &x, &y);
-        wobble = kso_sin32(s->now_ms / 170u + i * 5u) * 2 / 127;
+        wobble = kso_sin32(s->now_ms / 200u + i * 5u) * 2 / 127;
         draw_drop_small(c, x + wobble, y);
+        /* STAGGER: a reclaim pulse travels around the loop — droplet i
+         * flares 100 ms after the previous one (400 ms total, under the
+         * 500 ms cap), each flare a 200 ms Bayer there-and-back. */
+        if (age >= i * 100u && age < i * 100u + 200u) {
+            uint32_t t = age - i * 100u;
+            int p = t < 100u ? progress256(t, 100u)
+                             : progress256(i * 100u + 200u - age, 100u);
+            int level = (ease_out(p) * 16) / 256;
+            dither_px(c, x + wobble, y + 3, level, true);
+            dither_px(c, x + wobble + 1, y + 3, level, true);
+        }
     }
 
     /* A small direction marker and a reserve warning complete the suit readout. */
@@ -216,7 +293,11 @@ static void render_right(kso_canvas_t *c, const kso_state_t *s) {
     int intensity = reclaim_intensity(s);
     uint32_t step = flow_step_ms(intensity);
     uint8_t reserve = reserve_level(s);
-    bool left_inlet = (total & 1u) == 0u;
+    uint32_t age = s->last_press_ms != 0u ?
+                   s->now_ms - s->last_press_ms : 1000u;
+    /* Follow-through: inlet side and flow direction lag one frame (100 ms). */
+    uint32_t dir_total = (age < 100u && total > 0u) ? total - 1u : total;
+    bool left_inlet = (dir_total & 1u) == 0u;
     int fill_h = (int)((28u * (uint32_t)reserve) / 100u);
 
     kso_draw_text_centered(c, 32, 1, "RECLAIM", true);
@@ -246,9 +327,11 @@ static void render_right(kso_canvas_t *c, const kso_state_t *s) {
     kso_vline(c, 32, 18, 36, true);
     for (int i = 0; i < 2 + intensity / 3; i++) {
         uint32_t h = drop_hash((uint32_t)i + 11u, salt);
-        int y = 52 - (int)((s->now_ms / (step + 20u) +
-                           (uint32_t)i * 11u + (h & 7u)) % 30u);
-        int x = 26 + i * 4 + kso_sin32(s->now_ms / 150u + (uint32_t)i * 7u) * 2 / 127;
+        uint32_t rise = (s->now_ms / (step + 100u) +
+                         (uint32_t)i * 11u + (h & 7u)) % 30u;
+        /* Ease-in rise: bubbles accelerate upward, then pop at the top. */
+        int y = 52 - ease_in(progress256(rise * 100u, 3000u)) * 30 / 256;
+        int x = 26 + i * 4 + kso_sin32(s->now_ms / 200u + (uint32_t)i * 7u) * 2 / 127;
         kso_fill_circle(c, x, y, 1, true);
     }
     kso_fill_rect(c, 25, 43, 14, 9, false);
@@ -261,9 +344,12 @@ static void render_right(kso_canvas_t *c, const kso_state_t *s) {
         int surface = 98 - fill_h;
         kso_fill_rect(c, 16, surface, 28, fill_h, true);
         for (int x = 16; x < 44; x++) {
-            int wave = kso_sin32(s->now_ms / 180u + (uint32_t)x * 3u) / 127;
+            int wave = kso_sin32(s->now_ms / 200u + (uint32_t)x * 3u) / 127;
             kso_px(c, x, surface + wave, false);
             kso_px(c, x, surface + wave + 1, true);
+            /* TEXTURE: Bayer-dithered meniscus softens the waterline. */
+            dither_px(c, x, surface + wave + 2, 10, false);
+            dither_px(c, x, surface + wave + 3, 5, false);
         }
     }
     kso_fill_rect(c, 20, 72, 24, 9, false);
@@ -277,21 +363,25 @@ static void render_right(kso_canvas_t *c, const kso_state_t *s) {
     kso_draw_text(c, 50, 64, "F", true);
     kso_draw_text(c, 50, 96, "E", true);
 
-    /* Return-line droplets alternate sides and direction with the press count. */
+    /* Return-line droplets alternate sides and direction with the press
+     * count (direction follows the one-frame-lagged dir_total). */
     for (uint32_t i = 0; i < 6u; i++) {
         uint32_t h = drop_hash(i + 23u, salt);
         uint32_t travel = s->now_ms / step + (total % 89u) * 5u +
                           i * 13u + (h & 7u);
         int y = ST_PIPE_TOP + (int)(travel % (uint32_t)ST_PIPE_RANGE);
-        int x = ((i + total) & 1u) == 0u ? 5 : 59;
+        int x = ((i + dir_total) & 1u) == 0u ? 5 : 59;
         int wobble = kso_sin32(s->now_ms / 200u + i * 9u) / 127;
-        if ((total & 1u) != 0u) y = ST_PIPE_BOTTOM - (int)(travel % (uint32_t)ST_PIPE_RANGE);
+        if ((dir_total & 1u) != 0u) y = ST_PIPE_BOTTOM - (int)(travel % (uint32_t)ST_PIPE_RANGE);
         draw_drop_small(c, x + wobble, y);
     }
 
-    /* Large inlet and outlet droplets make the recycling direction explicit. */
+    /* Large inlet and outlet droplets make the recycling direction explicit.
+     * Anticipation: the active inlet droplet counter-moves 1 px up for one
+     * frame (100 ms) before the press surge reaches it. */
+    int antic = age < 100u ? -1 : 0;
     draw_drop_big(c, left_inlet ? 12 : 52,
-                  16 + (int)((s->now_ms / step + (total % 31u) * 3u) % 6u));
+                  16 + antic + (int)((s->now_ms / step + (total % 31u) * 3u) % 6u));
     draw_drop_big(c, 32, 60 + (int)((s->now_ms / step + (total % 31u) * 3u) % 7u));
 
     /* WPM and two compact seal-warning rows stay readable at the bottom. */

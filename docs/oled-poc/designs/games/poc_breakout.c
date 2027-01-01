@@ -15,12 +15,52 @@
  *
  * Inspired by legacy/starburst_orbit.py (bouncing orbit-like motion) from
  * the TurtleAnimations reference repo.
+ *
+ * Motion: gravity arcs replace triangle waves — the ball accelerates down
+ *   (ease_in) and decelerates up (ease_out), 1500 ms per half flight. Hero =
+ *   ball, support = paddle (100 ms tracking lag = follow-through, 1 px
+ *   anticipation rise before each bottom bounce, impact squash after),
+ *   texture = brick grid. Bricks dissolve over 100 ms via 4x4 Bayer dither;
+ *   trail dots fade with age. All durations multiples of 100 ms.
  */
 #include "oled_canvas.h"
 
+/* --- Motion kit (docs/oled-poc/MOTION_SPEC.md): easing + Bayer dither --- */
+static const uint8_t BAYER4[16] = {
+     0,  8,  2, 10,
+    12,  4, 14,  6,
+     3, 11,  1,  9,
+    15,  7, 13,  5
+};
+
+/* t in [0,256] -> [0,256]; decelerate into rest (rises, landings). */
+static int ease_out(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    return (kso_sin32((uint32_t)((t * 8) / 256)) * 256) / 127;
+}
+
+/* t in [0,256] -> [0,256]; accelerate away (falls, exits). */
+static int ease_in(int t) {
+    return 256 - ease_out(256 - t);
+}
+
+/* Ordered-dither pixel: lit when the Bayer threshold is below `level` (0..16). */
+static void dither_px(kso_canvas_t *c, int x, int y, int level) {
+    if (level <= 0) return;
+    if (level >= 16 || BAYER4[(y & 3) * 4 + (x & 3)] < level) kso_px(c, x, y, true);
+}
+
+/* Ordered-dither filled rect (Bayer fade for 1-bit "opacity"). */
+static void dither_fill(kso_canvas_t *c, int x, int y, int w, int h, int level) {
+    for (int j = 0; j < h; j++)
+        for (int i = 0; i < w; i++)
+            dither_px(c, x + i, y + j, level);
+}
+
 #define BR_COLS 8
 #define BR_ROWS 4
-#define TOP_PERIOD 2964u   /* ms between ball top bounces (y triangle period) */
+#define TOP_PERIOD 3000u   /* ms between ball top bounces (quantized) */
 
 static uint32_t hash32(uint32_t x) {
     x ^= x >> 16;
@@ -67,27 +107,35 @@ static void draw_big(kso_canvas_t *c, int cx, int y, uint32_t v) {
 }
 
 static int ball_x(uint32_t t) {
-    uint32_t tx = (t / 24u) % 128u;
+    uint32_t tx = ((t / 100u) * 4u) % 128u;   /* 4 px per 100 ms, quantized */
     return tx < 64u ? (int)tx : (int)(128u - tx);
 }
 
+/* Gravity arcs, not triangle waves: accelerate down (ease_in), decelerate
+   up (ease_out). Top y=6, bottom y=120, 1500 ms per half flight. */
 static int ball_y(uint32_t t) {
-    uint32_t ty = (t / 13u) % 228u;
-    return 6 + (ty < 114u ? (int)ty : (int)(228u - ty));
+    uint32_t ph = t % 3000u;
+    if (ph < 1500u) return 6 + 114 * ease_in((int)(ph * 256u / 1500u)) / 256;
+    return 120 - 114 * ease_out((int)((ph - 1500u) * 256u / 1500u)) / 256;
 }
 
-/* Brick column the ball is crossing at top bounce k. */
+/* Brick column the ball is crossing at top bounce k (clamped to the grid). */
 static int brick_col_at(uint32_t k) {
-    return ball_x(k * TOP_PERIOD) / 8;
+    int col = ball_x(k * TOP_PERIOD) / 8;
+    return col > BR_COLS - 1 ? BR_COLS - 1 : col;
 }
 
-/* Brick (c, r) survives unless some top bounce k in its row band hit column c. */
-static int brick_alive(uint32_t now, int c, int r) {
-    uint32_t bmax = now / TOP_PERIOD;
+/* ms when brick (c, r) is destroyed by a top bounce (0xFFFFFFFF if never). */
+static uint32_t brick_die_ms(int c, int r) {
     for (int k = r * BR_COLS; k < r * BR_COLS + BR_COLS; k++) {
-        if ((uint32_t)k <= bmax && brick_col_at((uint32_t)k) == c) return 0;
+        if (brick_col_at((uint32_t)k) == c) return (uint32_t)k * TOP_PERIOD;
     }
-    return 1;
+    return 0xFFFFFFFFu;
+}
+
+/* Brick (c, r) survives until its death bounce arrives. */
+static int brick_alive(uint32_t now, int c, int r) {
+    return now < brick_die_ms(c, r);
 }
 
 static uint32_t brick_stats(uint32_t now, uint32_t *destroyed) {
@@ -104,9 +152,9 @@ static uint32_t brick_stats(uint32_t now, uint32_t *destroyed) {
 /* Bottom bounces at 1482 + m*2964 ms; bounces with m % 5 == residue are
  * misses, where residue is hashed per boot so the pattern varies. */
 static int lives_now(uint32_t now) {
-    if (now < 1482u) return 3;
+    if (now < 1500u) return 3;
     uint32_t residue = hash32(0xCAF7u) % 5u;
-    uint32_t mmax = (now - 1482u) / TOP_PERIOD;
+    uint32_t mmax = (now - 1500u) / TOP_PERIOD;
     uint32_t misses = mmax >= residue ? (mmax - residue) / 5u + 1u : 0u;
     return (int)(3u - misses % 4u);
 }
@@ -117,23 +165,34 @@ static void render_left(kso_canvas_t *c, const kso_state_t *s) {
 
     for (int r = 0; r < BR_ROWS; r++) {
         for (int cc = 0; cc < BR_COLS; cc++) {
-            if (brick_alive(now, cc, r)) {
+            uint32_t die = brick_die_ms(cc, r);
+            if (now < die) {
                 kso_fill_rect(c, cc * 8 + 1, 6 + r * 5, 6, 3, true);
+            } else if (now - die < 100u) {
+                /* follow-through: 100 ms Bayer dissolve after the hit */
+                int lvl = 16 - (int)((now - die) * 16u / 100u);
+                dither_fill(c, cc * 8 + 1, 6 + r * 5, 6, 3, lvl);
             }
         }
     }
 
-    /* paddle AI tracks the ball's x */
+    /* paddle AI tracks the ball's x one frame late (follow-through) */
     int bx = ball_x(now);
-    int px = bx - 6;
+    int px = ball_x(now - 100u) - 6;
     if (px < 0) px = 0;
     if (px > 52) px = 52;
-    kso_fill_rect(c, px, 122, 12, 4, true);
+    /* anticipation: rises 1 px in the 100 ms before each bottom bounce */
+    int py = 122;
+    if (now % 3000u >= 1400u && now % 3000u < 1500u) py = 121;
+    /* impact squash: 2 px wider for 100 ms after each bottom bounce */
+    int pw = 12;
+    if (now % 3000u >= 1500u && now % 3000u < 1600u) { pw = 14; if (px > 50) px = 50; }
+    kso_fill_rect(c, px, py, pw, 4, true);
 
-    /* ball trail + ball */
+    /* ball trail (fades with age) + ball */
     for (int k = 2; k >= 1; k--) {
-        uint32_t pt = now - (uint32_t)k * 90u;
-        kso_px(c, ball_x(pt), ball_y(pt), true);
+        uint32_t pt = now - (uint32_t)k * 100u;
+        dither_px(c, ball_x(pt), ball_y(pt), 16 - k * 5);
     }
     kso_fill_circle(c, bx, ball_y(now), 2, true);
 }
@@ -161,9 +220,10 @@ static void render_right(kso_canvas_t *c, const kso_state_t *s) {
 
     kso_hline(c, 4, 102, 56, true);
     kso_draw_text(c, 2, 112, "AI", true);
-    /* demo ball bouncing (guarantees motion on this half) */
-    uint32_t m = (now / 11u) % 40u;
-    int my = 106 + (int)(m < 20u ? m : 40u - m);
+    /* demo ball: gravity arc (ease_in down, ease_out up), 1000 ms per half */
+    uint32_t mph = now % 2000u;
+    int my = mph < 1000u ? 106 + 18 * ease_in((int)(mph * 256u / 1000u)) / 256
+                         : 124 - 18 * ease_out((int)((mph - 1000u) * 256u / 1000u)) / 256;
     kso_fill_circle(c, 56, my, 2, true);
 }
 

@@ -16,13 +16,66 @@
  *        droplet and dashed ripples. Hook-shadow bands widen above them. Layer,
  *        layer-name and modifier ritual tabs sit below, with a clipped marquee
  *        caption for the last key.
+ *
+ * Motion: ease-out family. HERO: the hook strike — a 100 ms anticipation
+ * (the hook counter-moves up 2 px), a 400 ms ease-out descent that settles
+ * at full reach, a hold, then an 1800 ms ease-in retraction that
+ * accelerates away. SUPPORT: the shadow widens with descent through a 4x4
+ * Bayer dither (soft penumbra instead of a checkerboard); the sandtrout
+ * scatter on a 100 ms follow-through lag, settling one frame after the hero
+ * stops. STAGGER: a startle wave radiates from the struck droplet — pairs
+ * of sandtrout jump outward every 100 ms (300 ms total, under the 500 ms
+ * cap), each jump easing out and back over 200 ms. TEXTURE: strata lines
+ * and ripple rings drift on slow quantized sines; the basin holds as the
+ * anchor. All durations are multiples of 100 ms; exactly one hero per frame.
  */
 #include "oled_canvas.h"
 
 #define DH_ACTIVE_MS 1800u
 #define DH_RETRACT_MS 1800u
-#define DH_ATTACK_MS 100u
+#define DH_ATTACK_MS 400u
+#define DH_ANTICIPATION_MS 100u
 #define DH_REST_DESCENT 4
+
+/* --- Motion helpers (docs/oled-poc/MOTION_SPEC.md) --- */
+
+/* 4x4 Bayer ordered-dither matrix; pixel painted if threshold < level. */
+static const uint8_t BAYER4[16] = {
+     0,  8,  2, 10,
+    12,  4, 14,  6,
+     3, 11,  1,  9,
+    15,  7, 13,  5
+};
+
+/* Ordered-dither pixel: level 0..16 simulates opacity on the 1-bit panel. */
+static inline void dither_px(kso_canvas_t *c, int x, int y, int level, bool on) {
+    if (level <= 0) return;
+    if (level >= 16 ||
+        BAYER4[((unsigned)y & 3u) * 4u + ((unsigned)x & 3u)] < (uint8_t)level)
+        kso_px(c, x, y, on);
+}
+
+/* t in [0,256] -> [0,256]: fast start, gentle settle (enters/landings). */
+static inline int ease_out(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    return (kso_sin32((uint32_t)((t * 8) / 256)) * 256) / 127;
+}
+
+/* t in [0,256] -> [0,256]: gentle start, fast end (exits). */
+static inline int ease_in(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    return 256 - ease_out(256 - t);
+}
+
+/* t in [0,256] -> [0,256]: symmetric S-curve (moves/repositions). */
+
+/* Elapsed time as 0..256 progress over a 100 ms-quantized duration. */
+static inline int progress256(uint32_t elapsed_ms, uint32_t duration_ms) {
+    if (duration_ms == 0u || elapsed_ms >= duration_ms) return 256;
+    return (int)(elapsed_ms * 256u / duration_ms);
+}
 
 /* All derived motion has one owner so both views agree on the hook position. */
 typedef struct {
@@ -64,15 +117,23 @@ static dh_motion_t dh_motion_of(const kso_state_t *s) {
 
     /* Unsigned age deliberately handles the now_ms/last_press_ms wrap case. */
     if (s->last_press_ms != 0u) {
-        if (age < DH_ATTACK_MS) {
-            descent = DH_REST_DESCENT +
-                      (reach - DH_REST_DESCENT) * (int)age / (int)DH_ATTACK_MS;
+        if (age < DH_ANTICIPATION_MS) {
+            /* Anticipation: 1-frame counter-move — the hook rises 2 px
+             * before it strikes. */
+            descent = DH_REST_DESCENT - 2;
+        } else if (age < DH_ANTICIPATION_MS + DH_ATTACK_MS) {
+            /* Ease-out strike: fast start, gentle settle at full reach. */
+            int t = ease_out(progress256(age - DH_ANTICIPATION_MS,
+                                         DH_ATTACK_MS));
+            descent = (DH_REST_DESCENT - 2) +
+                      (reach - (DH_REST_DESCENT - 2)) * t / 256;
         } else if (age < DH_ACTIVE_MS) {
             descent = reach;
         } else if (age < DH_ACTIVE_MS + DH_RETRACT_MS) {
+            /* Ease-in retraction: accelerates away back to rest. */
             uint32_t left = DH_ACTIVE_MS + DH_RETRACT_MS - age;
-            descent = DH_REST_DESCENT +
-                      (reach - DH_REST_DESCENT) * (int)left / (int)DH_RETRACT_MS;
+            int t = ease_in(progress256(DH_RETRACT_MS - left, DH_RETRACT_MS));
+            descent = reach - (reach - DH_REST_DESCENT) * t / 256;
         }
     }
 
@@ -119,7 +180,8 @@ static void dh_basin(kso_canvas_t *c) {
     kso_line(c, 30, 114, 34, 109, true);
 }
 
-/* A checker-dithered ellipse grows horizontally and vertically with descent. */
+/* A Bayer-dithered ellipse grows with descent; density falls off toward the
+ * rim so the shadow reads as a soft penumbra rather than a hard checker. */
 static void dh_shadow(kso_canvas_t *c, const dh_motion_t *m) {
     int rx = 3 + m->descent / 4;
     int ry = 1 + m->descent / 14;
@@ -128,8 +190,9 @@ static void dh_shadow(kso_canvas_t *c, const dh_motion_t *m) {
         for (int dx = -rx; dx <= rx; dx++) {
             int d2 = dx * dx * ry * ry + dy * dy * rx * rx;
             int r2 = rx * rx * ry * ry;
-            if (d2 <= r2 && ((dx + dy) & 1) == 0) {
-                kso_px(c, 32 + dx, 108 + dy, true);
+            if (d2 <= r2) {
+                int level = 16 - (d2 * 8) / (r2 + 1);
+                dither_px(c, 32 + dx, 108 + dy, level, true);
             }
         }
     }
@@ -230,8 +293,11 @@ static void dh_draw_u32(kso_canvas_t *c, int x, int y, uint32_t value) {
 static void render_left(kso_canvas_t *c, const kso_state_t *s) {
     dh_motion_t m = dh_motion_of(s);
     int sway_amp = m.active ? 2 + m.energy / 2 : 1;
-    int hx = 32 + kso_sin32(s->now_ms / 260u) * sway_amp / 127;
+    int hx = 32 + kso_sin32(s->now_ms / 300u) * sway_amp / 127;
     int top = 20 + m.descent;
+    /* Follow-through: the sandtrout react one frame (100 ms) after the hook. */
+    uint32_t trout_ms = m.active && s->now_ms >= 100u ?
+                        s->now_ms - 100u : s->now_ms;
 
     kso_draw_text_centered(c, 32, 1, "MAKER RITE", true);
     kso_hline(c, 4, 10, 56, true);
@@ -239,9 +305,9 @@ static void render_left(kso_canvas_t *c, const kso_state_t *s) {
 
     dh_basin(c);
     dh_shadow(c, &m);
-    dh_sandtrout(c, 32, 95, 0, s->now_ms / 150u);
-    dh_sandtrout(c, 15, 105, 0, s->now_ms / 170u + 5u);
-    dh_sandtrout(c, 47, 108, 2, s->now_ms / 190u + 11u);
+    dh_sandtrout(c, 32, 95, 0, trout_ms / 200u);
+    dh_sandtrout(c, 15, 105, 0, trout_ms / 200u + 5u);
+    dh_sandtrout(c, 47, 108, 2, trout_ms / 200u + 11u);
 
     kso_line(c, 32, 15, hx, top - 1, true);
     dh_hook(c, hx, top);
@@ -263,7 +329,7 @@ static void render_left(kso_canvas_t *c, const kso_state_t *s) {
 static void dh_shadow_bands(kso_canvas_t *c, const kso_state_t *s,
                             const dh_motion_t *m) {
     for (int band = 0; band < 3; band++) {
-        int wave = kso_sin32(s->now_ms / 280u + (uint32_t)band * 5u);
+        int wave = kso_sin32(s->now_ms / 300u + (uint32_t)band * 5u);
         int cx = 32 + wave * 3 / 127;
         int y = 13 + band * 6 + m->descent / 18;
         int span = 11 + band * 5 + m->descent / 5 + wave / 32;
@@ -290,15 +356,15 @@ static void dh_strata(kso_canvas_t *c, const kso_state_t *s) {
     }
 
     for (int x = 0; x < 64; x += 2) {
-        int y0 = 35 + kso_sin32(s->now_ms / 420u + (uint32_t)(x / 3)) * 2 / 127;
-        int y1 = 87 + kso_sin32(s->now_ms / 510u + (uint32_t)(x / 4) + 9u) * 2 / 127;
+        int y0 = 35 + kso_sin32(s->now_ms / 400u + (uint32_t)(x / 3)) * 2 / 127;
+        int y1 = 87 + kso_sin32(s->now_ms / 500u + (uint32_t)(x / 4) + 9u) * 2 / 127;
         kso_px(c, x, y0, true);
         kso_px(c, x + 1, y1, true);
     }
 }
 
 static void dh_ripples(kso_canvas_t *c, const kso_state_t *s) {
-    int pulse = (kso_sin32(s->now_ms / 230u) + 127) / 64;
+    int pulse = (kso_sin32(s->now_ms / 200u) + 127) / 64;
 
     for (int ring = 0; ring < 2; ring++) {
         int rx = 10 + ring * 5 + pulse;
@@ -318,19 +384,36 @@ static void dh_trout_ring(kso_canvas_t *c, const kso_state_t *s,
     int rx = 23 - m->descent / 10;
     int ry = 19 - m->descent / 16;
 
+    /* Follow-through: the gathering lags the hook by one frame (100 ms). */
+    uint32_t lag = m->active && s->now_ms >= 100u ? s->now_ms - 100u : s->now_ms;
+    uint32_t age = s->last_press_ms != 0u ?
+                   s->now_ms - s->last_press_ms : 10000u;
     for (int i = 0; i < 6; i++) {
         uint32_t angle = (uint32_t)i * 5u + 2u;
         int dx = kso_sin32(angle + 8u) * rx / 127;
         int dy = kso_sin32(angle) * ry / 127;
-        int x = 32 + dx + kso_sin32(s->now_ms / 300u + (uint32_t)i * 3u) * 2 / 127;
-        int y = 61 + dy + kso_sin32(s->now_ms / 340u + (uint32_t)i * 7u) * 2 / 127;
+        /* Stagger: a startle wave radiates from the struck droplet — pairs
+         * of trout jump outward every 100 ms (300 ms total, under the
+         * 500 ms cap), each jump easing out and back over 200 ms. */
+        uint32_t delay = (uint32_t)(i / 2) * 100u;
+        int startle = 0;
+        if (age >= delay && age < delay + 200u) {
+            uint32_t t = age - delay;
+            int p = t < 100u ? progress256(t, 100u)
+                             : progress256(delay + 200u - age, 100u);
+            startle = (ease_out(p) * 2) / 256;
+        }
+        int x = 32 + dx + kso_sin32(lag / 300u + (uint32_t)i * 3u) * 2 / 127 +
+                (dx > 0 ? startle : -startle);
+        int y = 61 + dy + kso_sin32(lag / 300u + (uint32_t)i * 7u) * 2 / 127 +
+                (dy > 0 ? startle : -startle);
         int adx = dx < 0 ? -dx : dx;
         int ady = dy < 0 ? -dy : dy;
         int dir;
 
         if (adx > ady) dir = dx > 0 ? 2 : 0;
         else dir = dy > 0 ? 3 : 1;
-        dh_sandtrout(c, x, y, dir, s->now_ms / 140u + (uint32_t)i * 5u);
+        dh_sandtrout(c, x, y, dir, lag / 200u + (uint32_t)i * 5u);
     }
 }
 

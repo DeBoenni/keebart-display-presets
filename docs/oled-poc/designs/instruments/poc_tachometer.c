@@ -11,8 +11,37 @@
  *        needle, session-peak dot, current numeric readout, activity trace.
  * Right: large session-PEAK digits, current-WPM vertical bar, GEAR <n>
  *        with layer-name caption, and a matching activity trace.
+ *
+ * Motion: easing family = ease-out for the idle fall (800 ms, decelerating
+ *         into rest) and the peak-dot fade-in (200 ms). HERO = dial needle;
+ *         SUPPORT = session-peak dot (Bayer-dithered fade-in) and the
+ *         current-WPM bar (follows the eased value); TEXTURE = activity
+ *         trace (slow sine loop). Anticipation: the needle kicks 1 phase
+ *         step up-scale during the first 100 ms of the idle fall before
+ *         dropping. All durations are multiples of 100 ms.
  */
 #include "oled_canvas.h"
+
+/* --- Motion language (docs/oled-poc/MOTION_SPEC.md) -----------------------
+ * Ease-out drives the idle fall and the peak-dot fade-in (4x4 Bayer ordered
+ * dithering). All durations are multiples of 100 ms.
+ */
+static int ease_out(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    return (kso_sin32((uint32_t)((t * 8) / 256)) * 256) / 127;
+}
+
+static const uint8_t BAYER4[16] = {
+     0,  8,  2, 10,
+    12,  4, 14,  6,
+     3, 11,  1,  9,
+    15,  7, 13,  5
+};
+
+static bool dither_on(int x, int y, int opacity) {
+    return BAYER4[(y & 3) * 4 + (x & 3)] < opacity;
+}
 
 #define TACHO_MAX_WPM  120u
 #define TACHO_IDLE_MS  1200u
@@ -21,6 +50,7 @@
 #define TACHO_CY       82
 
 static uint8_t session_peak;
+static uint32_t peak_ms;   /* when the session peak was last set */
 
 /* Decimal without leading zeroes; four bytes suffice for any uint8_t. */
 static void format_u8(char *buf, uint8_t value) {
@@ -31,15 +61,18 @@ static void format_u8(char *buf, uint8_t value) {
     buf[i] = '\0';
 }
 
-/* Hold briefly, then sweep down to zero; unsigned subtraction is wrap-safe. */
+/* Hold briefly, then sweep down to zero; unsigned subtraction is wrap-safe.
+ * The fall is ease-out: the needle drops quickly at first and decelerates
+ * into rest instead of falling at constant speed. */
 static uint8_t displayed_wpm(const kso_state_t *s) {
     uint32_t idle = s->now_ms - s->last_press_ms;
     if (s->last_press_ms == 0u || idle >= TACHO_IDLE_MS + TACHO_FALL_MS) {
         return 0u;
     }
     if (idle <= TACHO_IDLE_MS) return s->wpm;
-    uint32_t remaining = TACHO_IDLE_MS + TACHO_FALL_MS - idle;
-    return (uint8_t)((uint32_t)s->wpm * remaining / TACHO_FALL_MS);
+    int t = (int)((idle - TACHO_IDLE_MS) * 256u / TACHO_FALL_MS);
+    int eased = 256 - ease_out(t);   /* 256 -> 0, fast start, gentle settle */
+    return (uint8_t)((uint32_t)s->wpm * (uint32_t)eased / 256u);
 }
 
 static uint8_t clamp_wpm(uint8_t wpm) {
@@ -88,7 +121,17 @@ static void draw_activity_trace(kso_canvas_t *c, uint32_t now_ms,
     }
 }
 
-static void draw_dial(kso_canvas_t *c, uint8_t current, uint8_t peak) {
+/* Anticipation: during the first 100 ms of the idle fall the needle kicks
+ * 1 phase step up-scale (counter-move) before dropping. */
+static int tacho_anticipation(const kso_state_t *s) {
+    if (s->last_press_ms == 0u) return 0;
+    uint32_t idle = s->now_ms - s->last_press_ms;
+    if (idle > TACHO_IDLE_MS && idle <= TACHO_IDLE_MS + 100u) return 1;
+    return 0;
+}
+
+static void draw_dial(kso_canvas_t *c, const kso_state_t *s,
+                       uint8_t current, uint8_t peak) {
     /* Continuous outer rail. */
     for (uint32_t phase = 0u; phase < 16u; phase++) {
         int x0, y0, x1, y1;
@@ -125,13 +168,23 @@ static void draw_dial(kso_canvas_t *c, uint8_t current, uint8_t peak) {
         kso_line(c, x0, y0, x1, y1, true);
     }
 
-    /* Session-peak dot stays on the dial while the needle moves. */
+    /* Session-peak dot stays on the dial while the needle moves; it fades
+     * in through Bayer dither over 200 ms when a new peak is set. */
     int peak_x, peak_y;
     dial_point(15, wpm_phase(peak), &peak_x, &peak_y);
-    kso_fill_circle(c, peak_x, peak_y, 1, true);
+    uint32_t pel = s->now_ms - peak_ms;
+    int pop = pel < 200u ? (int)(pel * 16u / 200u) : 16;
+    for (int dy = -1; dy <= 1; dy++) {
+        for (int dx = -1; dx <= 1; dx++) {
+            if (dx * dx + dy * dy <= 2 && dither_on(peak_x + dx, peak_y + dy, pop)) {
+                kso_px(c, peak_x + dx, peak_y + dy, true);
+            }
+        }
+    }
 
     /* Needle and short counterweight, both anchored at the dial centre. */
-    uint32_t phase = wpm_phase(current);
+    uint32_t phase = wpm_phase(current) + (uint32_t)tacho_anticipation(s);
+    if (phase > 16u) phase = 16u;
     int tip_x, tip_y, tail_x, tail_y;
     dial_point(22, phase, &tip_x, &tip_y);
     dial_point(4, phase + 16u, &tail_x, &tail_y);
@@ -162,7 +215,7 @@ static void render_left(kso_canvas_t *c, const kso_state_t *s) {
     kso_draw_text_centered(c, 32, 14, "CURRENT", true);
     kso_draw_text_centered(c, 32, 25, current_text, true);
 
-    draw_dial(c, current, session_peak);
+    draw_dial(c, s, current, session_peak);
     kso_draw_text_centered(c, 7, 87, "0", true);
     kso_draw_text_centered(c, 32, 46, "60", true);
     kso_draw_text_centered(c, 55, 87, "120", true);
@@ -217,7 +270,10 @@ static void render_right(kso_canvas_t *c, const kso_state_t *s) {
 }
 
 void kso_preset_render(kso_canvas_t *c, const kso_state_t *s) {
-    if (s->wpm > session_peak) session_peak = s->wpm;
+    if (s->wpm > session_peak) {
+        session_peak = s->wpm;
+        peak_ms = s->now_ms;
+    }
     kso_clear(c);
     if (s->is_left) render_left(c, s);
     else render_right(c, s);

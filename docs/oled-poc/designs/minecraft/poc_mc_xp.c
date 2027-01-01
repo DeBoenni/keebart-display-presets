@@ -17,6 +17,9 @@
  * selected enchant row's cost pips chase one step per 100 ms, and the border
  * blink is quantized to a 200 ms cycle. Orbs and sparkles keep their sine
  * drift (ambient); the XP bars stay linear on purpose — they report progress.
+ * The level-up border pulses, the orbs fade at the ends of their rise and
+ * the orbiting sparkles twinkle through the 4x4 Bayer matrix
+ * (kmo_dither_px / kmo_fade_*_level) instead of hard on/off blinks.
  */
 #include "oled_canvas.h"
 #include "kso_motion.h"
@@ -33,7 +36,6 @@ typedef struct {
     uint32_t sel;     /* highlighted enchant row 0..2 */
     uint32_t recent;  /* ms since the last press (wrap-safe) */
     bool window;      /* inside the 5-press level-up window */
-    bool levelup;     /* level-up border blink active this frame */
 } xp_model_t;
 
 static xp_model_t xp_model_of(const kso_state_t *s) {
@@ -45,7 +47,6 @@ static xp_model_t xp_model_of(const kso_state_t *s) {
     m.sel = s->layer % 3u;
     m.recent = s->now_ms - s->last_press_ms; /* wrap-safe */
     m.window = (m.total % 25u) >= 20u;
-    m.levelup = m.window && ((s->now_ms / 200u) & 1u) == 0u;
     return m;
 }
 
@@ -64,14 +65,41 @@ static void xp_draw_u32(kso_canvas_t *c, int x, int y, uint32_t v) {
     kso_draw_text(c, x, y, buf + i, true);
 }
 
-/* Twelve orbs rising with a sine wobble; pure function of now_ms. */
+/* Twelve orbs rising with a sine wobble; pure function of now_ms. Each orb
+ * fades in at the bottom and dissolves through the Bayer matrix at the top
+ * of its rise instead of popping at the wrap. */
 static void xp_orbs(kso_canvas_t *c, const kso_state_t *s) {
     for (int i = 0; i < 12; i++) {
         uint32_t ph = s->now_ms / 50u + (uint32_t)i * 29u;
-        int y = 100 - (int)(ph % 88u);
+        uint32_t age = ph % 88u;
+        int y = 100 - (int)age;
         int x = 6 + (int)(((uint32_t)i * 13u) % 52u)
               + kso_sin32(s->now_ms / 300u + (uint32_t)i * 5u) * 4 / 127;
-        kso_blit_mask(c, x, y, 3, 3, XP_ORB, true);
+        int lvl = age < 8u ? (int)(age * 2u)
+                : age > 75u ? (int)((88u - age) * 16u / 13u)
+                : 16;
+        for (int r = 0; r < 3; r++) {
+            for (int b = 0; b < 3; b++) {
+                if (XP_ORB[r] & (uint8_t)(0x80u >> b)) {
+                    kmo_dither_px(c, x + b, y + r, lvl);
+                }
+            }
+        }
+    }
+}
+
+/* Level-up border: Bayer-dithered perimeter pulse (800 ms cycle) while the
+ * level sits in its top window (was a hard 200 ms on/off blink). */
+static void xp_levelup_border(kso_canvas_t *c, const xp_model_t *m, uint32_t now) {
+    if (!m->window) return;
+    uint32_t bt = now % 800u;
+    int lvl = bt < 400u ? kmo_fade_in_level(bt, 400u)
+                        : kmo_fade_out_level(bt - 400u, 400u);
+    kmo_dither_hline(c, 0, 0, 64, lvl);
+    kmo_dither_hline(c, 0, 127, 64, lvl);
+    for (int y = 0; y < 128; y++) {
+        kmo_dither_px(c, 0, y, lvl);
+        kmo_dither_px(c, 63, y, lvl);
     }
 }
 
@@ -94,7 +122,7 @@ static void xp_render_left(kso_canvas_t *c, const kso_state_t *s) {
         int hw = p * 24 / 1000;         /* underline overshoots, then settles */
         kso_hline(c, 32 - hw, 38, 2 * hw + 1, true);
     }
-    if (m.levelup) kso_rect(c, 0, 0, 64, 128, true);
+    xp_levelup_border(c, &m, s->now_ms);
     kso_draw_text_centered(c, 32, 46, "LEVEL", true);
     kso_draw_text(c, 2, 60, "LVL", true);
     xp_draw_u32(c, 26, 60, m.level);
@@ -143,12 +171,15 @@ static void xp_render_right(kso_canvas_t *c, const kso_state_t *s) {
         uint32_t ph = s->now_ms / 110u + (uint32_t)i * 5u;
         int x = 32 + kso_sin32(ph) * 11 / 127;
         int y = 85 + kso_sin32(ph + 8u) * 11 / 127;
-        kso_px(c, x, y, true);
+        /* orbiting sparkles twinkle by Bayer density (was hard on/off) */
+        uint32_t tw = (s->now_ms / 100u + (uint32_t)i * 5u) % 32u;
+        int lvl = tw < 16u ? 16 - (int)tw : (int)tw - 16;
+        kmo_dither_px(c, x, y, lvl);
     }
 
     kso_draw_text(c, 2, 100, "LAPIS", true);
     xp_draw_u32(c, 40, 100, m.lapis);
-    if (m.levelup) kso_rect(c, 0, 0, 64, 128, true);
+    xp_levelup_border(c, &m, s->now_ms);
     xp_bar(c, 114, 9, m.pct);
 }
 

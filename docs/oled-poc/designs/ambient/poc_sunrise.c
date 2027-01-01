@@ -10,6 +10,21 @@
  *        the sun half-hidden behind two far ridge layers.
  * Right: east half — the ridge layers continue, pine silhouettes stand on
  *        the near ridge, clouds drift by and a skein of birds crosses.
+ *
+ * Motion: ease-out family per MOTION_SPEC.md; all periods are multiples of
+ *   100 ms.
+ *   HERO    — a dawn surge every 6000 ms: 100 ms anticipation (the glow
+ *             dims), a 500 ms ease-out swell of the sky glow (+4 levels)
+ *             and the sun disc (+1 px), a 300 ms hold, then a 400 ms
+ *             ease-in-out settle.
+ *   SUPPORT — the skein of birds crosses staggered 100 ms apart with
+ *             staggered wing flaps (a wave through the flock) and a sine
+ *             bob; clouds drift on quantized loops (continuous drift stays
+ *             linear, as the spec allows); sun rays rotate on a 500 ms beat
+ *             with Bayer-faded tips.
+ *   TEXTURE — the ordered-dither sky keeps its gradient; the glow pulse
+ *             rides a quantized 200 ms sine; ridges and pines are still
+ *             anchors (mountains do not move).
  */
 #include "oled_canvas.h"
 
@@ -23,6 +38,43 @@ static const uint8_t BAYER[4][4] = {
 
 static int bayer(int x, int y) {
     return BAYER[y & 3][x & 3];
+}
+
+/* --- Motion kit (MOTION_SPEC.md): easing --- */
+
+/* t in [0,256] -> eased [0,256]; fast start, gentle settle */
+static int ease_out(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    int phase = (t * 8) / 256;              /* first quarter sine, phase 0..8 */
+    return (kso_sin32((uint32_t)phase) * 256) / 127;
+}
+
+/* t in [0,256] -> eased [0,256]; symmetric S-curve */
+static int ease_in_out(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    int phase = (t * 16) / 256;             /* half period, phase 0..15 */
+    return 128 - (kso_sin32((uint32_t)phase + 8u) * 128) / 127;
+}
+
+#define SR_CYCLE 6000u
+
+/* Dawn surge envelope in glow levels; e = ms into the 6000 ms cycle.
+ * [0,100) anticipation -2, [100,600) ease-out swell -2 -> +4,
+ * [600,900) hold +4, [900,1300) ease-in-out settle -> 0, else rest. */
+static int dawn_surge(uint32_t e) {
+    if (e < 100u) return -2;                       /* anticipation dim */
+    if (e < 600u) {
+        int t = ease_out((int)((e - 100u) * 256u / 500u));
+        return -2 + (6 * t) / 256;
+    }
+    if (e < 900u) return 4;                        /* hold (>= 200 ms rest) */
+    if (e < 1300u) {
+        int t = ease_in_out((int)((e - 900u) * 256u / 400u));
+        return 4 - (4 * t) / 256;
+    }
+    return 0;
 }
 
 /* Static ridge line at column x (no time term: mountains do not move). */
@@ -41,8 +93,9 @@ static int sun_cy_of(const kso_state_t *s) {
 }
 
 /* Ordered-dither sky over y 0..95: vertical gradient plus a soft glow that
- * pulses gently around (glow_x, glow_y). */
-static void dither_sky(kso_canvas_t *c, uint32_t now_ms, int glow_x, int glow_y) {
+ * pulses gently around (glow_x, glow_y) and swells with the dawn surge. */
+static void dither_sky(kso_canvas_t *c, uint32_t now_ms, int glow_x, int glow_y,
+                       int surge) {
     for (int y = 0; y < 96; y++) {
         int level = 1 + (y * 4) / 96;                 /* 1..5 */
         for (int x = 0; x < 64; x++) {
@@ -51,7 +104,8 @@ static void dither_sky(kso_canvas_t *c, uint32_t now_ms, int glow_x, int glow_y)
             int lv = level;
             if (d2 < 900) {
                 int g = 10 - d2 / 80;                  /* up to +10 at centre */
-                g += (kso_sin32(now_ms / 160u + (uint32_t)(x ^ y) * 3u) * 4) / 127;
+                g += (kso_sin32(now_ms / 200u + (uint32_t)(x ^ y) * 3u) * 4) / 127;
+                g += surge * 3;
                 lv += g;
             }
             if (lv > 16) lv = 16;
@@ -100,21 +154,25 @@ static void pine(kso_canvas_t *c, int x, int base, int h) {
 
 static void render_left(kso_canvas_t *c, const kso_state_t *s) {
     uint32_t now = s->now_ms;
+    int surge = dawn_surge(now % SR_CYCLE);
     int scx = 32;
     int scy = sun_cy_of(s);
 
-    dither_sky(c, now, scx, scy);
+    dither_sky(c, now, scx, scy, surge);
     kso_draw_text_centered(c, 32, 2, "WEST", true);
 
-    /* sun disc with slowly rotating dotted rays */
-    kso_fill_circle(c, scx, scy, 9, true);
+    /* sun disc with slowly rotating dotted rays; the disc swells 1 px
+     * during the surge and ray tips Bayer-fade with distance */
+    int sr = 9 + (surge > 0 ? 1 : 0);
+    kso_fill_circle(c, scx, scy, sr, true);
     uint32_t rot = (now / 500u) % 32u;
     for (int a = 0; a < 8; a++) {
         uint32_t ang = (uint32_t)a * 4u + rot;
         for (int t = 11; t <= 14; t += 3) {
             int dx = (kso_sin32(ang + 8u) * t) / 127;
             int dy = (kso_sin32(ang) * t) / 127;
-            kso_px(c, scx + dx, scy + dy, true);
+            int level = 16 - (t - 11) * 8 / 3;
+            if (bayer(scx + dx, scy + dy) < level) kso_px(c, scx + dx, scy + dy, true);
         }
     }
 
@@ -126,25 +184,28 @@ static void render_left(kso_canvas_t *c, const kso_state_t *s) {
 
 static void render_right(kso_canvas_t *c, const kso_state_t *s) {
     uint32_t now = s->now_ms;
+    int surge = dawn_surge(now % SR_CYCLE);
 
     /* dawn glow spills in from the west edge (the sun is on the other half) */
-    dither_sky(c, now, -14, 92);
+    dither_sky(c, now, -14, 92, surge);
     kso_draw_text_centered(c, 32, 2, "EAST", true);
 
-    /* clouds drift across, speed set by wpm */
+    /* clouds drift across, speed set by wpm (quantized 200..500 ms/px) */
     int w = s->wpm;
     if (w > 130) w = 130;
-    uint32_t div = 520u - (uint32_t)w * 3u;            /* >= 130 ms/px */
+    uint32_t div = (uint32_t)(520 - w * 3) / 100u * 100u;   /* >= 200 */
+    if (div < 200u) div = 200u;
     for (int i = 0; i < 2; i++) {
         int cx = (int)((now / div + (uint32_t)i * 37u) % 88u) - 12;
         cloud(c, cx, 20 + i * 15);
     }
 
-    /* a skein of birds crossing the sky */
+    /* a skein of birds crossing the sky: staggered 100 ms apart (cap
+     * 500 ms) with staggered flaps and a sine bob */
     for (int i = 0; i < 5; i++) {
-        int bx = (int)((now / 60u + (uint32_t)i * 17u) % 76u) - 6;
+        int bx = (int)((now / 100u + (uint32_t)i) % 76u) - 6;
         int by = 30 + i * 6 + (kso_sin32(now / 300u + (uint32_t)i * 7u) * 2) / 127;
-        bird(c, bx, by, (int)((now / 180u + (uint32_t)i) & 1u));
+        bird(c, bx, by, (int)((now / 200u + (uint32_t)i) & 1u));
     }
 
     /* ridge layers continue from the west half, different seeds */

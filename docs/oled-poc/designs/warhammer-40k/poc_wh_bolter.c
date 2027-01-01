@@ -6,6 +6,16 @@
  * timer or stored particle state. Shot age comes from last_press_ms/now_ms;
  * the eight-round magazine and its timed refill come from the press counters.
  *
+ * Motion: ease-out on the tracer, casing throw, recoil decay and magazine
+ * refill; ease-in on the flash/smoke exits; Bayer dither for all fades.
+ * HERO: the shot — the muzzle star blooms from a 2 px pip within 100 ms
+ * (attack), then shrink-fades over 100 ms; the tracer rides an ease-out
+ * curve with its tail sampling 100 ms behind (follow-through). SUPPORT:
+ * casing and smoke puffs stagger 100 ms apart (caps 300/500 ms) behind the
+ * flash. TEXTURE: the idle wisp between shots. Anticipation: muzzle effects
+ * kick back 1-2 px on the press frame before easing home over 200 ms. All
+ * beat durations are multiples of 100 ms.
+ *
  * Left:  an original stubby, vent-ribbed barrel and angular receiver angled
  *        up from bottom-right. A press adds a muzzle star, rising tracer,
  *        parabolic casing and hash-placed smoke; a sine wisp sits between shots.
@@ -16,14 +26,50 @@
 
 #define MAG_SIZE             8u
 #define SHOT_MS              900u
-#define FLASH_MS             150u
-#define TRACER_MS            480u
-#define CASING_DELAY_MS      40u
-#define CASING_MS            660u
-#define RELOAD_DELAY_MS      240u
+#define FLASH_MS             200u
+#define TRACER_MS            500u
+#define CASING_DELAY_MS      100u
+#define CASING_MS            700u
+#define RELOAD_DELAY_MS      200u
 #define RELOAD_MS            1800u
+#define RECOIL_MS            200u
 #define MUZZLE_X             38
 #define MUZZLE_Y             64
+
+/* --- Motion language (docs/oled-poc/MOTION_SPEC.md) --------------------
+ * Easing helpers on the integer sine, 4x4 Bayer dither for 1-bit fades.
+ * All beat durations are multiples of 100 ms (one frame at 10 fps).
+ * -------------------------------------------------------------------- */
+
+/* 4x4 Bayer matrix: simulated opacity 0..16 on a 1-bit panel. */
+static const uint8_t BAYER4[16] = {
+     0,  8,  2, 10,
+    12,  4, 14,  6,
+     3, 11,  1,  9,
+    15,  7, 13,  5
+};
+
+/* True when pixel (x, y) lights at the given dither opacity (0..16). */
+static bool bayer_lit(int x, int y, int opacity) {
+    if (opacity <= 0) return false;
+    if (opacity >= 16) return true;
+    return BAYER4[(y & 3) * 4 + (x & 3)] < opacity;
+}
+
+/* Ease-out (decelerate into rest): t in [0, 256] -> [0, 256]. */
+static int ease_out(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    int phase = (t * 8) / 256;  /* first quarter of the sine table */
+    return (kso_sin32((uint32_t)phase) * 256) / 127;
+}
+
+/* Ease-in (accelerate away): for exits and fade-outs. */
+static int ease_in(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    return 256 - ease_out(256 - t);
+}
 
 /* Original geometric bolt-round icon: pointed tip, broad body, split fins. */
 static const uint8_t BOLT_ROUND[7] = {
@@ -77,7 +123,9 @@ static uint32_t magazine_ammo(const kso_state_t *s, bool *reloading) {
     if (age >= RELOAD_MS) return MAG_SIZE;
     *reloading = true;
     if (age <= RELOAD_DELAY_MS) return 0u;
-    return (age - RELOAD_DELAY_MS) * MAG_SIZE / (RELOAD_MS - RELOAD_DELAY_MS);
+    /* Ease-out refill: the spring seats rounds quickly, then gently. */
+    int p = (int)((age - RELOAD_DELAY_MS) * 256u / (RELOAD_MS - RELOAD_DELAY_MS));
+    return (uint32_t)ease_out(p) * MAG_SIZE / 256u;
 }
 
 /* Angular receiver, grip and trigger guard; all shapes are original. */
@@ -129,28 +177,51 @@ static void draw_gun(kso_canvas_t *c) {
     draw_receiver(c);
 }
 
-/* Eight radial spokes make a compact star at the barrel tip. */
-static void draw_muzzle_flash(kso_canvas_t *c, uint32_t age, uint32_t seed) {
+/* Eight radial spokes make a compact star at the barrel tip. The star
+ * blooms from a 2 px pip within 100 ms (attack), then shrink-fades through
+ * the Bayer matrix; (rx, ry) is the recoil counter-move on the press frame. */
+static void draw_muzzle_flash(kso_canvas_t *c, uint32_t age, uint32_t seed,
+                              int rx, int ry) {
     if (age >= FLASH_MS) return;
-    int outer = 8 - (int)(age / 45u);
+    int mx = MUZZLE_X + rx;
+    int my = MUZZLE_Y + ry;
+    int outer;
+    int opacity = 16;
+    if (age < 100u) {
+        outer = 2 + ease_out((int)(age * 256u / 100u)) * 6 / 256;
+    } else {
+        outer = 8 - ease_out((int)((age - 100u) * 256u / 100u)) * 4 / 256;
+        opacity = 16 - ease_in((int)((age - 100u) * 256u / 100u)) * 16 / 256;
+    }
     for (int i = 0; i < 8; i++) {
         uint32_t phase = (uint32_t)i * 4u + (seed & 3u);
         int dx = kso_sin32(phase);
         int dy = kso_sin32(phase + 8u);
-        kso_line(c,
-                 MUZZLE_X + dx * 2 / 127, MUZZLE_Y + dy * 2 / 127,
-                 MUZZLE_X + dx * outer / 127, MUZZLE_Y + dy * outer / 127,
-                 true);
+        int x0 = mx + dx * 2 / 127;
+        int y0 = my + dy * 2 / 127;
+        int x1 = mx + dx * outer / 127;
+        int y1 = my + dy * outer / 127;
+        if (bayer_lit(x1, y1, opacity)) kso_line(c, x0, y0, x1, y1, true);
     }
-    kso_fill_circle(c, MUZZLE_X, MUZZLE_Y, age < 70u ? 2 : 1, true);
+    if (bayer_lit(mx, my, opacity)) {
+        kso_fill_circle(c, mx, my, age < 100u ? 2 : 1, true);
+    }
 }
 
-/* The tracer follows the barrel's up-left axis and keeps a short tail. */
-static void draw_tracer(kso_canvas_t *c, uint32_t age, uint32_t seed) {
+/* The tracer follows the barrel's up-left axis on an ease-out curve
+ * (downrange drag); its tail samples the path 100 ms behind the head —
+ * follow-through — and the whole round carries the recoil offset. */
+static void draw_tracer(kso_canvas_t *c, uint32_t age, uint32_t seed,
+                        int rx, int ry) {
     if (age >= TRACER_MS) return;
-    int head_x = MUZZLE_X - (int)(age * 18u / TRACER_MS);
-    int head_y = 60 - (int)(age * 52u / TRACER_MS);
-    kso_line(c, head_x + 4, head_y + 12, head_x, head_y, true);
+    int head_p = ease_out((int)(age * 256u / TRACER_MS));
+    int head_x = MUZZLE_X + rx - head_p * 18 / 256;
+    int head_y = 60 + ry - head_p * 52 / 256;
+    uint32_t tail_age = age > 100u ? age - 100u : 0u;
+    int tail_p = ease_out((int)(tail_age * 256u / TRACER_MS));
+    int tail_x = MUZZLE_X + rx - tail_p * 18 / 256;
+    int tail_y = 60 + ry - tail_p * 52 / 256;
+    kso_line(c, tail_x, tail_y, head_x, head_y, true);
     kso_fill_rect(c, head_x - 1, head_y, 3, 2, true);
 
     uint32_t h = seed * 2654435761u + 97u;
@@ -163,17 +234,19 @@ static void draw_casing(kso_canvas_t *c, uint32_t age, uint32_t seed) {
     if (age < CASING_DELAY_MS || age >= CASING_DELAY_MS + CASING_MS) return;
     uint32_t t = age - CASING_DELAY_MS;
     for (int trail = 3; trail >= 0; trail--) {
-        uint32_t back = (uint32_t)trail * 45u;
+        /* Support stagger: trail crumbs follow 100 ms apart (cap 300 ms). */
+        uint32_t back = (uint32_t)trail * 100u;
         if (t < back) continue;
         uint32_t u = t - back;
-        int x = 52 - (int)(u * 34u / CASING_MS);
+        /* Ease-out horizontal throw against linear gravity: a true arc. */
+        int x = 52 - ease_out((int)(u * 256u / CASING_MS)) * 34 / 256;
         int y = 98 - (int)(u * 80u / CASING_MS)
                    + (int)(u * u * 120u / (CASING_MS * CASING_MS));
         if (trail != 0) {
             kso_px(c, x, y, true);
             continue;
         }
-        if (kso_sin32(u / 55u + seed) >= 0) {
+        if (kso_sin32(u / 100u + seed) >= 0) {
             kso_fill_rect(c, x, y, 3, 2, true);
             kso_px(c, x + 1, y, false);
         } else {
@@ -183,25 +256,33 @@ static void draw_casing(kso_canvas_t *c, uint32_t age, uint32_t seed) {
     }
 }
 
-/* Sparse hash-placed puffs expand and drift after each shot. */
-static void draw_shot_smoke(kso_canvas_t *c, uint32_t age, uint32_t seed) {
+/* Sparse hash-placed puffs expand and drift after each shot.
+ * SUPPORT layer: puffs stagger 100 ms apart (500 ms cap) and Bayer-fade
+ * through their last 100 ms instead of vanishing on a hard frame. */
+static void draw_shot_smoke(kso_canvas_t *c, uint32_t age, uint32_t seed,
+                            int rx, int ry) {
     for (uint32_t i = 0; i < 6u; i++) {
-        uint32_t delay = 80u + i * 35u;
+        uint32_t delay = i * 100u;
         if (age < delay) continue;
         uint32_t t = age - delay;
-        if (t >= 420u) continue;
+        if (t >= 400u) continue;
         uint32_t h = seed * 2654435761u + (i + 1u) * 97u;
         int direction = (h & 1u) != 0u ? 1 : -1;
-        int x = MUZZLE_X + (int)((h >> 24) % 7u) - 3
-                + direction * (int)(t / 80u);
-        int y = 62 - (int)(t * 30u / 420u) - (int)(i % 3u) * 2;
-        int radius = 1 + (int)(t / 180u);
+        int x = MUZZLE_X + rx + (int)((h >> 24) % 7u) - 3
+                + direction * (int)(t / 100u);
+        int y = 62 + ry - (int)(t * 30u / 400u) - (int)(i % 3u) * 2;
+        int radius = 1 + (int)(t / 200u);
+        int opacity = 16;
+        if (t >= 300u) {
+            opacity = 16 - ease_in((int)((t - 300u) * 256u / 100u)) * 16 / 256;
+        }
+        if (!bayer_lit(x, y, opacity)) continue;
         kso_px(c, x, y, true);
-        if (t > 60u) {
+        if (t > 100u) {
             kso_px(c, x + radius, y, true);
             kso_px(c, x - radius, y + 1, true);
         }
-        if (t > 180u) {
+        if (t > 200u) {
             kso_px(c, x, y - radius, true);
             if ((h & 0x100u) != 0u) kso_px(c, x + radius, y - radius + 1, true);
         }
@@ -226,12 +307,23 @@ static void render_left(kso_canvas_t *c, const kso_state_t *s) {
     bool reloading = false;
     uint32_t ammo = magazine_ammo(s, &reloading);
 
+    /* Anticipation + follow-through: on the press frame the muzzle effects
+     * kick back 1-2 px (counter-move), then ease home over 200 ms while the
+     * tracer launches — the gun body itself stays put as the eye's anchor. */
+    int rx = 0;
+    int ry = 0;
+    if (firing && age < RECOIL_MS) {
+        int kick = ease_out((int)((RECOIL_MS - age) * 256u / RECOIL_MS));
+        rx = kick / 256;
+        ry = kick / 128;
+    }
+
     draw_gun(c);
     if (firing) {
-        draw_shot_smoke(c, age, seed);
-        draw_tracer(c, age, seed);
+        draw_shot_smoke(c, age, seed, rx, ry);
+        draw_tracer(c, age, seed, rx, ry);
         draw_casing(c, age, seed);
-        draw_muzzle_flash(c, age, seed);
+        draw_muzzle_flash(c, age, seed, rx, ry);
     } else {
         draw_idle_smoke(c, s->now_ms);
     }

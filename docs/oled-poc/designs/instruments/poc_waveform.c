@@ -12,8 +12,38 @@
  *        at the column of last_press_ms.
  * Right: PEAK and RMS digits of the same trace, a peak bar, and a mini strip
  *        of the 16 most recent impulse heights.
+ *
+ * Motion: easing family = ease-out for the impulse ring-down (fast initial
+ *         decay, gentle tail) replacing the linear ramp; the scroll itself
+ *         is a continuous loop and stays linear per spec. HERO = press spike
+ *         + its ring-down; SUPPORT = mini-strip impulses (Bayer-dithered
+ *         200 ms fade-in per bucket) and the spike marker halo (300 ms
+ *         dithered fade); TEXTURE = graticule. All durations are multiples
+ *         of 100 ms.
  */
 #include "oled_canvas.h"
+
+/* --- Motion language (docs/oled-poc/MOTION_SPEC.md) -----------------------
+ * Ease-out shapes the impulse ring-down; marker halo and mini-strip impulses
+ * fade via 4x4 Bayer ordered dithering. All durations are multiples of
+ * 100 ms.
+ */
+static int ease_out(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    return (kso_sin32((uint32_t)((t * 8) / 256)) * 256) / 127;
+}
+
+static const uint8_t BAYER4[16] = {
+     0,  8,  2, 10,
+    12,  4, 14,  6,
+     3, 11,  1,  9,
+    15,  7, 13,  5
+};
+
+static bool dither_on(int x, int y, int opacity) {
+    return BAYER4[(y & 3) * 4 + (x & 3)] < opacity;
+}
 
 #define STEP_MS 20u
 #define COLS 60
@@ -28,10 +58,11 @@ static uint32_t hash32(uint32_t x) {
     return x;
 }
 
-/* Ring-down in 0..256 over 48 columns. */
+/* Ring-down in 0..256 over 48 columns, eased: fast initial decay with a
+ * gentle tail (ease-out shape) instead of a linear ramp. */
 static int decay256(int age) {
     if (age < 0 || age >= 48) return 0;
-    return (48 - age) * 256 / 48;
+    return 256 - ease_out((age * 256) / 48);
 }
 
 static uint32_t isqrt32(uint32_t n) {
@@ -119,6 +150,17 @@ static void render_left(kso_canvas_t *c, const kso_state_t *s, const int *v) {
             kso_px(c, mx - 1, 7, true);
             kso_px(c, mx + 1, 7, true);
             kso_px(c, mx, 8, true);
+            /* follow-through: a Bayer-dithered halo fades over 300 ms
+             * after the press */
+            uint32_t age = s->now_ms - s->last_press_ms;
+            if (age < 300u) {
+                int op = (int)((300u - age) * 16u / 300u);
+                for (int j = -2; j <= 2; j++) {
+                    for (int i = -2; i <= 2; i++) {
+                        if (dither_on(mx + i, 7 + j, op)) kso_px(c, mx + i, 7 + j, true);
+                    }
+                }
+            }
         }
     }
 
@@ -155,7 +197,17 @@ static void render_right(kso_canvas_t *c, const kso_state_t *s, const int *v, in
         uint32_t h = hash32((uint32_t)b * 2654435761u ^ 0x9e3779b9u);
         if ((h % 100u) < rate) {
             int hgt = 2 + (int)((h >> 8) % 9u);
-            kso_fill_rect(c, 3 + k * 3, 100 - hgt, 2, hgt, true);
+            /* each impulse fades in through Bayer dither over 200 ms of
+             * bucket age, so new bars grow in instead of popping */
+            uint32_t bage = (uint32_t)(s->now_ms / STEP_MS - b) * STEP_MS;
+            int op = bage < 200u ? (int)(bage * 16u / 200u) : 16;
+            for (int j = 0; j < hgt; j++) {
+                for (int i = 0; i < 2; i++) {
+                    if (dither_on(3 + k * 3 + i, 100 - hgt + j, op)) {
+                        kso_px(c, 3 + k * 3 + i, 100 - hgt + j, true);
+                    }
+                }
+            }
         }
     }
 

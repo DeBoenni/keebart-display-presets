@@ -9,17 +9,26 @@
  *
  * Left:  seven rotated square rings march inward toward an original tiny human
  *        silhouette. Hashed particles crawl along the square perimeters and
- *        spiral inward as their rings shrink. The last 420 ms of each cycle
- *        adds one extra collapse step before the tunnel resets.
+ *        spiral inward as their rings shrink. The last 400 ms of each cycle
+ *        adds one eased collapse step before the tunnel resets.
  * Right: a live SCALE 1:16 through 1:99 readout derived from cycle/pulse phase,
  *        three tilted dashed elliptical trails with moving subatomic dots,
  *        pulse status, and a three-digit WPM readout.
+ *
+ * Motion: ease-in family on the collapse (accelerating inward) and the press
+ *         pulse decay; the inward march itself is a continuous loop. Hero =
+ *         the end-of-cycle collapse pulse; support = crawling particles and
+ *         the Bayer-faded alert frame; texture = orbit dots and twinkle.
+ *         Anticipation: one 100 ms frame before the collapse the rings pull
+ *         back outward half a step. Follow-through: the silhouette settles
+ *         1 px for one frame after the collapse completes. All durations are
+ *         multiples of 100 ms.
  */
 #include "oled_canvas.h"
 
 #define QR_CYCLE_MAX_MS     4800u
 #define QR_CYCLE_MIN_MS     2400u
-#define QR_PULSE_MS          420u
+#define QR_PULSE_MS          400u
 #define QR_PRESS_PULSE_MS    300u
 #define QR_RING_COUNT          7u
 #define QR_SUBSTEP           256u
@@ -30,6 +39,36 @@
 #define QR_CY                  64
 #define QR_RIGHT_CY            62
 #define QR_PARTICLE_COUNT     12u
+
+/* --- Motion language (docs/oled-poc/MOTION_SPEC.md) ----------------------
+ * Easing on the 32-step sine table, t in [0,256] -> [0,256]; Bayer 4x4
+ * ordered dither simulates opacity on the 1-bit panel.
+ * ------------------------------------------------------------------------ */
+static const uint8_t BAYER4[16] = {
+     0,  8,  2, 10,
+    12,  4, 14,  6,
+     3, 11,  1,  9,
+    15,  7, 13,  5
+};
+
+static int ease_out(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    return (kso_sin32((uint32_t)((t * 8) / 256)) * 256) / 127;
+}
+
+static int ease_in(int t) {
+    return 256 - ease_out(256 - t);
+}
+
+/* Lit when the ordered Bayer threshold is below level (0..16). */
+static void dither_px(kso_canvas_t *c, int x, int y, int level) {
+    if (level <= 0) return;
+    if (level >= 16 ||
+        BAYER4[((unsigned)y & 3u) * 4u + ((unsigned)x & 3u)] < (unsigned)level) {
+        kso_px(c, x, y, true);
+    }
+}
 
 typedef struct {
     uint32_t period;
@@ -57,19 +96,34 @@ static qr_timing_t qr_timing_for(const kso_state_t *s) {
     qr_timing_t t;
     uint32_t wpm = s->wpm;
     if (wpm > 120u) wpm = 120u;
-    t.period = QR_CYCLE_MAX_MS - wpm * 20u;
+    /* WPM shortening quantized to whole 100 ms frames. */
+    t.period = QR_CYCLE_MAX_MS - (wpm / 5u) * 100u;
     if (t.period < QR_CYCLE_MIN_MS) t.period = QR_CYCLE_MIN_MS;
     t.phase = s->now_ms % t.period;
 
+    /* Hero collapse: the final 400 ms ease in, accelerating inward. */
     t.pulse = 0u;
     if (t.phase >= t.period - QR_PULSE_MS) {
-        t.pulse = (t.phase - (t.period - QR_PULSE_MS)) * QR_SUBSTEP / QR_PULSE_MS;
+        int p = ease_in((int)((t.phase - (t.period - QR_PULSE_MS)) *
+                              256u / QR_PULSE_MS));
+        t.pulse = (uint32_t)p * QR_SUBSTEP / 256u;
     }
-    if (s->last_press_ms != 0u &&
-        s->now_ms - s->last_press_ms < QR_PRESS_PULSE_MS) {
-        t.pulse += QR_SUBSTEP;
+    /* Press pulse: an immediate hit that decays on an ease-in tail. */
+    if (s->last_press_ms != 0u) {
+        uint32_t age = s->now_ms - s->last_press_ms;
+        if (age < QR_PRESS_PULSE_MS) {
+            int remaining = (int)((QR_PRESS_PULSE_MS - age) * 256u /
+                                  QR_PRESS_PULSE_MS);
+            t.pulse += (uint32_t)ease_in(remaining) * QR_SUBSTEP / 256u;
+        }
     }
     t.travel = t.phase * QR_TRAVEL_MAX / t.period + t.pulse;
+    /* Anticipation: one 100 ms frame before the collapse, the rings pull
+     * back outward half a step (counter-move before the inward surge). */
+    if (t.phase >= t.period - QR_PULSE_MS - 100u &&
+        t.phase < t.period - QR_PULSE_MS) {
+        t.travel -= QR_SUBSTEP / 2u;
+    }
     return t;
 }
 
@@ -123,8 +177,8 @@ static void qr_draw_particles(kso_canvas_t *c, const kso_state_t *s,
         uint32_t h = qr_hash(i + 1u);
         uint32_t ring = i % QR_RING_COUNT;
         int half = qr_ring_half(travel, ring);
-        uint32_t angle = s->now_ms / 160u + ring * 3u;
-        uint32_t u = h + s->now_ms / 45u + travel / 8u;
+        uint32_t angle = s->now_ms / 200u + ring * 3u;
+        uint32_t u = h + s->now_ms / 100u + travel / 8u;
         int x;
         int y;
 
@@ -167,7 +221,7 @@ static void qr_draw_orbits(kso_canvas_t *c, const kso_state_t *s) {
             kso_line(c, x0, y0, x1, y1, true);
         }
 
-        uint32_t phase = s->now_ms / (70u + orbit * 35u) +
+        uint32_t phase = s->now_ms / (100u + orbit * 100u) +
                          orbit * 7u + qr_hash(80u + orbit);
         int x;
         int y;
@@ -191,19 +245,44 @@ static void render_left(kso_canvas_t *c, const kso_state_t *s) {
     qr_timing_t t = qr_timing_for(s);
     for (uint32_t ring = 0u; ring < QR_RING_COUNT; ring++) {
         int half = qr_ring_half(t.travel, ring);
-        uint32_t angle = s->now_ms / 160u + ring * 3u;
+        uint32_t angle = s->now_ms / 200u + ring * 3u;
         qr_draw_ring(c, half, angle);
     }
     qr_draw_particles(c, s, t.travel);
 
-    if (t.pulse != 0u && ((s->now_ms / 70u) & 1u) == 0u) {
-        kso_rect(c, 1, 14, 62, 100, true);
+    /* Support: the alert frame Bayer-fades with the collapse progress
+     * (cycle pulse) or the press-pulse age, whichever is stronger. */
+    int frame_level = 0;
+    if (t.phase >= t.period - QR_PULSE_MS) {
+        frame_level = 16 - (int)((t.phase - (t.period - QR_PULSE_MS)) *
+                                 16u / QR_PULSE_MS);
+    }
+    if (s->last_press_ms != 0u) {
+        uint32_t age = s->now_ms - s->last_press_ms;
+        if (age < QR_PRESS_PULSE_MS) {
+            int press_level = 16 - (int)(age * 16u / QR_PRESS_PULSE_MS);
+            if (press_level > frame_level) frame_level = press_level;
+        }
+    }
+    if (frame_level > 0) {
+        for (int x = 1; x < 63; x++) {
+            dither_px(c, x, 14, frame_level);
+            dither_px(c, x, 113, frame_level);
+        }
+        for (int y = 14; y <= 113; y++) {
+            dither_px(c, 1, y, frame_level);
+            dither_px(c, 62, y, frame_level);
+        }
     }
 
+    /* Follow-through: the silhouette settles 1 px for one frame after the
+     * collapse completes at the cycle wrap. */
+    int settle = t.phase < 100u ? 1 : 0;
+
     /* A dark vanishing-point halo keeps the tiny silhouette legible. */
-    kso_fill_circle(c, QR_CX, QR_CY, 9, false);
-    kso_blit_mask(c, QR_CX - 4, QR_CY - 7, 8, 15, QR_FIGURE, true);
-    kso_hline(c, QR_CX - 5, QR_CY + 9, 11, true);
+    kso_fill_circle(c, QR_CX, QR_CY + settle, 9, false);
+    kso_blit_mask(c, QR_CX - 4, QR_CY - 7 + settle, 8, 15, QR_FIGURE, true);
+    kso_hline(c, QR_CX - 5, QR_CY + 9 + settle, 11, true);
 
     kso_fill_rect(c, 0, 0, 64, 12, false);
     kso_draw_text_centered(c, 32, 2, "Q-REALM", true);

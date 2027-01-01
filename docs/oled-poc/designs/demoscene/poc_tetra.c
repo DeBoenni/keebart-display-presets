@@ -10,8 +10,18 @@
  *
  * Left:  both tetrahedra — 12 edges plus 8 vertex dots — with a yaw readout.
  * Right: one tetrahedron alone, chunkier vertex dots, spin label, edge count.
+ *
+ * Motion: yaw quantized to 100ms frames (2 steps/frame). Hero event: every
+ * 4000ms the merkaba performs an eased 90-degree yaw snap — a 100ms
+ * counter-rotation wind-up (anticipation) then an ease-out sweep
+ * (kmo_ease_out over 400ms), held until the next cycle. Support: during
+ * the snap a Bayer-dithered ghost of the pose from 100ms ago (level 6)
+ * settles behind the edges (follow-through). Texture: the down-tetrahedron
+ * is demoted to a dithered stroke (level 12) so the up-tetrahedron reads
+ * as the single hero. All timings are multiples of 100ms.
  */
 #include "oled_canvas.h"
+#include "kso_motion.h"
 
 /* Up tetrahedron and its negation (down tetrahedron), world units. */
 static const int8_t TET_V[8][3] = {
@@ -38,6 +48,45 @@ static void proj(const int8_t *v, uint32_t yaw, uint32_t tilt, int *ox, int *oy)
     *oy = 62 + y1 * 44 / f;
 }
 
+/* Quantized yaw (2 steps per 100ms frame) with an eased 90-degree snap
+ * every 4000ms. Profile sampled at 100ms frames: 0 -> -1 (anticipation
+ * wind-up) -> +8 eased (snap) -> hold. Cumulative snaps keep the cycle
+ * wrap seamless. */
+static uint32_t tet_phase(uint32_t now) {
+    uint32_t base = (now / 100u) * 2u;
+    uint32_t cycle = now % 4000u;
+    uint32_t snaps = now / 4000u;
+    int extra;
+    if (cycle < 100u) {
+        extra = -(int)(kmo_ease_out(cycle, 100u) / 1000u);
+    } else if (cycle < 500u) {
+        extra = -1 + (int)(kmo_ease_out(cycle - 100u, 400u) * 9u / 1000u);
+    } else {
+        extra = 8;
+    }
+    return (uint32_t)((int)(base + snaps * 8u) + extra);
+}
+
+/* Draw verts [v_off, v_off+nv) and edges [e_off, e_off+ne).
+ * level 16 = solid; lower = Bayer-dithered (ghost or demoted layer).
+ * dot_r > 0 draws vertex dots (solid at level 16, dithered below). */
+static void draw_tet(kso_canvas_t *c, uint32_t yaw, uint32_t tilt,
+                     int v_off, int nv, int e_off, int ne, int level, int dot_r) {
+    int vx[8], vy[8];
+    for (int i = 0; i < nv; i++) proj(TET_V[v_off + i], yaw, tilt, &vx[i], &vy[i]);
+    for (int e = 0; e < ne; e++) {
+        int a = TET_E[e_off + e][0] - v_off, b = TET_E[e_off + e][1] - v_off;
+        if (level >= 16) kso_line(c, vx[a], vy[a], vx[b], vy[b], true);
+        else kmo_line_d(c, vx[a], vy[a], vx[b], vy[b], level);
+    }
+    if (dot_r > 0) {
+        for (int i = 0; i < nv; i++) {
+            if (level >= 16) kso_fill_circle(c, vx[i], vy[i], dot_r, true);
+            else kmo_dither_px(c, vx[i], vy[i], level);
+        }
+    }
+}
+
 static void fmt3(char *buf, unsigned v) {
     buf[0] = (char)('0' + (v / 100u) % 10u);
     buf[1] = (char)('0' + (v / 10u) % 10u);
@@ -46,15 +95,19 @@ static void fmt3(char *buf, unsigned v) {
 }
 
 static void render_left(kso_canvas_t *c, const kso_state_t *s) {
-    uint32_t yaw = (s->now_ms / 60u) & 31u;                        /* ~1.9 s/turn */
-    uint32_t tilt = 5u + (uint32_t)(kso_sin32(s->now_ms / 800u) / 64); /* 4..6 steps */
-    int vx[8], vy[8];
-    for (int i = 0; i < 8; i++) proj(TET_V[i], yaw, tilt, &vx[i], &vy[i]);
-    for (int e = 0; e < 12; e++) {
-        int a = TET_E[e][0], b = TET_E[e][1];
-        kso_line(c, vx[a], vy[a], vx[b], vy[b], true);
+    uint32_t now = s->now_ms;
+    uint32_t lag = now >= 100u ? now - 100u : 0u;
+    uint32_t yaw = tet_phase(now) & 31u;
+    uint32_t yaw_lag = tet_phase(lag) & 31u;
+    uint32_t tilt = 5u + (uint32_t)(kso_sin32(now / 800u) / 64);      /* 4..6 steps */
+    uint32_t tilt_lag = 5u + (uint32_t)(kso_sin32(lag / 800u) / 64);
+    /* Follow-through: dithered ghost of the full pose during the snap. */
+    uint32_t cycle = now % 4000u;
+    if (cycle >= 100u && cycle < 600u) {
+        draw_tet(c, yaw_lag, tilt_lag, 0, 8, 0, 12, 6, 0);
     }
-    for (int i = 0; i < 8; i++) kso_fill_circle(c, vx[i], vy[i], 2, true);
+    draw_tet(c, yaw, tilt, 0, 4, 0, 6, 16, 2);    /* up tetra: hero, solid */
+    draw_tet(c, yaw, tilt, 4, 4, 6, 6, 12, 2);   /* down tetra: texture */
     kso_draw_text_centered(c, 32, 2, "MERKABA", true);
     char b[4];
     fmt3(b, yaw * 45u / 4u);                                        /* steps -> deg */
@@ -63,15 +116,17 @@ static void render_left(kso_canvas_t *c, const kso_state_t *s) {
 }
 
 static void render_right(kso_canvas_t *c, const kso_state_t *s) {
-    uint32_t yaw = (s->now_ms / 60u) & 31u;
-    uint32_t tilt = 5u + (uint32_t)(kso_sin32(s->now_ms / 800u + 3u) / 64);
-    int vx[4], vy[4];
-    for (int i = 0; i < 4; i++) proj(TET_V[i], yaw, tilt, &vx[i], &vy[i]);
-    for (int e = 0; e < 6; e++) {                                   /* one tetra only */
-        int a = TET_E[e][0], b = TET_E[e][1];
-        kso_line(c, vx[a], vy[a], vx[b], vy[b], true);
+    uint32_t now = s->now_ms;
+    uint32_t lag = now >= 100u ? now - 100u : 0u;
+    uint32_t yaw = tet_phase(now) & 31u;
+    uint32_t yaw_lag = tet_phase(lag) & 31u;
+    uint32_t tilt = 5u + (uint32_t)(kso_sin32(now / 800u + 3u) / 64);
+    uint32_t tilt_lag = 5u + (uint32_t)(kso_sin32(lag / 800u + 3u) / 64);
+    uint32_t cycle = now % 4000u;
+    if (cycle >= 100u && cycle < 600u) {
+        draw_tet(c, yaw_lag, tilt_lag, 0, 4, 0, 6, 6, 0);
     }
-    for (int i = 0; i < 4; i++) kso_fill_circle(c, vx[i], vy[i], 3, true);
+    draw_tet(c, yaw, tilt, 0, 4, 0, 6, 16, 3);
     kso_draw_text_centered(c, 32, 2, "TETRA", true);
     char b[4];
     fmt3(b, yaw * 45u / 4u);

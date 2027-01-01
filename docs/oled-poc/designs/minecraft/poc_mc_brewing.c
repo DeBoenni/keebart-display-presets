@@ -18,7 +18,10 @@
  * ingredient icon drops into its slot with an ease-out settle, and bottle
  * bubbles wobble on a sine instead of rising dead straight. Constant-rate
  * pours, the brew progress arrow/bar and the swirl stay linear on purpose
- * (they are progress indicators / ambient texture — restraint).
+ * (they are progress indicators / ambient texture — restraint). The bottle
+ * liquid and the flask swirl use Bayer ordered dithering (KMO_BAYER4 via
+ * kmo_dither_px) for their fill density instead of a checkerboard / binary
+ * threshold, so the potion reads as a soft dithered fade.
  */
 #include "oled_canvas.h"
 #include "kso_motion.h"
@@ -72,7 +75,8 @@ static void br_bottle(kso_canvas_t *c, int cx, uint32_t now_ms, uint32_t seed) {
     int ltop = 94 - span;
     for (int y = ltop; y <= 94; y++) {
         for (int x = cx - 5; x <= cx + 4; x++) {
-            kso_px(c, x, y, ((x + y) & 1) == 0);
+            /* Bayer 50% ordered dither for the liquid (was a checkerboard). */
+            kmo_dither_px(c, x, y, 8);
         }
     }
     if (span > 0) {
@@ -168,7 +172,9 @@ static void render_right(kso_canvas_t *c, const kso_state_t *s) {
             if (dx * dx + dy * dy > r * r) continue;
             int v = dx * 2 + dy * 3 + (int)(s->now_ms / 60u);
             int pat = (v % 8 + 8) % 8;
-            kso_px(c, cx + dx, cy + dy, pat < 3);
+            /* Bayer-dithered swirl: density follows the rotating pattern
+               (levels 0..14) instead of a binary on/off threshold. */
+            kmo_dither_px(c, cx + dx, cy + dy, pat * 2);
         }
     }
 }

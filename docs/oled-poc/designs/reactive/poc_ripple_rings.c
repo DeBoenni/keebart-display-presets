@@ -12,11 +12,55 @@
  *        along the side edges.
  * Right: a four-row press stack, each row with a shrinking icon and a
  *        remaining-life bar, above "PRESSED nnn" and "STACK n/4".
+ *
+ * Motion: HERO = the newest ring (left) / newest press row (right). SUPPORT =
+ *   the older rings and rows. TEXTURE = horizon ticks, crossed well, and the
+ *   breathing centre mouth.
+ *   Easing: ring expansion runs ease-out (fast burst, decelerating drift)
+ *   instead of linear growth; row icons shrink on an ease-out curve so they
+ *   settle gently at minimum size.
+ *   Stagger: the four rings are offset by 500 ms each (RR_PERIOD/4, at the
+ *   500 ms cap) and each press row fades in over its first 100 ms.
+ *   Anticipation + follow-through: a new row's icon overshoots +1 px for its
+ *   first 100 ms (the pop) before settling to its eased size.
+ *   Bayer dithering: aging rings fade by density (16 -> 4) on top of their
+ *   dash breakup, row icons fade in by density, and the centre mouth breathes
+ *   through a Bayer gate instead of a binary 250 ms blink.
+ *   All durations are multiples of 100 ms.
  */
 #include "oled_canvas.h"
 
+/* ---------- motion helpers (docs/oled-poc/MOTION_SPEC.md) ---------- */
+
+/* t in [0,256] -> [0,256]. Quarter-sine decelerate, linearly interpolated
+ * between kso_sin32 table entries for full 256-step resolution. */
+static int ease_out(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    uint32_t ph = (uint32_t)t / 32u;
+    uint32_t frac = (uint32_t)t % 32u;
+    int a = kso_sin32(ph);
+    int b = kso_sin32(ph + 1u);
+    int s = a + ((b - a) * (int)frac) / 32;
+    return (s * 256) / 127;
+}
+
+/* 4x4 Bayer ordered dither: simulates opacity levels 0..16 on a 1-bit panel. */
+static const uint8_t BAYER4[16] = {
+     0,  8,  2, 10,
+    12,  4, 14,  6,
+     3, 11,  1,  9,
+     15,  7, 13,  5
+};
+
+static bool dither_on(int x, int y, int level) {
+    if (level <= 0) return false;
+    if (level >= 16) return true;
+    return (int)BAYER4[((unsigned)y & 3u) * 4u + ((unsigned)x & 3u)] < level;
+}
+
 #define RR_RINGS  4
-#define RR_PERIOD 2200u        /* one ring per 2.2 s, the four staggered */
+#define RR_PERIOD 2000u        /* one ring per 2 s; the four stagger 500 ms */
 #define RR_MINR   3
 #define RR_MAXR   28
 #define RR_STACK  4
@@ -30,20 +74,21 @@ static bool rr_seeded;
 /* Circumference as eight mirrored octants (midpoint circle, no square root and
    no angle table), walking the rim once so the pixels stay contiguous. `dash`
    above one drops alternating groups of rim steps, which is how an older ring
-   breaks up into a dotted trace. */
-static void circle_plot(kso_canvas_t *c, int cx, int cy, int r, int dash) {
+   breaks up into a dotted trace. `level` gates every pixel through the Bayer
+   matrix so aging rings fade by density. */
+static void circle_plot(kso_canvas_t *c, int cx, int cy, int r, int dash, int level) {
     int x = r, y = 0, err = 1 - r;
     int step = 0;
     while (x >= y) {
         if (dash <= 1 || ((step / dash) & 1) == 0) {
-            kso_px(c, cx + x, cy + y, true);
-            kso_px(c, cx - x, cy + y, true);
-            kso_px(c, cx + x, cy - y, true);
-            kso_px(c, cx - x, cy - y, true);
-            kso_px(c, cx + y, cy + x, true);
-            kso_px(c, cx - y, cy + x, true);
-            kso_px(c, cx + y, cy - x, true);
-            kso_px(c, cx - y, cy - x, true);
+            if (dither_on(cx + x, cy + y, level)) kso_px(c, cx + x, cy + y, true);
+            if (dither_on(cx - x, cy + y, level)) kso_px(c, cx - x, cy + y, true);
+            if (dither_on(cx + x, cy - y, level)) kso_px(c, cx + x, cy - y, true);
+            if (dither_on(cx - x, cy - y, level)) kso_px(c, cx - x, cy - y, true);
+            if (dither_on(cx + y, cy + x, level)) kso_px(c, cx + y, cy + x, true);
+            if (dither_on(cx - y, cy + x, level)) kso_px(c, cx - y, cy + x, true);
+            if (dither_on(cx + y, cy - x, level)) kso_px(c, cx + y, cy - x, true);
+            if (dither_on(cx - y, cy - x, level)) kso_px(c, cx - y, cy - x, true);
         }
         step++;
         y++;
@@ -78,11 +123,22 @@ static void render_left(kso_canvas_t *c, const kso_state_t *s) {
 
     for (int k = 0; k < RR_RINGS; k++) {
         uint32_t age = (t + (uint32_t)k * (RR_PERIOD / RR_RINGS)) % RR_PERIOD;
-        int r = RR_MINR + (int)(age * (uint32_t)(RR_MAXR - RR_MINR) / RR_PERIOD);
+        /* ease-out expansion: fast burst, decelerating drift */
+        int eased = ease_out((int)(age * 256u / RR_PERIOD));
+        int r = RR_MINR + eased * (RR_MAXR - RR_MINR) / 256;
         int dash = 1 + (int)(age * 3u / RR_PERIOD);     /* old rings break up */
-        circle_plot(c, cx, cy, r, dash);
+        int level = 16 - (int)(age * 12u / RR_PERIOD);  /* ...and fade 16 -> 4 */
+        circle_plot(c, cx, cy, r, dash, level);
     }
-    if (((t / 250u) & 1u) == 0u) kso_fill_circle(c, cx, cy, 1, true);
+
+    /* The centre mouth breathes on a frame-quantized sine through a Bayer
+     * gate (soft pulse) instead of a binary blink. */
+    int pulse = 8 + kso_sin32(t / 200u) * 8 / 127;      /* 0..16 */
+    for (int dy = -1; dy <= 1; dy++) {
+        for (int dx = -1; dx <= 1; dx++) {
+            if (dither_on(cx + dx, cy + dy, pulse)) kso_px(c, cx + dx, cy + dy, true);
+        }
+    }
 
     kso_draw_text_centered(c, 32, 114, "RIPPLE", true);
 }
@@ -126,12 +182,28 @@ static void render_right(kso_canvas_t *c, const kso_state_t *s) {
             kso_rect(c, 9, y + 3, 11, 11, true);
             for (int x = 24; x < 58; x += 4) kso_px(c, x, y + 8, true);
         } else {
-            uint32_t rem = RR_LIFE - (s->now_ms - rr_push[idx]);
-            int ir = 1 + (int)(rem * 4u / RR_LIFE);       /* icon radius 1..5 */
-            circle_plot(c, 14, y + 8, ir, 1);
+            uint32_t age = s->now_ms - rr_push[idx];
+            uint32_t rem = RR_LIFE - age;
+            /* Icon shrinks on an ease-out curve (gentle settle at minimum
+             * size); a new row overshoots +1 px for its first 100 ms — the
+             * anticipation pop — then settles (follow-through). */
+            int eased = ease_out((int)(age * 256u / RR_LIFE));
+            int ir = 5 - eased * 4 / 256;
+            if (age < 100u) ir += 1;
+            /* Rows fade in by Bayer density over their first 100 ms. */
+            int level = age < 100u ? (int)(age * 16u / 100u) + 1 : 16;
+            circle_plot(c, 14, y + 8, ir, 1, level);
             kso_rect(c, 24, y + 5, 34, 7, true);          /* life trough */
             int wbar = (int)(rem * 32u / RR_LIFE);
             if (wbar > 0) kso_fill_rect(c, 25, y + 6, wbar, 5, true);
+            /* soft leading edge: the next column is half-dithered */
+            if (wbar < 32) {
+                for (int j = 0; j < 5; j++) {
+                    if (dither_on(25 + wbar, y + 6 + j, 8)) {
+                        kso_px(c, 25 + wbar, y + 6 + j, true);
+                    }
+                }
+            }
         }
         for (int x = 4; x < 60; x += 3) kso_px(c, x, y + 19, true);
     }

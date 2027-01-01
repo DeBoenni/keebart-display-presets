@@ -13,6 +13,15 @@
  * Right: a closing target reticle while armed, then the full-invert flash,
  *        sine-plotted shockwave rings, ten debris dots, and lingering smoke.
  *        DETONATOR and the cumulative blast count remain as a fixed UI.
+ *
+ * Motion: ease-out on the shockwave ring (fast expansion, gentle dissipate)
+ * and on debris scatter (burst then decelerate under gravity — already
+ * parabolic). Hero = detonation sequence: anticipation = mine shell shrinks
+ * 1px for 100ms before the flash; follow-through = smoke and outer debris
+ * linger 100ms after the ring fades, with Bayer-dithered smoke fade-out.
+ * Support = target reticle closure (ease-in as fuse burns). Texture =
+ * countdown pips (discrete drain, no tween — telemetry restraint).
+ * All durations quantized to 100ms.
  */
 #include "oled_canvas.h"
 
@@ -24,6 +33,34 @@
 #define SEQUENCE_MS   (FUSE_MS + FLASH_MS + SMOKE_MS)
 #define COUNTDOWN_PIPS 15u
 #define BLINK_COUNT    14u
+#define ANTICIPATION_MS 100u
+#define FOLLOW_THROUGH_MS 100u
+
+/* ---- Motion utilities (MOTION_SPEC.md): easing + Bayer dither ---- */
+
+static const uint8_t BAYER4[16] = {
+     0,  8,  2, 10,
+    12,  4, 14,  6,
+     3, 11,  1,  9,
+    15,  7, 13,  5
+};
+
+/* t in [0,256] -> [0,256]: fast start, gentle settle (enters/landings). */
+static int ease_out(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    return (kso_sin32((uint32_t)((t * 8) / 256)) * 256) / 127;
+}
+
+/* t in [0,256] -> [0,256]: gentle start, fast end (exits/closures). */
+static int ease_in(int t) {
+    return 256 - ease_out(256 - t);
+}
+
+/* Bayer-dithered pixel test: on if threshold < opacity (0..16). */
+static bool dither_px(int x, int y, int opacity) {
+    return (int)BAYER4[(y & 3) * 4 + (x & 3)] < opacity;
+}
 
 /* Original 20x20 disk-shell mask: a thick rim with four cardinal tabs. */
 static const uint8_t MINE_SHELL[60] = {
@@ -129,7 +166,18 @@ static void render_left(kso_canvas_t *c, const kso_state_t *s) {
     if (armed || !sequence) {
         bool pip = armed ? blink_pip(age) : true;
         kso_blit_mask(c, 22, 46, 20, 20, MINE_SHELL, true);
-        kso_fill_circle(c, 32, 56, 7, true);
+        /* Anticipation: in the final 100ms of fuse, the core contracts by 1px
+         * and the shell edge pixels clear — a visible "inhale" before blast. */
+        bool antic = armed && age >= FUSE_MS - ANTICIPATION_MS;
+        int core_r = antic ? 6 : 7;
+        kso_fill_circle(c, 32, 56, core_r, true);
+        if (antic) {
+            /* Clear the outermost shell ring to simulate compression. */
+            kso_px(c, 22, 56, false);
+            kso_px(c, 41, 56, false);
+            kso_px(c, 32, 46, false);
+            kso_px(c, 32, 65, false);
+        }
         kso_hline(c, 27, 51, 10, false);
         kso_hline(c, 27, 60, 10, false);
         kso_fill_circle(c, 32, 56, 2, pip);
@@ -149,7 +197,14 @@ static void render_left(kso_canvas_t *c, const kso_state_t *s) {
 }
 
 static void draw_target(kso_canvas_t *c, uint32_t age, bool armed) {
-    int r = armed ? 22 - (int)(age * 10u / FUSE_MS) : 18;
+    /* Reticle closure eases in: slow at first, accelerating as fuse ends. */
+    int r;
+    if (armed) {
+        int p = (int)(age * 256u / FUSE_MS);
+        r = 22 - (ease_in(p) * 10) / 256;
+    } else {
+        r = 18;
+    }
     draw_ring(c, 32, 52, r, 0u);
 
     /* Four separated reticle ticks keep the center readable. */
@@ -171,17 +226,25 @@ static void draw_target(kso_canvas_t *c, uint32_t age, bool armed) {
 }
 
 static void draw_debris(kso_canvas_t *c, uint32_t t, uint32_t seed) {
-    if (t >= DEBRIS_MS) return;
+    if (t >= DEBRIS_MS + FOLLOW_THROUGH_MS) return;
     for (unsigned i = 0u; i < 10u; i++) {
         uint8_t h = hash8(seed + (uint32_t)i * 37u);
         uint8_t hs = hash8(seed + (uint32_t)i * 41u + 5u);
         uint32_t phase = (uint32_t)(h & 31u);
         uint32_t speed = 42u + (uint32_t)(hs % 24u);
-        int dist = (int)(t * speed / 1000u);
+        /* Ease-out on radial distance: burst fast, decelerate outward.
+         * Gravity stays parabolic (t^2) for physical fall. */
+        int p = t >= DEBRIS_MS ? 256 : (int)(t * 256u / DEBRIS_MS);
+        int dist = (ease_out(p) * (int)speed) / 256;
         int gravity = (int)(t * t / 24000u);
         int x = 32 + kso_sin32(phase) * dist / 127;
         int y = 56 + kso_sin32(phase + 8u) * dist / 127 + gravity;
         int size = 1 + (int)(h >> 7);
+        /* Follow-through: alternate debris Bayer-fades in the extra 100ms. */
+        if (t >= DEBRIS_MS) {
+            int opacity = 16 - (int)((t - DEBRIS_MS) * 16u / FOLLOW_THROUGH_MS);
+            if ((i & 1u) != 0u || !dither_px(x, y, opacity)) continue;
+        }
         kso_fill_rect(c, x, y, size, size, true);
     }
 }
@@ -198,9 +261,15 @@ static void draw_smoke(kso_canvas_t *c, uint32_t t, uint32_t seed) {
                 + kso_sin32(age / 170u + (uint32_t)i * 3u) * drift / 127;
         int y = 64 + (int)((h >> 4) & 7u) - 3
                 - (int)(age * 14u / 1000u);
+        /* Bayer fade: smoke thins via ordered dither over its final 1000ms. */
+        int opacity = 16;
+        if (age > SMOKE_MS - 1000u) {
+            opacity = 16 - (int)((age - (SMOKE_MS - 1000u)) * 16u / 1000u);
+        }
         if (age < 1500u || (((age / 130u) + (uint32_t)i) & 1u) == 0u) {
-            kso_px(c, x, y, true);
-            if ((h & 0x80u) == 0u) kso_px(c, x + 1, y, true);
+            if (dither_px(x, y, opacity)) kso_px(c, x, y, true);
+            if ((h & 0x80u) == 0u && dither_px(x + 1, y, opacity))
+                kso_px(c, x + 1, y, true);
         }
     }
 }
@@ -208,8 +277,11 @@ static void draw_smoke(kso_canvas_t *c, uint32_t t, uint32_t seed) {
 static void draw_blast(kso_canvas_t *c, uint32_t t, uint32_t seed) {
     draw_smoke(c, t, seed);
 
-    if (t < RING_MS) {
-        int r = 4 + (int)(t * 38u / RING_MS);
+    if (t < RING_MS + FOLLOW_THROUGH_MS) {
+        /* Ease-out on ring expansion: fast burst, gentle dissipate.
+         * Follow-through: outer ring lingers 100ms past the main window. */
+        int p = t >= RING_MS ? 256 : (int)(t * 256u / RING_MS);
+        int r = 4 + (ease_out(p) * 38) / 256;
         uint32_t phase = t / 70u;
         draw_ring(c, 32, 56, r, phase);
         if (t < 450u) draw_ring(c, 32, 56, 2 + r / 2, phase + 1u);

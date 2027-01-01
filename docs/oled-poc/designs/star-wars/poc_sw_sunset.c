@@ -11,11 +11,28 @@
  * Right: rear close-up — a large cloaked silhouette with a sine-waved hem,
  *        two small suns above the horizon, and drifting desert streaks.
  *        Higher WPM increases both the cape amplitude and the sand speed.
+ *
+ * Motion: ease-in-out on the sun descent (slow at zenith, fastest mid-sky,
+ * decelerating into the ridge — atmospheric refraction feel). Hero = twin
+ * sun descent (the one continuous event). Support = traveler cape/hem sine
+ * waves with 100ms gust anticipation (cape pulls back 1px before each gust
+ * peak). Texture = sky Bayer dither bands + drifting sand streaks (already
+ * ordered-dithered via SKY_BAYER). All durations quantized to 100ms.
  */
 #include "oled_canvas.h"
 
 #define SUN_CYCLE_MS 30000u
 #define RIDGE_SEGMENTS 8
+
+/* ---- Motion utilities (MOTION_SPEC.md): easing ---- */
+
+/* t in [0,256] -> [0,256]: symmetric S-curve (moves/repositions). */
+static int ease_in_out(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    int s = kso_sin32((uint32_t)((t * 16) / 256 + 24)); /* -127..127 */
+    return (s + 127) * 256 / 254;
+}
 
 /* Ordered 4x4 dither; alternating bands also use a checkerboard mask. */
 static const uint8_t SKY_BAYER[4][4] = {
@@ -122,14 +139,20 @@ static void draw_ground_texture(kso_canvas_t *c, int top, uint32_t now_ms,
     }
 }
 
-/* A small original mask plus a separate cape makes the tiny figure alive. */
+/* A small original mask plus a separate cape makes the tiny figure alive.
+ * Motion: 100ms gust anticipation — the cape pulls back 1px just before each
+ * sine gust peak, then whips forward (follow-through on the trailing edge). */
 static void draw_small_traveler(kso_canvas_t *c, const kso_state_t *s, int wind) {
     int ground = ridge_at(32);
     int y = ground - 13;
     kso_blit_mask(c, 28, y, 8, 13, SMALL_TRAVELER, true);
 
-    int gust = (kso_sin32(s->now_ms / 150u) * (2 + wind)) / 127;
-    int cape_x = 43 + gust;
+    uint32_t gust_phase = s->now_ms / 150u;
+    int gust = (kso_sin32(gust_phase) * (2 + wind)) / 127;
+    /* Anticipation: when the sine approaches its peak, pull back 1px first. */
+    int antic = (kso_sin32(gust_phase + 2u) > 100 && kso_sin32(gust_phase) <= 100)
+        ? -1 : 0;
+    int cape_x = 43 + gust + antic;
     kso_line(c, 35, y + 5, cape_x, ground - 4, true);
     kso_line(c, 35, y + 8, cape_x + 2, ground - 1, true);
     kso_px(c, 29, ground, true);
@@ -187,7 +210,11 @@ static void draw_wind_meter(kso_canvas_t *c, int x, int y, int wind) {
 static void render_left(kso_canvas_t *c, const kso_state_t *s) {
     int wind = wind_level(s);
     uint32_t phase = s->now_ms % SUN_CYCLE_MS;
-    int sun_y = 78 + (int)(phase * 28u / SUN_CYCLE_MS);
+    /* Ease-in-out on descent: slow at zenith, fastest mid-sky, decelerating
+     * into the ridge — reads as atmospheric drag rather than linear slide. */
+    int progress = (int)(phase * 256u / SUN_CYCLE_MS);
+    int eased = ease_in_out(progress);
+    int sun_y = 78 + (eased * 28) / 256;
 
     draw_sky(c, 88, 0);
     draw_sun(c, 17, sun_y, 10);

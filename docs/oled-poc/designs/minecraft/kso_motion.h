@@ -19,6 +19,7 @@
  * moves, normalize time first: kmo_ease_out(t * 1000 / dur, 1000).
  */
 #include <stdint.h>
+#include "oled_canvas.h"
 
 /* Ease-out (decelerate into rest): fast start, gentle settle.
  * Use for entrances, landings, and anything that should feel like it
@@ -79,4 +80,42 @@ static inline int kmo_ease_in_long(uint32_t t, uint32_t dur) {
 static inline int kmo_ease_in_out_long(uint32_t t, uint32_t dur) {
     if (t >= dur) return 1000;
     return kmo_ease_in_out(t * 1000u / dur, 1000u);
+}
+
+/* 4x4 Bayer ordered-dither matrix (from MOTION_SPEC.md). On a 1-bit display
+ * "opacity" is simulated with dither density: a pixel lights up when
+ * BAYER4[(y&3)*4+(x&3)] < level. level 0 = fully off, 16 = fully on. */
+static const uint8_t KMO_BAYER4[16] = {
+     0,  8,  2, 10,
+    12,  4, 14,  6,
+     3, 11,  1,  9,
+    15,  7, 13,  5
+};
+
+/* Dithered pixel: on when the Bayer threshold at (x,y) is below level (0..16).
+ * Use for fade-in/out transitions, ghost trails, ambient texture density. */
+static inline bool kmo_dither_px(kso_canvas_t *c, int x, int y, int level) {
+    if (level <= 0) return false;
+    if (level >= 16) {
+        kso_px(c, x, y, true);
+        return true;
+    }
+    bool on = KMO_BAYER4[((unsigned)y & 3u) * 4u + ((unsigned)x & 3u)] < (uint8_t)level;
+    kso_px(c, x, y, on);
+    return on;
+}
+
+/* Dithered horizontal line at opacity level (0..16). */
+static inline void kmo_dither_hline(kso_canvas_t *c, int x, int y, int w, int level) {
+    for (int i = 0; i < w; i++) kmo_dither_px(c, x + i, y, level);
+}
+
+/* Fade level (0..16) for a transition of duration dur ms, t ms after
+ * start: ease-out from 0 to 16 (appearing) or 16 to 0 (disappearing). */
+static inline int kmo_fade_in_level(uint32_t t, uint32_t dur) {
+    return kmo_ease_out(t, dur) * 16 / 1000;
+}
+
+static inline int kmo_fade_out_level(uint32_t t, uint32_t dur) {
+    return 16 - kmo_ease_in(t, dur) * 16 / 1000;
 }

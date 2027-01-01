@@ -12,6 +12,17 @@
  *        contains an ordered dither and fixed stars with independent twinkle.
  * Right: a low-angle crown and one large glowing eye slit against open stars.
  *        WPM fills a segmented POWER LEVEL bar, with a recent-press boost.
+ *
+ * Motion: decelerate (ease-out) on the energy-ring expansion; the breathing
+ *         bob and twinkle are continuous ambient loops. Hero = the press
+ *         surge (eye flare + power surge); support = expanding dashed rings
+ *         and the power bar; texture = sky twinkle and the interior dither,
+ *         whose Bayer density rises with typing power. Anticipation: the bust
+ *         dips 1 px for the first 100 ms of a press before the flare.
+ *         Follow-through: the eye flare trails 100 ms past the surge window
+ *         and rings Bayer-fade over their second half. Stagger: the three
+ *         rings emit 800 ms apart (continuous emission phasing). All
+ *         durations are multiples of 100 ms.
  */
 #include "oled_canvas.h"
 
@@ -19,6 +30,32 @@
 #define TITAN_RING_MS   2400u
 #define TITAN_SURGE_MS  700u
 #define TITAN_CHARGE_MS 1200u
+
+/* --- Motion language (docs/oled-poc/MOTION_SPEC.md) ----------------------
+ * Ease-out on the 32-step sine table, t in [0,256] -> [0,256]; Bayer 4x4
+ * ordered dither simulates opacity on the 1-bit panel.
+ * ------------------------------------------------------------------------ */
+static const uint8_t BAYER4[16] = {
+     0,  8,  2, 10,
+    12,  4, 14,  6,
+     3, 11,  1,  9,
+    15,  7, 13,  5
+};
+
+static int ease_out(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    return (kso_sin32((uint32_t)((t * 8) / 256)) * 256) / 127;
+}
+
+/* Lit when the ordered Bayer threshold is below level (0..16). */
+static void dither_px(kso_canvas_t *c, int x, int y, int level) {
+    if (level <= 0) return;
+    if (level >= 16 ||
+        BAYER4[((unsigned)y & 3u) * 4u + ((unsigned)x & 3u)] < (unsigned)level) {
+        kso_px(c, x, y, true);
+    }
+}
 
 /* Original five-pixel star and fifteen-pixel angular eye, MSB-first rows. */
 static const uint8_t TITAN_SPARK[5] = {
@@ -43,12 +80,7 @@ static uint32_t titan_hash(uint32_t n) {
 }
 
 static int titan_bob(uint32_t now_ms) {
-    return kso_sin32(now_ms / 220u) * 2 / 127;
-}
-
-static bool titan_surge(const kso_state_t *s) {
-    return s->last_press_ms != 0u &&
-           s->now_ms - s->last_press_ms < TITAN_SURGE_MS;
+    return kso_sin32(now_ms / 200u) * 2 / 127;
 }
 
 /* WPM supplies 0..120; a recent press adds a decaying 20-point surge. */
@@ -133,7 +165,7 @@ static void titan_sky(kso_canvas_t *c, uint32_t now_ms,
         uint32_t h = titan_hash(i + salt * 97u);
         int x = (int)((h >> 24) & 63u);
         int y = y0 + (int)((h >> 16) % (uint32_t)(y1 - y0 + 1));
-        int twinkle = kso_sin32(now_ms / 150u + ((h >> 8) & 31u));
+        int twinkle = kso_sin32(now_ms / 200u + ((h >> 8) & 31u));
         if (twinkle > 110) {
             kso_blit_mask(c, x - 2, y - 2, 5, 5, TITAN_SPARK, true);
         } else if (twinkle > -85) {
@@ -142,35 +174,38 @@ static void titan_sky(kso_canvas_t *c, uint32_t now_ms,
     }
 }
 
-/* One expanding, dashed elliptical ring sampled with the 32-step sine. */
+/* One expanding, dashed elliptical ring sampled with the 32-step sine.
+ * The dashes Bayer-fade over the second half of the ring's life. */
 static void titan_ring(kso_canvas_t *c, int cx, int cy, int radius,
                        uint32_t age, uint32_t salt) {
     int ry = radius * 3 / 4;
-    int old_x = cx + kso_sin32(0u) * radius / 127;
-    int old_y = cy + kso_sin32(8u) * ry / 127;
-    for (uint32_t i = 1u; i <= 32u; i++) {
-        int x = cx + kso_sin32(i) * radius / 127;
-        int y = cy + kso_sin32(i + 8u) * ry / 127;
+    int level = age < TITAN_RING_MS / 2u ? 16
+              : 16 - (int)((age - TITAN_RING_MS / 2u) * 16u /
+                           (TITAN_RING_MS / 2u));
+    for (uint32_t i = 0u; i < 32u; i++) {
         uint32_t dash = (i + age / 100u + salt * 2u) & 3u;
         bool draw = age < TITAN_RING_MS / 2u ? dash < 2u : dash == 0u;
-        if (draw) kso_line(c, old_x, old_y, x, y, true);
-        old_x = x;
-        old_y = y;
+        if (!draw) continue;
+        int x = cx + kso_sin32(i) * radius / 127;
+        int y = cy + kso_sin32(i + 8u) * ry / 127;
+        dither_px(c, x, y, level);
     }
 }
 
 static void titan_energy_rings(kso_canvas_t *c, uint32_t now_ms, int bob) {
     for (uint32_t i = 0u; i < 3u; i++) {
         uint32_t age = (now_ms + i * (TITAN_RING_MS / 3u)) % TITAN_RING_MS;
-        int radius = 15 + (int)(age * 25u / TITAN_RING_MS);
+        /* Ease-out expansion: rings burst outward, then drift to a stop. */
+        int radius = 15 + ease_out((int)(age * 256u / TITAN_RING_MS)) * 25 / 256;
         titan_ring(c, 32, 45 + bob, radius, age, i);
     }
 }
 
 /* Clear the shape out of the sky, then ink its rim and ordered inner dither.
- * A separate star pass follows so later clearing cannot erase spark arms. */
+ * `tex` (0..16) sets the interior Bayer density — it rises with typing
+ * power. A separate star pass follows so later clearing cannot erase arms. */
 static void titan_draw_shape(kso_canvas_t *c, uint32_t now_ms,
-                             int bob, bool close_up) {
+                             int bob, bool close_up, int tex) {
     int y0 = close_up ? 12 : 20;
     int y1 = close_up ? 58 : 115;
 
@@ -185,8 +220,8 @@ static void titan_draw_shape(kso_canvas_t *c, uint32_t now_ms,
                    !titan_inside(x, y + 1, close_up);
             if (edge) {
                 kso_px(c, x, y + bob, true);
-            } else if (((x + 2 * y) & 7) == 0 && ((x ^ y) & 3) != 0) {
-                kso_px(c, x, y + bob, true);
+            } else {
+                dither_px(c, x, y + bob, tex);
             }
         }
     }
@@ -201,7 +236,7 @@ static void titan_draw_shape(kso_canvas_t *c, uint32_t now_ms,
                            (close_up ? 0x9E37u : 0u));
             code = h >> 24;
             if ((code & 15u) != 0u) continue;
-            twinkle = kso_sin32(now_ms / 160u + ((h >> 8) & 31u));
+            twinkle = kso_sin32(now_ms / 200u + ((h >> 8) & 31u));
             if (twinkle <= -70) continue;
             kso_px(c, x, y + bob, true);
             if (twinkle > 108) {
@@ -224,7 +259,7 @@ static void titan_draw_shape(kso_canvas_t *c, uint32_t now_ms,
 
 static void titan_left_eye(kso_canvas_t *c, const kso_state_t *s,
                            int bob, bool surge) {
-    int pulse = kso_sin32(s->now_ms / 120u);
+    int pulse = kso_sin32(s->now_ms / 100u);
     kso_fill_rect(c, 22, 54 + bob, 21, 9, false);
     kso_line(c, 18, 51 + bob, 27, 53 + bob, true);
     kso_line(c, 46, 51 + bob, 37, 53 + bob, true);
@@ -244,7 +279,7 @@ static void titan_left_eye(kso_canvas_t *c, const kso_state_t *s,
 /* Low-angle eye: a wide seven-row slit with pulse rays and a surge cross. */
 static void titan_right_eye(kso_canvas_t *c, const kso_state_t *s,
                             int bob, bool surge) {
-    bool flare = surge || kso_sin32(s->now_ms / 110u) > 70;
+    bool flare = surge || kso_sin32(s->now_ms / 100u) > 70;
     kso_fill_rect(c, 14, 61 + bob, 36, 12, false);
     kso_line(c, 11, 59 + bob, 25, 62 + bob, true);
     kso_line(c, 53, 59 + bob, 39, 62 + bob, true);
@@ -274,13 +309,19 @@ static void titan_draw_wpm(kso_canvas_t *c, uint8_t wpm) {
 }
 
 static void render_left(kso_canvas_t *c, const kso_state_t *s) {
-    int bob = titan_bob(s->now_ms);
-    bool surge = titan_surge(s);
+    uint32_t press_age = s->last_press_ms != 0u
+                       ? s->now_ms - s->last_press_ms : UINT32_MAX;
+    bool surge = press_age < TITAN_SURGE_MS;
+    /* Anticipation: 1 px counter-dip during the first 100 ms of a press. */
+    int bob = titan_bob(s->now_ms) + (press_age < 100u ? 1 : 0);
+    /* Follow-through: the flare trails 100 ms past the surge window. */
+    bool flare = press_age < TITAN_SURGE_MS + 100u;
+    int power = titan_power(s);
 
     titan_sky(c, s->now_ms, 20, 112, 1u, 36u);
     titan_energy_rings(c, s->now_ms, bob);
-    titan_draw_shape(c, s->now_ms, bob, false);
-    titan_left_eye(c, s, bob, surge);
+    titan_draw_shape(c, s->now_ms, bob, false, 2 + power / 40);
+    titan_left_eye(c, s, bob, flare);
 
     /* The bust continues underneath this clip, then meets a crisp horizon. */
     kso_fill_rect(c, 0, TITAN_HORIZON_Y + 1, 64, 14, false);
@@ -292,13 +333,15 @@ static void render_left(kso_canvas_t *c, const kso_state_t *s) {
 }
 
 static void render_right(kso_canvas_t *c, const kso_state_t *s) {
-    int bob = titan_bob(s->now_ms);
-    bool surge = titan_surge(s);
+    uint32_t press_age = s->last_press_ms != 0u
+                       ? s->now_ms - s->last_press_ms : UINT32_MAX;
+    int bob = titan_bob(s->now_ms) + (press_age < 100u ? 1 : 0);
+    bool flare = press_age < TITAN_SURGE_MS + 100u;
     int power = titan_power(s);
 
     titan_sky(c, s->now_ms, 11, 90, 7u, 44u);
-    titan_draw_shape(c, s->now_ms, bob, true);
-    titan_right_eye(c, s, bob, surge);
+    titan_draw_shape(c, s->now_ms, bob, true, 2 + power / 40);
+    titan_right_eye(c, s, bob, flare);
 
     kso_fill_rect(c, 16, 1, 32, 9, false);
     kso_draw_text_centered(c, 32, 2, "TITAN", true);

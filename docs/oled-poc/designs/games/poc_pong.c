@@ -14,8 +14,36 @@
  *        court rails with marching seam dashes, L:R score.
  * Right: right paddle, big rally counter, best-rally readout, ball plus
  *        trail while the ball is on this half.
+ *
+ * Motion: paddles ease into each tracking step (ease_out sub-tick
+ *   interpolation) instead of jumping 2 px per tick; the ball keeps linear
+ *   flight (physics). Follow-through: trail dots fade with age via Bayer
+ *   dither. Anticipation: a 1-tick hold at the centre before each serve.
+ *   Hero = ball, support = paddles, texture = Bayer-dithered run light.
+ *   Sim step quantized to 100/200 ms.
  */
 #include "oled_canvas.h"
+
+/* --- Motion kit (docs/oled-poc/MOTION_SPEC.md): easing + Bayer dither --- */
+static const uint8_t BAYER4[16] = {
+     0,  8,  2, 10,
+    12,  4, 14,  6,
+     3, 11,  1,  9,
+    15,  7, 13,  5
+};
+
+/* t in [0,256] -> [0,256]; decelerate into rest (paddle tracking). */
+static int ease_out(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    return (kso_sin32((uint32_t)((t * 8) / 256)) * 256) / 127;
+}
+
+/* Ordered-dither pixel: lit when the Bayer threshold is below `level` (0..16). */
+static void dither_px(kso_canvas_t *c, int x, int y, int level) {
+    if (level <= 0) return;
+    if (level >= 16 || BAYER4[(y & 3) * 4 + (x & 3)] < level) kso_px(c, x, y, true);
+}
 
 #define COURT_TOP 16
 #define COURT_BOT 111
@@ -27,6 +55,9 @@
 
 static int      ball_x, ball_y, ball_vx, ball_vy;
 static int      pad_l, pad_r;
+static int      pad_l_prev, pad_r_prev;   /* motion: sub-tick paddle easing */
+static int      serve_hold;                /* motion: 1-tick serve anticipation */
+static uint32_t last_step_ms;
 static int      trail_x[TRAIL_N], trail_y[TRAIL_N];
 static uint32_t rally, best, score_l, score_r, sim_step, sim_last;
 static uint8_t  sim_init;
@@ -51,6 +82,7 @@ static void respawn(void) {
     ball_vx = (sim_step & 1u) ? ball_speed() : -ball_speed();
     ball_vy = (sim_step & 2u) ? 2 : -2;
     rally = 0;
+    serve_hold = 1;   /* anticipation: hold one tick at the centre before launch */
 }
 
 static void sim_step_one(void) {
@@ -62,8 +94,12 @@ static void sim_step_one(void) {
     trail_x[0] = ball_x;
     trail_y[0] = ball_y;
 
+    pad_l_prev = pad_l;
+    pad_r_prev = pad_r;
     move_pad(&pad_l, ball_y);
     move_pad(&pad_r, ball_y);
+
+    if (serve_hold > 0) { serve_hold--; return; }   /* anticipation hold */
 
     ball_x += ball_vx;
     ball_y += ball_vy;
@@ -100,10 +136,11 @@ static void sim_advance(const kso_state_t *s) {
         ball_vy = 2;
         pad_l = 64;
         pad_r = 64;
+        serve_hold = 1;
     }
     if (s->now_ms <= sim_last) return;
-    uint32_t step_ms = 120u - (uint32_t)s->wpm / 2u;
-    if (step_ms < 40u) step_ms = 40u;
+    uint32_t step_ms = (s->wpm < 100u) ? 200u : 100u;   /* quantized to 100 ms */
+    last_step_ms = step_ms;
     uint32_t steps = (s->now_ms - sim_last) / step_ms;
     if (steps > 512u) steps = 512u;   /* bound catch-up work; 512 ticks cover 20 s+ */
     for (uint32_t i = 0; i < steps; i++) sim_step_one();
@@ -150,23 +187,41 @@ static void draw_court(kso_canvas_t *c, const kso_state_t *s, int seam_x) {
 static void draw_ball_side(kso_canvas_t *c, int world_off) {
     for (int i = TRAIL_N - 1; i >= 0; i--) {
         int x = trail_x[i] - world_off;
-        if (x >= 0 && x < (int)KSO_WIDTH) kso_px(c, x, trail_y[i], true);
+        /* follow-through: trail dots fade with age via Bayer dither */
+        if (x >= 0 && x < (int)KSO_WIDTH) dither_px(c, x, trail_y[i], 16 - i * 4);
     }
     int x = ball_x - world_off;
     if (x >= 0 && x < (int)KSO_WIDTH) kso_fill_circle(c, x, ball_y, 2, true);
 }
 
-/* Blinking run light so a half is never frozen between sim steps. */
+/* Run light: Bayer-dithered breathing pulse on the 100 ms grid (texture). */
 static void run_light(kso_canvas_t *c, uint32_t now_ms) {
-    if (((now_ms / 170u) & 1u) == 0u) kso_fill_rect(c, 58, 120, 4, 4, true);
-    else kso_rect(c, 58, 120, 4, 4, true);
+    int lvl = 8 + kso_sin32(now_ms / 100u) * 8 / 127;   /* 0..16 */
+    kso_rect(c, 58, 120, 4, 4, true);
+    for (int j = 1; j < 3; j++)
+        for (int i = 1; i < 3; i++)
+            dither_px(c, 58 + i, 120 + j, lvl);
+}
+
+/* Sub-tick render fraction (0..256) since the last whole sim step. */
+static int sim_frac(const kso_state_t *s) {
+    if (last_step_ms == 0u) return 256;
+    uint32_t el = s->now_ms - sim_last;
+    if (el >= last_step_ms) return 256;
+    return (int)(el * 256u / last_step_ms);
+}
+
+/* Paddle render position: eases into each tracking step (ease_out). */
+static int pad_render(int prev, int cur, int fr) {
+    return prev + (cur - prev) * ease_out(fr) / 256;
 }
 
 static void render_left(kso_canvas_t *c, const kso_state_t *s) {
     sim_advance(s);
     kso_draw_text_centered(c, 32, 2, "PONG", true);
     draw_court(c, s, 59);
-    kso_fill_rect(c, PAD_L_X, pad_l - PAD_HALF, 3, PAD_HALF * 2 + 1, true);
+    kso_fill_rect(c, PAD_L_X, pad_render(pad_l_prev, pad_l, sim_frac(s)) - PAD_HALF,
+                  3, PAD_HALF * 2 + 1, true);
     draw_ball_side(c, 0);
     kso_hline(c, 2, 117, 60, true);
     kso_draw_text(c, 2, 120, "L", true);
@@ -187,7 +242,8 @@ static void render_right(kso_canvas_t *c, const kso_state_t *s) {
     };
     draw_big2(c, 15, 12, n);
     draw_court(c, s, 4);
-    kso_fill_rect(c, PAD_R_X, pad_r - PAD_HALF, 3, PAD_HALF * 2 + 1, true);
+    kso_fill_rect(c, PAD_R_X, pad_render(pad_r_prev, pad_r, sim_frac(s)) - PAD_HALF,
+                  3, PAD_HALF * 2 + 1, true);
     draw_ball_side(c, WORLD_W / 2);
     kso_hline(c, 2, 117, 60, true);
     kso_draw_text(c, 2, 120, "BEST", true);

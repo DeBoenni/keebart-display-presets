@@ -8,13 +8,24 @@
  *
  * Left:  a 4 px lattice against a 5 px lattice, drifting on both axes.
  * Right: a framed cell of stripes crossed with rings, and the WPM readout.
+ *
+ * Motion: all drift/sway clocks quantized to 100 ms (one step per frame).
+ * Hero: the crest line sweeping the field (left) / the beat cell (right).
+ * Support: the two lattices, readouts, pitch ruler. Texture: the lattices
+ * themselves — slow ambient drift. The crest no longer sweeps linearly: it
+ * eases across the field with ease-in-out over a 9000 ms cycle (slow at the
+ * edges, quick through the middle) and drags a Bayer-dithered ghost of its
+ * previous position one frame behind (follow-through). Restraint: the WPM /
+ * STEP readouts are telemetry and keep exact values — no easing on data.
  */
 #include "oled_canvas.h"
+#include "kso_motion.h"
 
 #define FIELD_TOP    6
 #define FIELD_BOT   99
 #define STRIPE_PITCH 3
 #define RING_STEP   96              /* squared-radius step between ring bands */
+#define CREST_CYCLE 9000u           /* eased crest sweep, quantized */
 
 /* Corner brackets frame the field and close it off above the labels. */
 static void brackets(kso_canvas_t *c) {
@@ -27,7 +38,8 @@ static void brackets(kso_canvas_t *c) {
     }
 }
 
-/* Dots on a fixed pitch, shifted by this lattice's own drift. */
+/* Dots on a fixed pitch, shifted by this lattice's own drift (quantized:
+ * one pixel per 100/200/300 ms). */
 static void lattice(kso_canvas_t *c, uint32_t clock, int pitch, uint32_t sx,
                     uint32_t sy, bool back) {
     int ox = (int)((clock / sx) % (uint32_t)pitch);
@@ -43,10 +55,18 @@ static void lattice(kso_canvas_t *c, uint32_t clock, int pitch, uint32_t sx,
     }
 }
 
-/* A dashed crest line sweeps the field once per pass and reads as the beat. */
-static void crest(kso_canvas_t *c, uint32_t clock) {
-    int y = FIELD_TOP + (int)((clock / 30u) % (uint32_t)(FIELD_BOT - FIELD_TOP));
-    for (int x = 1; x < (int)KSO_WIDTH; x += 3) kso_px(c, x, y, true);
+/* The crest line sweeps the field once per 9000 ms cycle with ease-in-out
+ * (slow at the edges, quick through the middle) and drags a Bayer-dithered
+ * ghost of its position one 100 ms frame behind (follow-through). */
+static void crest(kso_canvas_t *c, uint32_t now) {
+    int span = FIELD_BOT - FIELD_TOP;
+    int y = FIELD_TOP + kmo_ease_in_out_long(now % CREST_CYCLE, CREST_CYCLE) * span / 1000;
+    int y_prev = FIELD_TOP
+               + kmo_ease_in_out_long((now - 100u) % CREST_CYCLE, CREST_CYCLE) * span / 1000;
+    for (int x = 1; x < (int)KSO_WIDTH; x += 3) {
+        kso_px(c, x, y, true);
+        kmo_dither_px(c, x, y_prev, 6);
+    }
 }
 
 /* Comb of ticks at the two field pitches, so the legend states the ratio. */
@@ -66,10 +86,11 @@ static void dec3(char *out, uint32_t v) {
     out[3] = '\0';
 }
 
-/* Stripes kept only on every third ring band, so gaps stay wide open. */
+/* Stripes kept only on every third ring band, so gaps stay wide open.
+ * Sway and band clocks quantized to 100/200 ms. */
 static void stripe_cell(kso_canvas_t *c, uint32_t clock, int step, int cx, int cy) {
-    int sway = (int)((clock / 30u) % (uint32_t)STRIPE_PITCH);
-    int band0 = (int)((clock / 110u) % 3u);
+    int sway = (int)((clock / 100u) % (uint32_t)STRIPE_PITCH);
+    int band0 = (int)((clock / 200u) % 3u);
     for (int y = 14; y < 100; y++) {
         int dy = y - cy;
         for (int x = 4; x < 60; x++) {
@@ -84,8 +105,8 @@ static void stripe_cell(kso_canvas_t *c, uint32_t clock, int step, int cx, int c
 
 static void render_left(kso_canvas_t *c, const kso_state_t *s) {
     brackets(c);
-    lattice(c, s->now_ms, 4, 40u, 70u, false);
-    lattice(c, s->now_ms, 5, 55u, 90u, true);
+    lattice(c, s->now_ms, 4, 100u, 200u, false);
+    lattice(c, s->now_ms, 5, 200u, 300u, true);
     crest(c, s->now_ms);
     kso_draw_text_centered(c, 32, 102, "MOIRE", true);
     pitch_ruler(c, 112);

@@ -2,20 +2,72 @@
 /*
  * PoC 6 — "Christmas" (OLED 64x128, Sofle Choc Pro).
  *
- * Balanced mode: a calm ambient loop — star blink at 400 ms, light chase at
- * 300 ms, candle flicker at 100 ms — that leans in while typing: the star
- * sprouts extra diagonal twinkle rays right after a keypress, and the
- * TOYMAKER bar fills with wpm. Every pixel derives from (state, now_ms);
- * there is no persistent static state, so frames are deterministic.
+ * Balanced mode: a calm ambient loop — star twinkle on a 2000 ms eased
+ * cycle, light chase at 300 ms, candle flicker at 100 ms — that leans in
+ * while typing: the star sprouts extra diagonal twinkle rays right after a
+ * keypress, and the TOYMAKER bar fills with wpm. Every pixel derives from
+ * (state, now_ms); there is no persistent static state, so frames are
+ * deterministic.
  *
- * Left:  "NOEL" title, blinking diamond star with twinkle cross, tree built
+ * Left:  "NOEL" title, twinkling diamond star with twinkle cross, tree built
  *        from four stacked triangles (per-row hlines widening downward),
  *        trunk, eight chasing lights, two gift boxes with ribbon crosses.
  * Right: the same tree shape shifted down, dotted tinsel strands, a candle
  *        whose flame flickers from a hash of now_ms/100, "JOY" title and a
  *        TOYMAKER bar driven by wpm.
+ *
+ * Motion: decelerate family (ease_out/ease_in/ease_in_out on kso_sin32 per
+ *   MOTION_SPEC.md); every duration is a multiple of 100 ms.
+ *   HERO:    the star — 2000 ms cycle: 400 ms ease_out fade-in, 800 ms hold,
+ *            400 ms ease_in fade-out, 400 ms dark rest; on a fresh keypress
+ *            it dims for 100 ms (anticipation), flares diagonal rays on
+ *            ease_out over 300 ms, then settles them on ease_in_out over
+ *            200 ms (follow-through). Replaces the binary 400 ms blink.
+ *   SUPPORT: candle — 100 ms hash flicker plus a keypress flare (dip,
+ *            ease_out tip growth, ease_in_out settle); lights chase with
+ *            dithered brightness steps (16/12/8/4) rotating every 300 ms
+ *            instead of binary on/off.
+ *   TEXTURE: all fades are 4x4 Bayer dither (BAYER4).
+ *   Anchor:  trees, gifts, tinsel, titles and the TOYMAKER bar hold still
+ *            (restraint; telemetry gets no overshoot).
  */
 #include "oled_canvas.h"
+
+/* --- Motion helpers (docs/oled-poc/MOTION_SPEC.md) --- */
+
+/* 4x4 Bayer threshold matrix for 1-bit dithered fades (level 0..16). */
+static const uint8_t BAYER4[16] = {
+     0,  8,  2, 10,
+    12,  4, 14,  6,
+     3, 11,  1,  9,
+    15,  7, 13,  5
+};
+
+/* Dithered pixel: lit when the Bayer threshold is below `level` (0..16). */
+static void dpx(kso_canvas_t *c, int x, int y, int level) {
+    if (level <= 0) return;
+    if (level >= 16) { kso_px(c, x, y, true); return; }
+    if (BAYER4[((y & 3) << 2) | (x & 3)] < level) kso_px(c, x, y, true);
+}
+
+/* Ease-out (decelerate into rest): t in [0,256] -> [0,256]. */
+static int ease_out(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    return (kso_sin32((uint32_t)((t * 8) / 256)) * 256) / 127;
+}
+
+/* Ease-in (accelerate away): mirror of ease_out. */
+static int ease_in(int t) {
+    return 256 - ease_out(256 - t);
+}
+
+/* Ease-in-out (symmetric, slow ends): t in [0,256] -> [0,256]. */
+static int ease_in_out(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    return 128 - (kso_sin32((uint32_t)(t / 16) + 8u) * 128) / 127;
+}
 
 /* Half-width of the tree silhouette dy rows below its top (dy 0..55). */
 static int tree_half_width(int dy) {
@@ -35,20 +87,44 @@ static void tree_draw(kso_canvas_t *c, int cx, int top) {
     kso_fill_rect(c, cx - 2, top + 56, 4, 8, true);   /* trunk */
 }
 
-/* Blinking 4 px diamond star; twinkle cross, plus rays while typing. */
+/* Diamond star with twinkle cross on a 2000 ms eased dithered cycle;
+ * keypress adds anticipation dim, ease_out ray flare, ease_in_out settle. */
 static void star_draw(kso_canvas_t *c, int cx, int cy, const kso_state_t *s) {
-    if (((s->now_ms / 400u) & 1u) == 0u) return;      /* off phase */
-    kso_px(c, cx, cy - 1, true);                      /* diamond */
-    kso_px(c, cx - 1, cy, true);
-    kso_px(c, cx + 1, cy, true);
-    kso_px(c, cx, cy + 1, true);
-    kso_hline(c, cx - 4, cy, 9, true);                /* twinkle cross */
-    kso_vline(c, cx, cy - 4, 9, true);
-    if (s->now_ms - s->last_press_ms < 600u) {        /* fresh keypress */
-        kso_line(c, cx - 3, cy - 3, cx - 2, cy - 2, true);
-        kso_line(c, cx + 2, cy - 2, cx + 3, cy - 3, true);
-        kso_line(c, cx - 3, cy + 3, cx - 2, cy + 2, true);
-        kso_line(c, cx + 2, cy + 2, cx + 3, cy + 3, true);
+    uint32_t ph = s->now_ms % 2000u;
+    int level;
+    if (ph < 400u) level = (ease_out((int)(ph * 256u / 400u)) * 16) / 256;
+    else if (ph < 1200u) level = 16;
+    else if (ph < 1600u)
+        level = 16 - (ease_in((int)((ph - 1200u) * 256u / 400u)) * 16) / 256;
+    else level = 0;
+
+    uint32_t age = s->now_ms - s->last_press_ms;
+    int ray = 0;
+    if (age < 100u) {
+        level -= 6;                                   /* anticipation dim */
+        if (level < 0) level = 0;
+    } else if (age < 400u) {
+        ray = (ease_out((int)((age - 100u) * 256u / 300u)) * 16) / 256;
+    } else if (age < 600u) {
+        ray = 16 - (ease_in_out((int)((age - 400u) * 256u / 200u)) * 16) / 256;
+    }
+    if (level <= 0 && ray <= 0) return;
+
+    /* diamond + twinkle cross at the dithered level */
+    dpx(c, cx, cy - 1, level);
+    dpx(c, cx - 1, cy, level);
+    dpx(c, cx + 1, cy, level);
+    dpx(c, cx, cy + 1, level);
+    for (int d = -4; d <= 4; d++) {
+        dpx(c, cx + d, cy, level);
+        dpx(c, cx, cy + d, level);
+    }
+    /* diagonal rays on the keypress flare */
+    if (ray > 0) {
+        dpx(c, cx - 3, cy - 3, ray); dpx(c, cx - 2, cy - 2, ray);
+        dpx(c, cx + 2, cy - 2, ray); dpx(c, cx + 3, cy - 3, ray);
+        dpx(c, cx - 3, cy + 3, ray); dpx(c, cx - 2, cy + 2, ray);
+        dpx(c, cx + 2, cy + 2, ray); dpx(c, cx + 3, cy + 3, ray);
     }
 }
 
@@ -58,19 +134,21 @@ static const int8_t LIGHT_SPOTS[8][2] = {
     {24, 54}, {44, 57}, {21, 67}, {48, 71},
 };
 
-/* Lights chase in a 4-slot pattern: one in four is dark, rotating.
- * The tree body is solid, so a lit bulb is punched in as a dark ring
- * with a bright core; an unlit bulb leaves the tree untouched. */
+/* Lights chase with dithered brightness steps (16/12/8/4) rotating every
+ * 300 ms. The tree body is solid, so a bright bulb is punched in as a dark
+ * ring with a glowing core; dim bulbs blend into the tree. */
 static void lights_draw(kso_canvas_t *c, const kso_state_t *s) {
     for (int i = 0; i < 8; i++) {
-        if (((s->now_ms / 300u) + (uint32_t)i) % 4u == 0u) continue;
+        int level = 16 - 4 * (int)(((s->now_ms / 300u) + (uint32_t)i) % 4u);
         int x = LIGHT_SPOTS[i][0];
         int y = LIGHT_SPOTS[i][1];
-        kso_px(c, x - 1, y, false);              /* dark bulb ring */
-        kso_px(c, x + 1, y, false);
-        kso_px(c, x, y - 1, false);
-        kso_px(c, x, y + 1, false);
-        kso_px(c, x, y, true);                   /* glowing core */
+        if (level >= 8) {
+            kso_px(c, x - 1, y, false);              /* dark bulb ring */
+            kso_px(c, x + 1, y, false);
+            kso_px(c, x, y - 1, false);
+            kso_px(c, x, y + 1, false);
+        }
+        dpx(c, x, y, level);                         /* glowing core */
     }
 }
 
@@ -113,20 +191,31 @@ static uint32_t flame_hash(uint32_t t) {
     return h * 1274126177u;
 }
 
-/* Candle with a flame whose pixels flicker from a hash of now_ms/100. */
+/* Candle with a flame whose pixels flicker from a hash of now_ms/100, plus
+ * a keypress flare: 100 ms dip (anticipation), ease_out tip growth over
+ * 300 ms, ease_in_out settle over 200 ms (follow-through). */
 static void candle_draw(kso_canvas_t *c, int cx, int body_top, const kso_state_t *s) {
     kso_rect(c, cx - 3, body_top, 7, 18, true);       /* wax body */
     kso_vline(c, cx, body_top - 3, 3, true);          /* wick */
     uint32_t h = flame_hash(s->now_ms / 100u);
+    uint32_t age = s->now_ms - s->last_press_ms;
+    int flare = 0;
+    if (age >= 100u && age < 400u)
+        flare = (ease_out((int)((age - 100u) * 256u / 300u)) * 3) / 256;
+    else if (age >= 400u && age < 600u)
+        flare = 3 - (ease_in_out((int)((age - 400u) * 256u / 200u)) * 3) / 256;
+    int dip = age < 100u ? 1 : 0;                     /* anticipation */
     int fy = body_top - 4;                            /* flame bottom row */
     kso_px(c, cx, fy, true);                          /* flame core */
-    kso_px(c, cx, fy - 1, true);
+    if (!dip) kso_px(c, cx, fy - 1, true);
     if (h & 1u) kso_px(c, cx - 1, fy - 1, true);      /* side flare */
     if (h & 2u) kso_px(c, cx + 1, fy - 1, true);
     if (h & 4u) {                                    /* tall tip */
         kso_px(c, cx, fy - 2, true);
         if (h & 8u) kso_px(c, cx, fy - 3, true);     /* extra-tall flicker */
     }
+    for (int k = 0; k < flare; k++)                   /* keypress tip growth */
+        kso_px(c, cx, fy - 2 - k, true);
     if (h & 16u) kso_px(c, cx - 2, fy, true);         /* ember glow */
     else kso_px(c, cx + 2, fy, true);
 }

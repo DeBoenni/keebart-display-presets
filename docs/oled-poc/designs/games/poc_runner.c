@@ -11,16 +11,44 @@
  *        legs, obstacles scrolling in from the right, and the dotted jump arc.
  * Right: distance counter, speed bars from wpm, jump-height gauge plus a strip
  *        that counts down to the next slot crossing.
+ *
+ * Motion: the jump keeps its parabolic arc (quantized to a 400 ms window,
+ *   1100 ms slot period). Anticipation: 1 px crouch in the 100 ms before
+ *   take-off. Follow-through: Bayer-dithered landing dust decays with
+ *   ease_out over 100 ms, and the dotted arc trail fades with age. Hero =
+ *   runner, support = obstacles, texture = stars/skyline/ties. All rates
+ *   quantized to 100 ms (4 px/100 ms scroll).
  */
 #include "oled_canvas.h"
 
+/* --- Motion kit (docs/oled-poc/MOTION_SPEC.md): easing + Bayer dither --- */
+static const uint8_t BAYER4[16] = {
+     0,  8,  2, 10,
+    12,  4, 14,  6,
+     3, 11,  1,  9,
+    15,  7, 13,  5
+};
+
+/* t in [0,256] -> [0,256]; decelerate into rest (dust decay, settles). */
+static int ease_out(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    return (kso_sin32((uint32_t)((t * 8) / 256)) * 256) / 127;
+}
+
+/* Ordered-dither pixel: lit when the Bayer threshold is below `level` (0..16). */
+static void dither_px(kso_canvas_t *c, int x, int y, int level) {
+    if (level <= 0) return;
+    if (level >= 16 || BAYER4[(y & 3) * 4 + (x & 3)] < level) kso_px(c, x, y, true);
+}
+
 #define GROUND_Y  104
 #define SKY_Y     72                  /* distant horizon line                  */
-#define PX_MS     18u                 /* world scrolls one pixel per 18 ms     */
+#define SCROLL_PX_PER_100MS 4u        /* world scroll, quantized to 100 ms     */
 #define TRACK_PX  132u                /* repeating track: three slots          */
 #define GAP_PX    44u                 /* distance between two slots            */
-#define AIR_MS    420u                /* airborne time in ms                   */
-#define PERIOD_MS (GAP_PX * PX_MS)    /* 792 ms per slot                       */
+#define AIR_MS    400u                /* airborne time in ms (quantized)       */
+#define PERIOD_MS (GAP_PX * 100u / SCROLL_PX_PER_100MS)  /* 1100 ms per slot   */
 #define SPAN_MS   (AIR_MS / 2u)       /* half the flight, arc peak offset      */
 #define TRACK_PH  99u                 /* phase that parks a slot at the runner */
 #define PEAK_PX   20                  /* arc peak in pixels                    */
@@ -30,7 +58,7 @@
 static int jump_height(uint32_t now_ms) {
     uint32_t t = (now_ms + SPAN_MS) % PERIOD_MS;
     if (t >= AIR_MS) return 0;
-    return (int)(t * (AIR_MS - t) / 2200u);
+    return (int)(t * (AIR_MS - t) / 2000u);   /* peak 20 px at t=200 */
 }
 
 /* Fixed-width decimal digits, most significant first. */
@@ -52,7 +80,7 @@ static void draw_runner(kso_canvas_t *c, int x, int feet, uint32_t step) {
 }
 
 static void render_left(kso_canvas_t *c, const kso_state_t *s) {
-    uint32_t scroll = s->now_ms / PX_MS;
+    uint32_t scroll = (s->now_ms / 100u) * SCROLL_PX_PER_100MS;
 
     /* crescent moon: a disc with a shifted disc cut out of it */
     kso_fill_circle(c, 45, 17, 5, true);
@@ -61,7 +89,7 @@ static void render_left(kso_canvas_t *c, const kso_state_t *s) {
     /* stars, one hidden in three so the sky twinkles */
     static const uint8_t STAR[6][2] = { {8, 8}, {22, 16}, {34, 6}, {14, 28}, {56, 34}, {28, 40} };
     for (int i = 0; i < 6; i++) {
-        if (((s->now_ms / 420u) + (uint32_t)i) % 3u != 0u)
+        if (((s->now_ms / 400u) + (uint32_t)i) % 3u != 0u)
             kso_px(c, STAR[i][0], STAR[i][1], true);
     }
 
@@ -88,13 +116,25 @@ static void render_left(kso_canvas_t *c, const kso_state_t *s) {
         kso_hline(c, x + 1, GROUND_Y - h + 2, 4, true);
     }
 
-    /* dotted arc: the last four flight positions behind the runner */
+    /* dotted arc: the last four flight positions behind the runner,
+       fading with age (Bayer follow-through) */
     for (int k = 1; k <= 4; k++) {
-        int ay = GROUND_Y - jump_height(s->now_ms - (uint32_t)k * 90u);
-        if (ay < GROUND_Y) kso_px(c, 13 - k * 3, ay + 2, true);
+        int ay = GROUND_Y - jump_height(s->now_ms - (uint32_t)k * 100u);
+        if (ay < GROUND_Y) dither_px(c, 13 - k * 3, ay + 2, 16 - k * 3);
     }
 
-    draw_runner(c, 13, GROUND_Y - jump_height(s->now_ms), s->now_ms / 110u);
+    /* anticipation: 1 px crouch in the 100 ms before take-off;
+       follow-through: Bayer-dithered dust for 100 ms after landing */
+    uint32_t cyc = s->now_ms % PERIOD_MS;
+    uint32_t takeoff = PERIOD_MS - SPAN_MS;
+    int crouch = (cyc + 100u >= takeoff && cyc < takeoff) ? 1 : 0;
+    draw_runner(c, 13, GROUND_Y - jump_height(s->now_ms) + crouch, s->now_ms / 100u);
+    if (cyc >= SPAN_MS && cyc < SPAN_MS + 100u) {
+        int lvl = 16 - ease_out((int)((cyc - SPAN_MS) * 256u / 100u)) * 16 / 256;
+        dither_px(c, 11, GROUND_Y - 1, lvl);
+        dither_px(c, 15, GROUND_Y - 1, lvl);
+        dither_px(c, 18, GROUND_Y - 2, lvl / 2);
+    }
 
     kso_hline(c, 0, GROUND_Y, 64, true);
     /* sleeper ties on the track below the horizon, moving with the world */
@@ -105,7 +145,7 @@ static void render_left(kso_canvas_t *c, const kso_state_t *s) {
 }
 
 static void render_right(kso_canvas_t *c, const kso_state_t *s) {
-    uint32_t scroll = s->now_ms / PX_MS;
+    uint32_t scroll = (s->now_ms / 100u) * SCROLL_PX_PER_100MS;
     int jh = jump_height(s->now_ms);
 
     kso_draw_text_centered(c, 32, 4, "RUNNER", true);

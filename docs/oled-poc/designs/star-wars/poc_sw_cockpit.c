@@ -14,12 +14,48 @@
  *        is the route number. CAPS/NUM lamps report MALFUNCTION/HYPERDRIVE,
  *        last_key fills INPUT, and a six-digit odometer combines both halves'
  *        press counters. Long readouts use a zero-time marquee (static clip).
+ *
+ * Motion: ease-out on the throttle lever (decelerates into each WPM detent)
+ * and on engine bar ignition (staggered 100ms per bar, bottom-up). Hero =
+ * throttle lever throw on WPM change. Support = engine glow bars (Bayer-
+ * dithered fade-in over 200ms). Texture = static panel labels (no motion).
+ * Toggle switches get 100ms anticipation: the knob dips 1px before throwing.
+ * All durations quantized to 100ms.
  */
 #include "oled_canvas.h"
 
 #define CK_MAX_WPM     120u
 #define CK_ENGINE_BARS 6
 #define CK_ODO_MOD     1000000u
+#define CK_BAR_STAGGER_MS 100u
+#define CK_GLOW_FADE_MS  200u
+#define CK_TOGGLE_ANTIC_MS 100u
+
+/* ---- Motion utilities (MOTION_SPEC.md): easing + Bayer dither ---- */
+
+static const uint8_t BAYER4[16] = {
+     0,  8,  2, 10,
+    12,  4, 14,  6,
+     3, 11,  1,  9,
+    15,  7, 13,  5
+};
+
+/* t in [0,256] -> [0,256]: fast start, gentle settle (enters/landings). */
+static int ease_out(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    return (kso_sin32((uint32_t)((t * 8) / 256)) * 256) / 127;
+}
+
+/* Bayer-dithered fill: opacity 0..16 simulates gray on the 1-bit panel. */
+static void dither_fill(kso_canvas_t *c, int x, int y, int w, int h, int opacity) {
+    if (opacity <= 0) return;
+    if (opacity >= 16) { kso_fill_rect(c, x, y, w, h, true); return; }
+    for (int j = 0; j < h; j++)
+        for (int i = 0; i < w; i++)
+            if ((int)BAYER4[((y + j) & 3) * 4 + ((x + i) & 3)] < opacity)
+                kso_px(c, x + i, y + j, true);
+}
 
 static const uint8_t CK_MOD_BITS[4] = {
     KSO_MOD_CTRL, KSO_MOD_SHIFT, KSO_MOD_ALT, KSO_MOD_GUI
@@ -80,29 +116,46 @@ static uint32_t ck_combined_presses(const kso_state_t *s) {
             (s->right_presses % CK_ODO_MOD)) % CK_ODO_MOD;
 }
 
-static void ck_draw_engine(kso_canvas_t *c, uint8_t wpm) {
+static void ck_draw_engine(kso_canvas_t *c, uint8_t wpm, uint32_t press_age) {
     uint32_t level_wpm = ck_clamp_wpm(wpm);
     int level = (int)((level_wpm * CK_ENGINE_BARS + CK_MAX_WPM - 1u) /
                       CK_MAX_WPM);
 
-    /* Bars fill from the bottom upward; hash pixels form a restrained glow. */
+    /* Bars fill bottom-up; on a fresh press each bar ignites 100ms after the
+     * one below (stagger) with a 200ms Bayer fade-in, then holds solid. */
     for (int i = 0; i < CK_ENGINE_BARS; i++) {
         int y = 60 - i * 7;
         kso_rect(c, 39, y, 20, 4, true);
         if (i < level) {
+            uint32_t bar_start = (uint32_t)i * CK_BAR_STAGGER_MS;
+            int opacity = 16;
+            if (press_age < bar_start + CK_GLOW_FADE_MS) {
+                opacity = press_age > bar_start
+                    ? (int)((press_age - bar_start) * 16u / CK_GLOW_FADE_MS)
+                    : 0;
+            }
             uint8_t h = ck_hash8((uint32_t)i * 31u + level_wpm * 17u);
-            kso_fill_rect(c, 40, y + 1, 18, 2, true);
-            kso_px(c, 36, y + 1, true);
-            kso_px(c, 61, y + 2, true);
+            dither_fill(c, 40, y + 1, 18, 2, opacity);
+            kso_px(c, 36, y + 1, opacity > 8);
+            kso_px(c, 61, y + 2, opacity > 8);
             kso_px(c, 37 + (int)(h & 1u),
-                   y + (int)((h >> 1) & 1u), true);
+                   y + (int)((h >> 1) & 1u), opacity > 12);
         }
     }
 }
 
-static void ck_draw_throttle(kso_canvas_t *c, uint8_t wpm) {
+static void ck_draw_throttle(kso_canvas_t *c, uint8_t wpm, uint32_t press_age) {
     uint8_t gauge_wpm = ck_clamp_wpm(wpm);
     int lever_y = 62 - (int)((uint32_t)gauge_wpm * 36u / CK_MAX_WPM);
+
+    /* Anticipation: on a fresh press the grip dips 1px for 100ms, then eases
+     * back into its detent over 200ms (ease-out settle). */
+    if (press_age < CK_TOGGLE_ANTIC_MS) {
+        lever_y += 1;
+    } else if (press_age < CK_TOGGLE_ANTIC_MS + 200u) {
+        int t = (int)((press_age - CK_TOGGLE_ANTIC_MS) * 256u / 200u);
+        lever_y += (256 - ease_out(t)) / 256;
+    }
 
     kso_vline(c, 20, 25, 42, true);
     for (int i = 0; i < 5; i++) {
@@ -116,21 +169,23 @@ static void ck_draw_throttle(kso_canvas_t *c, uint8_t wpm) {
     kso_fill_round_rect(c, 13, lever_y, 14, 7, 2, true);
     kso_fill_rect(c, 16, lever_y + 2, 8, 3, false);
     kso_hline(c, 27, lever_y + 3, 8, true);
-    ck_draw_engine(c, wpm);
+    ck_draw_engine(c, wpm, press_age);
 }
 
 static void ck_draw_toggle(kso_canvas_t *c, int x, int y,
-                           const char *label, bool active) {
+                           const char *label, bool active, uint32_t press_age) {
+    /* Anticipation: knob dips 1px for 100ms after any press, then settles. */
+    int dip = (press_age < CK_TOGGLE_ANTIC_MS) ? 1 : 0;
     kso_draw_text_centered(c, x + 14, y, label, true);
-    kso_round_rect(c, x + 5, y + 11, 20, 7, 2, true);
+    kso_round_rect(c, x + 5, y + 11 + dip, 20, 7, 2, true);
     if (active) {
         /* A filled track, right-hand dark knob, and lamp mean ON. */
-        kso_fill_rect(c, x + 6, y + 12, 18, 5, true);
-        kso_fill_rect(c, x + 17, y + 12, 6, 5, false);
-        kso_fill_circle(c, x + 2, y + 14, 2, true);
+        kso_fill_rect(c, x + 6, y + 12 + dip, 18, 5, true);
+        kso_fill_rect(c, x + 17, y + 12 + dip, 6, 5, false);
+        kso_fill_circle(c, x + 2, y + 14 + dip, 2, true);
     } else {
-        kso_fill_rect(c, x + 7, y + 12, 6, 5, true);
-        kso_rect(c, x + 1, y + 12, 4, 4, true);
+        kso_fill_rect(c, x + 7, y + 12 + dip, 6, 5, true);
+        kso_rect(c, x + 1, y + 12 + dip, 4, 4, true);
     }
 }
 
@@ -162,11 +217,14 @@ static void ck_draw_odometer(kso_canvas_t *c, uint32_t total) {
 }
 
 static void render_left(kso_canvas_t *c, const kso_state_t *s) {
+    uint32_t press_age = s->last_press_ms != 0u
+        ? s->now_ms - s->last_press_ms : UINT32_MAX;
+
     kso_draw_text_centered(c, 32, 2, "THROTTLE", true);
     kso_hline(c, 2, 11, 60, true);
     kso_draw_text(c, 2, 15, "THR", true);
     kso_draw_text_centered(c, 45, 15, "ENGINE", true);
-    ck_draw_throttle(c, s->wpm);
+    ck_draw_throttle(c, s->wpm, press_age);
 
     kso_draw_text(c, 2, 71, "WPM", true);
     ck_draw_u8(c, 44, 71, s->wpm);
@@ -176,7 +234,7 @@ static void render_left(kso_canvas_t *c, const kso_state_t *s) {
         int x = 2 + (i & 1) * 32;
         int y = 84 + (i >> 1) * 20;
         bool active = (s->mods & CK_MOD_BITS[i]) != 0;
-        ck_draw_toggle(c, x, y, CK_SWITCH_LABELS[i], active);
+        ck_draw_toggle(c, x, y, CK_SWITCH_LABELS[i], active, press_age);
     }
     kso_hline(c, 2, 125, 60, true);
 }

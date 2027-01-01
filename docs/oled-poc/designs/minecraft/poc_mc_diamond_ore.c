@@ -10,7 +10,9 @@
  * Motion: crosshair glides between blocks (ease-in-out) and its brackets
  * clench on each press (ease-out); the pickup pops up with overshoot
  * (ease-out-back) and bobs on a sine; the +1 flash rises as it fades; all
- * periods quantized to 100 ms frames.
+ * periods quantized to 100 ms frames. The ore sparkles, the sparkle field
+ * and the +1 popup fade through the 4x4 Bayer matrix (kmo_dither_px /
+ * kmo_fade_out_level) instead of hard on/off blinks.
  */
 #include "oled_canvas.h"
 #include "kso_motion.h"
@@ -62,16 +64,17 @@ static void do_ores(kso_canvas_t *c, const kso_state_t *s) {
             do_gem(c, cx, cy, core + 2, true);
             do_gem(c, cx, cy, core, false);
             kso_px(c, cx, cy, true);
-            /* hash sparkle: a plus that blinks on a per-block period */
-            if (((s->now_ms / 300u + h) % 4u) == 0u) {
-                int sx = bx * DO_BS + 2 + (int)(h % 11u);
-                int sy = by * DO_BS + 2 + (int)((h >> 9) % 11u);
-                kso_px(c, sx, sy, true);
-                kso_px(c, sx + 1, sy, true);
-                kso_px(c, sx - 1, sy, true);
-                kso_px(c, sx, sy + 1, true);
-                kso_px(c, sx, sy - 1, true);
-            }
+            /* hash sparkle: a plus whose density twinkles through the Bayer
+               matrix on a per-block phase (was a hard on/off blink) */
+            uint32_t tw = (s->now_ms / 100u + h) % 32u;
+            int lvl = tw < 16u ? 16 - (int)tw : (int)tw - 16;
+            int sx = bx * DO_BS + 2 + (int)(h % 11u);
+            int sy = by * DO_BS + 2 + (int)((h >> 9) % 11u);
+            kmo_dither_px(c, sx, sy, lvl);
+            kmo_dither_px(c, sx + 1, sy, lvl);
+            kmo_dither_px(c, sx - 1, sy, lvl);
+            kmo_dither_px(c, sx, sy + 1, lvl);
+            kmo_dither_px(c, sx, sy - 1, lvl);
         }
     }
 }
@@ -131,12 +134,14 @@ static void do_sparkles(kso_canvas_t *c, const kso_state_t *s, uint32_t seed, in
                         int y0, int y1) {
     for (int i = 0; i < count; i++) {
         uint32_t h = do_hash((uint32_t)i * 2u + seed);
-        if (((s->now_ms / 200u + h) % 5u) != 0u) continue;
         int x = 2 + (int)(h % 60u);
         int y = y0 + (int)((h >> 8) % (uint32_t)(y1 - y0));
-        kso_px(c, x, y, true);
-        kso_px(c, x + 1, y, true);
-        kso_px(c, x, y + 1, true);
+        /* Bayer-dithered twinkle (was a hard on/off blink) */
+        uint32_t tw = (s->now_ms / 100u + h) % 32u;
+        int lvl = tw < 16u ? 16 - (int)tw : (int)tw - 16;
+        kmo_dither_px(c, x, y, lvl);
+        kmo_dither_px(c, x + 1, y, lvl);
+        kmo_dither_px(c, x, y + 1, lvl);
     }
 }
 
@@ -170,6 +175,21 @@ static void do_big_u32(kso_canvas_t *c, int cx, int y, uint32_t v, int scale) {
     }
 }
 
+/* Text drawn through the Bayer matrix so it can fade (1-bit "opacity"). */
+static void do_dither_text(kso_canvas_t *c, int x, int y, const char *text, int level) {
+    for (; *text; text++, x += 6) {
+        unsigned char u = (unsigned char)*text;
+        if (u < 32u || u > 126u) u = '?';
+        const uint8_t *cols = KSO_FONT_5X7[u - 32u];
+        for (int col = 0; col < 5; col++) {
+            uint8_t bits = cols[col];
+            for (int row = 0; row < 7; row++) {
+                if (bits & (uint8_t)(1u << row)) kmo_dither_px(c, x + col, y + row, level);
+            }
+        }
+    }
+}
+
 static void do_render_left(kso_canvas_t *c, const kso_state_t *s) {
     do_wall(c);
     do_ores(c, s);
@@ -196,10 +216,12 @@ static void do_render_right(kso_canvas_t *c, const kso_state_t *s) {
 
     do_big_u32(c, 32, 46, shown, 2);
 
-    if (delta < 500u && ((s->now_ms / 100u) % 2u) == 0u) {
-        /* +1 rises with ease-out as it blinks (follow-through) */
+    if (delta < 500u) {
+        /* +1 rises with ease-out while fading through the Bayer matrix
+           (follow-through; was a hard on/off blink) */
         int rise = kmo_ease_out(delta, 500u) * 6 / 1000;
-        kso_draw_text_centered(c, 32, 68 - rise, "+1", true);
+        int lvl = kmo_fade_out_level(delta, 500u);
+        do_dither_text(c, 32 - kso_text_width("+1") / 2, 68 - rise, "+1", lvl);
     }
 
     do_sparkles(c, s, 11u, 14, 80, 108);

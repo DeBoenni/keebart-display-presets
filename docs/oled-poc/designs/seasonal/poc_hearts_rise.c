@@ -7,15 +7,65 @@
  * Every phase is hashed from the heart index, never from a random source.
  *
  * Left:  twelve hearts in three sprite sizes (5x4, 9x7, 13x10) rising and
- *        wrapping on hashed speeds and phases, swaying on a sine, and drawn
- *        every other row near the top so they fade out instead of popping.
+ *        wrapping on hashed speeds and phases, swaying on a sine, and
+ *        dissolving into the top edge on a Bayer dither.
  * Right: one large heart outline pulsing at a wpm-derived rate, the key
  *        count, a scrolling beat trace and the BPM that drives it.
+ *
+ * Motion: decelerate family (ease_out/ease_in/ease_in_out on kso_sin32 per
+ *   MOTION_SPEC.md); every duration is a multiple of 100 ms.
+ *   HERO:    the outline heart's beat — period quantized to 100 ms from
+ *            BPM = 45 + wpm (clamped 180), shaped as anticipation dip
+ *            (r 6->5), ease_out expansion (5->7), ease_in_out settle
+ *            (7->6), hold; replaces the raw sine radius.
+ *   SUPPORT: rising hearts — per-heart durations 6000..8000 ms shortened
+ *            by typing in 300 ms steps, sine sway arcs, and a Bayer-
+ *            dithered ease_in fade over the top 26 rows (replaces the old
+ *            every-other-row thinning).
+ *   TEXTURE: the scrolling beat trace — a continuous loop, the one place
+ *            linear motion is allowed.
+ *   Anchor:  PULSE/BPM/KEYS/BEAT labels and the floor dots hold still.
  */
 #include "oled_canvas.h"
 
+/* --- Motion helpers (docs/oled-poc/MOTION_SPEC.md) --- */
+
+/* 4x4 Bayer threshold matrix for 1-bit dithered fades (level 0..16). */
+static const uint8_t BAYER4[16] = {
+     0,  8,  2, 10,
+    12,  4, 14,  6,
+     3, 11,  1,  9,
+    15,  7, 13,  5
+};
+
+/* Dithered pixel: lit when the Bayer threshold is below `level` (0..16). */
+static void dpx(kso_canvas_t *c, int x, int y, int level) {
+    if (level <= 0) return;
+    if (level >= 16) { kso_px(c, x, y, true); return; }
+    if (BAYER4[((y & 3) << 2) | (x & 3)] < level) kso_px(c, x, y, true);
+}
+
+/* Ease-out (decelerate into rest): t in [0,256] -> [0,256]. */
+static int ease_out(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    return (kso_sin32((uint32_t)((t * 8) / 256)) * 256) / 127;
+}
+
+/* Ease-in (accelerate away): mirror of ease_out. */
+static int ease_in(int t) {
+    return 256 - ease_out(256 - t);
+}
+
+/* Ease-in-out (symmetric, slow ends): t in [0,256] -> [0,256]. */
+static int ease_in_out(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    return 128 - (kso_sin32((uint32_t)(t / 16) + 8u) * 128) / 127;
+}
+
 #define HR_COUNT 12
-#define HR_FADE  26           /* above this row a heart keeps every other row */
+#define HR_FADE  26           /* above this row a heart fades out on a dither */
 
 /* Three const sprites, MSB first, one row of stride (w + 7) / 8 bytes. */
 static const uint8_t HEART_S[4] = {0x50, 0xF8, 0x70, 0x20};            /* 5x4 */
@@ -38,15 +88,20 @@ static const hr_sprite_t HR_SPR[3] = {
     {5, 4, HEART_S}, {9, 7, HEART_M}, {13, 10, HEART_L}
 };
 
-/* Sprite blit that thins itself out above the fade row, so a heart dissolves
-   into the top edge over its last few rows of travel. */
+/* Sprite blit that dissolves into the top edge on a Bayer dither: rows
+ * above HR_FADE fade on an ease_in curve instead of popping at the wrap. */
 static void blit_rising(kso_canvas_t *c, int x, int y, const hr_sprite_t *sp) {
     int stride = (sp->w + 7) / 8;
     for (int j = 0; j < sp->h; j++) {
         int yy = y + j;
         if (yy < 0 || yy >= (int)KSO_HEIGHT) continue;
-        if (yy < HR_FADE && (yy & 1) != 0) continue;
-        kso_blit_mask(c, x, yy, sp->w, 1, sp->rows + j * stride, true);
+        int level = 16;
+        if (yy < HR_FADE)
+            level = 16 - (ease_in((HR_FADE - yy) * 256 / HR_FADE) * 16) / 256;
+        for (int i = 0; i < sp->w; i++) {
+            if (sp->rows[j * stride + (i >> 3)] & (uint8_t)(0x80u >> (i & 7)))
+                dpx(c, x + i, yy, level);
+        }
     }
 }
 
@@ -60,16 +115,44 @@ static void heart_fill(kso_canvas_t *c, int cx, int cy, int r, bool on) {
     }
 }
 
+/* Beat period in ms, quantized to 100 ms: BPM = 45 + wpm (clamped 180). */
+static uint32_t beat_period(const kso_state_t *s) {
+    uint32_t bpm = 45u + (uint32_t)s->wpm;
+    if (bpm > 180u) bpm = 180u;
+    uint32_t period = (60000u / bpm + 50u) / 100u * 100u;
+    if (period < 300u) period = 300u;
+    return period;
+}
+
+/* Eased pulse offset 0..2 over one period: anticipation dip to 0,
+ * ease_out expansion to 2, ease_in_out settle to 1, hold at 1. */
+static int pulse_off(uint32_t now, uint32_t period) {
+    uint32_t ph = now % period;
+    uint32_t p1 = period / 4u;
+    uint32_t p2 = period / 2u;
+    uint32_t p3 = (period * 3u) / 4u;
+    if (ph < p1)
+        return 1 - (ease_in_out((int)(ph * 256u / p1)) * 1) / 256;
+    if (ph < p2)
+        return (ease_out((int)((ph - p1) * 256u / (p2 - p1))) * 2) / 256;
+    if (ph < p3)
+        return 2 - (ease_in_out((int)((ph - p2) * 256u / (p3 - p2))) * 1) / 256;
+    return 1;
+}
+
 static void render_left(kso_canvas_t *c, const kso_state_t *s) {
     uint32_t t = s->now_ms;
     int lift = (int)s->wpm / 45;                    /* typing speeds the column */
 
     for (int i = 0; i < HR_COUNT; i++) {
         const hr_sprite_t *sp = &HR_SPR[i % 3];
-        int step = 40 + (i * 13) % 22 - lift * 6;   /* ms per pixel, 14 or more */
-        if (step < 14) step = 14;
+        /* per-heart duration 6000..8000 ms, shortened by typing in 300 ms
+         * steps, floored at 2000 ms */
+        uint32_t dur = 6000u + (uint32_t)(i % 5) * 500u - (uint32_t)lift * 300u;
+        if (dur < 2000u) dur = 2000u;
         int span = (int)KSO_HEIGHT + sp->h + 8;
-        int pos = (int)((t / (uint32_t)step + (uint32_t)(i * 29)) % (uint32_t)span);
+        uint32_t ph = (t + (uint32_t)(i * 290)) % dur;
+        int pos = (int)(ph * 256u / dur) * span / 256;
         int y = (int)KSO_HEIGHT + 3 - pos;
         int sway = kso_sin32(t / 900u + (uint32_t)i * 5u) * 4 / 127;
         int x = 1 + (i * 17) % 50 + sway;
@@ -84,9 +167,8 @@ static void render_left(kso_canvas_t *c, const kso_state_t *s) {
 static void render_right(kso_canvas_t *c, const kso_state_t *s) {
     uint32_t bpm = 45u + s->wpm;                   /* 45..180 */
     if (bpm > 180u) bpm = 180u;
-    uint32_t period = 60000u / bpm;                /* 333..1333 ms, never zero */
-    uint32_t phase = ((s->now_ms % period) * 32u) / period;
-    int r = 6 + kso_sin32(phase) / 85;             /* lobe radius 5..7 */
+    uint32_t period = beat_period(s);
+    int r = 5 + pulse_off(s->now_ms, period);       /* lobe radius 5..7 */
 
     kso_draw_text_centered(c, 32, 1, "PULSE", true);
     heart_fill(c, 32, 38, r, true);                /* outline: fill, then cut */

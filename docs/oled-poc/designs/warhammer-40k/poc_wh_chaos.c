@@ -6,6 +6,16 @@
  * keys adding spin, jitter, and unstable whispers. All artwork is original
  * procedural geometry; no franchise sprites, logos, or character designs.
  *
+ * Motion: a deliberate 4 s hero beat on top of the continuous loops. HERO:
+ * the warp surge — every 4000 ms an ease-out shock ring expands from the
+ * core, revealed in four 100 ms arc segments (stagger cap 400 ms) while
+ * Bayer-fading as it travels; a 100 ms afterglow follows it (follow-
+ * through). Anticipation: the star core contracts 1-2 px during the frame
+ * before each surge. SUPPORT: starburst pulse and tentacle waves.
+ * TEXTURE: counter-rotating rings and dust (continuous loops, linear per
+ * spec). Surge beats are multiples of 100 ms; ambient oscillator rates are
+ * continuous-loop exemptions.
+ *
  * Left:  five checkerboard-dither rings counter-rotate around a dark eye;
  *        a slow sine breathes the eight-point star while curved tentacles
  *        reach through the outer rings.
@@ -15,6 +25,44 @@
 #include "oled_canvas.h"
 
 #define WH_RING_COUNT 5
+#define WH_SURGE_CYCLE_MS 4000u
+#define WH_SURGE_MS       800u
+
+/* --- Motion language (docs/oled-poc/MOTION_SPEC.md) --------------------
+ * Easing helpers on the integer sine, 4x4 Bayer dither for 1-bit fades.
+ * Surge beat durations are multiples of 100 ms (one frame at 10 fps);
+ * ambient oscillator rates stay continuous-loop exemptions.
+ * -------------------------------------------------------------------- */
+
+/* 4x4 Bayer matrix: simulated opacity 0..16 on a 1-bit panel. */
+static const uint8_t BAYER4[16] = {
+     0,  8,  2, 10,
+    12,  4, 14,  6,
+     3, 11,  1,  9,
+    15,  7, 13,  5
+};
+
+/* True when pixel (x, y) lights at the given dither opacity (0..16). */
+static bool bayer_lit(int x, int y, int opacity) {
+    if (opacity <= 0) return false;
+    if (opacity >= 16) return true;
+    return BAYER4[(y & 3) * 4 + (x & 3)] < opacity;
+}
+
+/* Ease-out (decelerate into rest): t in [0, 256] -> [0, 256]. */
+static int ease_out(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    int phase = (t * 8) / 256;  /* first quarter of the sine table */
+    return (kso_sin32((uint32_t)phase) * 256) / 127;
+}
+
+/* Ease-in (accelerate away): for exits and fade-outs. */
+static int ease_in(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    return 256 - ease_out(256 - t);
+}
 
 /* Annulus limits are squared radii, avoiding a square root per pixel. */
 static const uint16_t WH_RING_LO[WH_RING_COUNT] = {
@@ -212,9 +260,10 @@ static void wh_core(kso_canvas_t *c, int cx, int cy, int eye_r,
     kso_px(c, gx, gy, true);
 }
 
-/* Eight original geometric points; the right half uses the larger solid form. */
+/* Eight original geometric points; the right half uses the larger solid form.
+ * contract is the 1-frame anticipation squeeze before each warp surge. */
 static void wh_starburst(kso_canvas_t *c, int cx, int cy, uint32_t now_ms,
-                         int boost, bool large) {
+                         int boost, bool large, int contract) {
     int base = large ? 30 : 22;
     int amplitude = large ? 4 : 5;
     int inner = large ? 10 : 7;
@@ -222,7 +271,7 @@ static void wh_starburst(kso_canvas_t *c, int cx, int cy, uint32_t now_ms,
     int eye_r = large ? 8 : 6;
     uint32_t pulse_rate = boost > 0 ? 90u : (large ? 150u : 180u);
     int pulse = kso_sin32(now_ms / pulse_rate + (large ? 3u : 0u));
-    int radius = base + pulse * amplitude / 127;
+    int radius = base + pulse * amplitude / 127 - contract * 2;
     uint32_t rotation = (now_ms / (boost > 0 ? 80u : 240u)) & 3u;
 
     for (int i = 0; i < 8; i++) {
@@ -231,7 +280,7 @@ static void wh_starburst(kso_canvas_t *c, int cx, int cy, uint32_t now_ms,
         wh_star_ray(c, cx, cy, (uint32_t)i * 4u + rotation,
                     inner, length, width, large);
     }
-    wh_core(c, cx, cy, eye_r, now_ms, boost);
+    wh_core(c, cx, cy, eye_r - contract, now_ms, boost);
 }
 
 /* Eight segmented, sine-bent tentacles with optional geometric barbs. */
@@ -292,16 +341,46 @@ static void wh_glitch_text(kso_canvas_t *c, int cx, int y, const char *text,
     }
 }
 
+/* HERO beat: every 4 s the maelstrom exhales. An ease-out shock ring
+ * expands from the core, revealed in four 100 ms arc segments (stagger
+ * radiating around the focal point, 400 ms cap) while Bayer-fading as it
+ * travels; a 100 ms afterglow settles one frame later (follow-through). */
+static void wh_surge(kso_canvas_t *c, int cx, int cy, uint32_t cycle) {
+    if (cycle >= WH_SURGE_MS + 100u) return;
+    int radius;
+    int opacity;
+    if (cycle < WH_SURGE_MS) {
+        radius = 6 + ease_out((int)(cycle * 256u / WH_SURGE_MS)) * 26 / 256;
+        opacity = 16 - ease_in((int)(cycle * 256u / WH_SURGE_MS)) * 16 / 256;
+    } else {
+        radius = 32;
+        opacity = 8 - ease_in((int)((cycle - WH_SURGE_MS) * 256u / 100u)) * 8 / 256;
+    }
+    for (uint32_t a = 0; a < 32u; a++) {
+        uint32_t seg_delay = (a / 8u) * 100u;
+        int x;
+        int y;
+        if (cycle < seg_delay) continue;  /* staggered arc reveal */
+        x = cx + kso_sin32(a + 8u) * radius / 127;
+        y = cy + kso_sin32(a) * radius / 127;
+        if (bayer_lit(x, y, opacity)) kso_px(c, x, y, true);
+    }
+}
+
 static void render_left(kso_canvas_t *c, const kso_state_t *s) {
     int boost = wh_mod_level(s->mods);
     int cx = 32 + wh_jitter(s->now_ms, boost, 3u);
     int cy = 64 + wh_jitter(s->now_ms, boost, 19u);
+    uint32_t cycle = s->now_ms % WH_SURGE_CYCLE_MS;
+    /* Anticipation: the core contracts for one frame before each surge. */
+    int contract = cycle >= WH_SURGE_CYCLE_MS - 100u ? 1 : 0;
 
     wh_dust(c, s->now_ms, boost, 0, 128, 17u);
     wh_rings(c, cx, cy, s->now_ms, boost, WH_RING_COUNT, 0, 127, false);
     wh_ring_edges(c, cx, cy, s->now_ms, boost, WH_RING_COUNT, false);
     wh_tentacles(c, cx, cy, s->now_ms, boost, 40, 76, false);
-    wh_starburst(c, cx, cy, s->now_ms, boost, false);
+    wh_starburst(c, cx, cy, s->now_ms, boost, false, contract);
+    wh_surge(c, cx, cy, cycle);
 
     /* A small cleared caption lane keeps the full-screen field readable. */
     kso_fill_rect(c, 0, 114, 64, 14, false);
@@ -313,12 +392,15 @@ static void render_right(kso_canvas_t *c, const kso_state_t *s) {
     int boost = wh_mod_level(s->mods);
     int cx = 32 + wh_jitter(s->now_ms, boost, 5u);
     int cy = 54 + wh_jitter(s->now_ms, boost, 23u);
+    uint32_t cycle = s->now_ms % WH_SURGE_CYCLE_MS;
+    int contract = cycle >= WH_SURGE_CYCLE_MS - 100u ? 1 : 0;
 
     wh_dust(c, s->now_ms, boost, 10, 100, 71u);
     wh_rings(c, cx, cy, s->now_ms, boost, 4, 10, 99, true);
     wh_ring_edges(c, cx, cy, s->now_ms, boost, 4, true);
     wh_tentacles(c, cx, cy, s->now_ms, boost, 30, 49, true);
-    wh_starburst(c, cx, cy, s->now_ms, boost, true);
+    wh_starburst(c, cx, cy, s->now_ms, boost, true, contract);
+    wh_surge(c, cx, cy, cycle);
 
     kso_fill_rect(c, 0, 0, 64, 10, false);
     kso_draw_text_centered(c, 32, 2, "CHAOS", true);

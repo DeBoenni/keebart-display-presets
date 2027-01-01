@@ -14,18 +14,47 @@
  *        speed dashes.
  * Right: gap scorer, a beat-pulsing flap bar, one bob period plotted with a
  *        bar riding the live phase, amplitude and period digits, WPM.
+ *
+ * Motion: hero = bird on its sine bob (gap columns still open exactly where
+ *   the bird will be); support = wing bar and flap bar, which now ease
+ *   between frames with ease_in_out on a 200 ms beat (100 ms transition +
+ *   100 ms hold) instead of snapping; texture = ground dashes + a Bayer-
+ *   dithered afterglow trailing the live phase bar. Scroll and bob rates
+ *   quantized to 100 ms (4 px/100 ms, 200 ms per sine step).
  */
 #include "oled_canvas.h"
+
+/* --- Motion kit (docs/oled-poc/MOTION_SPEC.md): easing + Bayer dither --- */
+static const uint8_t BAYER4[16] = {
+     0,  8,  2, 10,
+    12,  4, 14,  6,
+     3, 11,  1,  9,
+    15,  7, 13,  5
+};
+
+/* t in [0,256] -> [0,256]; symmetric ease (moves, wing beats). */
+static int ease_in_out(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    int c = kso_sin32((uint32_t)((t * 16) / 256 + 8));   /* cos: 127 -> -127 */
+    return 128 - (c * 128) / 127;
+}
+
+/* Ordered-dither pixel: lit when the Bayer threshold is below `level` (0..16). */
+static void dither_px(kso_canvas_t *c, int x, int y, int level) {
+    if (level <= 0) return;
+    if (level >= 16 || BAYER4[(y & 3) * 4 + (x & 3)] < level) kso_px(c, x, y, true);
+}
 
 #define BIRD_X    15
 #define BIRD_CY   58
 #define BOB_AMP   32
-#define BOB_DIV   220u   /* ms per sine step, so one bob period is 7040 ms */
+#define BOB_DIV   200u   /* ms per sine step, so one bob period is 6400 ms */
 #define BOB_PERIOD (32u * BOB_DIV)
 #define SPACING   26     /* px between pipe columns */
 #define PIPE_W    8      /* px across one shaft, walls included */
 #define GAP_HALF  11     /* half height of the opening the bird flies through */
-#define SCROLL_MS 26u    /* ms per pixel of right-to-left scroll */
+#define SCROLL_PX_PER_100MS 4u   /* right-to-left scroll, quantized */
 #define GROUND_Y  118
 
 static int clamp_i(int v, int lo, int hi) {
@@ -45,8 +74,8 @@ static int bird_y(uint32_t t) {
    where the bird itself will be when it gets there. */
 static int gap_for(uint32_t t, int x) {
     int dx = x - BIRD_X;
-    uint32_t arrive = dx >= 0 ? t + (uint32_t)dx * SCROLL_MS
-                              : t - (uint32_t)(-dx) * SCROLL_MS;
+    uint32_t arrive = dx >= 0 ? t + (uint32_t)dx * 100u / SCROLL_PX_PER_100MS
+                              : t - (uint32_t)(-dx) * 100u / SCROLL_PX_PER_100MS;
     return bird_y(arrive);
 }
 
@@ -86,11 +115,17 @@ static void draw_num(kso_canvas_t *c, int cx, int y, int v, int scale) {
     draw_scaled_text(c, cx, y, text, scale, true);
 }
 
-/* Body, beak and a wing bar that snaps between two frames on the beat. */
+/* Body, beak and a wing bar that eases between frames on a 200 ms beat
+   (100 ms ease_in_out transition + 100 ms hold) instead of snapping. */
 static void draw_bird(kso_canvas_t *c, uint32_t t, int by) {
     kso_fill_circle(c, BIRD_X, by, 4, true);
-    if ((t / 130u) & 1u) kso_fill_rect(c, BIRD_X - 7, by - 4, 6, 2, true);
-    else kso_fill_rect(c, BIRD_X - 7, by + 3, 6, 2, true);
+    uint32_t beat = t / 200u;
+    uint32_t bph = t % 200u;
+    int target = (beat & 1u) ? 3 : -4;      /* down : up */
+    int prev = (beat & 1u) ? -4 : 3;
+    int blend = bph < 100u ? ease_in_out((int)(bph * 256u / 100u)) : 256;
+    int off = prev + (target - prev) * blend / 256;
+    kso_fill_rect(c, BIRD_X - 7, by + off, 6, 2, true);
     kso_px(c, BIRD_X + 5, by, true);
     kso_px(c, BIRD_X + 5, by + 1, true);
     kso_px(c, BIRD_X + 2, by - 2, false);
@@ -98,7 +133,7 @@ static void draw_bird(kso_canvas_t *c, uint32_t t, int by) {
 
 static void render_left(kso_canvas_t *c, const kso_state_t *s) {
     uint32_t t = s->now_ms;
-    int scroll = (int)(t / SCROLL_MS);
+    int scroll = (int)((t / 100u) * SCROLL_PX_PER_100MS);
 
     /* ground line, then two dash rows running at the scroll rate */
     kso_hline(c, 0, GROUND_Y, (int)KSO_WIDTH, true);
@@ -133,22 +168,22 @@ static void render_left(kso_canvas_t *c, const kso_state_t *s) {
 
 static void render_right(kso_canvas_t *c, const kso_state_t *s) {
     uint32_t t = s->now_ms;
-    int gaps = (int)(t / SCROLL_MS) / SPACING;
+    int gaps = (int)((t / 100u) * SCROLL_PX_PER_100MS) / SPACING;
     uint32_t phase = (t / BOB_DIV) & 31u;
-    int beat = (int)((t / 130u) & 1u);
+    uint32_t beat = t / 200u;                 /* same 200 ms beat as the wing */
+    uint32_t bph = t % 200u;
+    int blend = bph < 100u ? ease_in_out((int)(bph * 256u / 100u)) : 256;
 
     kso_draw_text_centered(c, 32, 2, "GAPS", true);
     draw_num(c, 32, 11, gaps, 3);
 
-    /* flap bar: the beat that drives the wing drives this bar as well */
-    if (beat) {
-        kso_fill_round_rect(c, 4, 36, 56, 10, 3, true);
-    } else {
-        kso_round_rect(c, 4, 36, 56, 10, 3, true);
-        kso_hline(c, 8, 40, 48, true);
-    }
+    /* flap bar: eased fill driven by the same 200 ms beat as the wing */
+    kso_round_rect(c, 4, 36, 56, 10, 3, true);
+    int fw = 52 * blend / 256;
+    if ((beat & 1u) == 0u) fw = 52 - fw;
+    if (fw > 0) kso_fill_rect(c, 6, 38, fw, 6, true);
     kso_draw_text(c, 2, 50, "FLAP", true);
-    if (beat) kso_fill_rect(c, 48, 50, 12, 7, true);
+    if (blend > 128) kso_fill_rect(c, 48, 50, 12, 7, true);
     else kso_rect(c, 48, 50, 12, 7, true);
 
     /* one bob period: the trace is the bird's table, the bar sits at the live
@@ -163,6 +198,13 @@ static void render_right(kso_canvas_t *c, const kso_state_t *s) {
     int hole = 82 - kso_sin32((uint32_t)(cur - 2) * 32u / 60u) * 11 / 127;
     for (int y = 70; y <= 94; y++) {
         if (y < hole - 1 || y > hole + 1) kso_px(c, cur, y, true);
+    }
+    /* dithered afterglow trailing the live phase bar (texture layer) */
+    for (int d = 1; d <= 6; d++) {
+        int px2 = cur - d * 2;
+        if (px2 < 2) break;
+        int hy = 82 - kso_sin32((uint32_t)(px2 - 2) * 32u / 60u) * 11 / 127;
+        dither_px(c, px2, hy, 16 - d * 2);
     }
 
     kso_draw_text(c, 2, 100, "AMP", true);

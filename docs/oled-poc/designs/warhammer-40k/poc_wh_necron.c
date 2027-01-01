@@ -8,6 +8,16 @@
  * four-second clock produces a short, localized discharge. Modifier keys add
  * deterministic phase-glitch offsets. All artwork is original geometry.
  *
+ * Motion: ease-out on the charge surge and discharge ring; ease-in on the
+ * afterglow fade; Bayer dither for the afterglow. HERO: the 4 s discharge
+ * cycle — arcs flash in a traveling 100 ms stagger around the node triangle
+ * (cap 500 ms), the obelisk seam surges, and a radial discharge blooms on
+ * an eased ring. Anticipation: during the frame before each cycle the nodes
+ * pull 1 px inward and the seam dims (counter-move). Follow-through: a
+ * Bayer afterglow ring settles 100 ms after the flash core ends; arcs sample
+ * the charge surge 100 ms late. TEXTURE: dust twinkle and node orbits
+ * (continuous loops). Beat durations are multiples of 100 ms.
+ *
  * Left:  a tall angular obelisk with three orbiting nodes. Jagged, dithered
  *        arcs join the nodes and brighten with typing energy; the pylon
  *        discharges in a radial flash at the start of each four-second cycle.
@@ -18,12 +28,47 @@
 #include "oled_canvas.h"
 
 #define NP_CYCLE_MS       4000u
-#define NP_FLASH_MS        280u
+#define NP_FLASH_MS        300u
 #define NP_NODE_COUNT        3
 #define NP_ARC_STEPS         8
 #define NP_ENERGY_MAX        8
 #define NP_WARRIOR_W         8
 #define NP_WARRIOR_H        22
+
+/* --- Motion language (docs/oled-poc/MOTION_SPEC.md) --------------------
+ * Easing helpers on the integer sine, 4x4 Bayer dither for 1-bit fades.
+ * All beat durations are multiples of 100 ms (one frame at 10 fps).
+ * -------------------------------------------------------------------- */
+
+/* 4x4 Bayer matrix: simulated opacity 0..16 on a 1-bit panel. */
+static const uint8_t BAYER4[16] = {
+     0,  8,  2, 10,
+    12,  4, 14,  6,
+     3, 11,  1,  9,
+    15,  7, 13,  5
+};
+
+/* True when pixel (x, y) lights at the given dither opacity (0..16). */
+static bool bayer_lit(int x, int y, int opacity) {
+    if (opacity <= 0) return false;
+    if (opacity >= 16) return true;
+    return BAYER4[(y & 3) * 4 + (x & 3)] < opacity;
+}
+
+/* Ease-out (decelerate into rest): t in [0, 256] -> [0, 256]. */
+static int ease_out(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    int phase = (t * 8) / 256;  /* first quarter of the sine table */
+    return (kso_sin32((uint32_t)phase) * 256) / 127;
+}
+
+/* Ease-in (accelerate away): for exits and fade-outs. */
+static int ease_in(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    return 256 - ease_out(256 - t);
+}
 
 typedef struct {
     int x;
@@ -50,13 +95,14 @@ static int np_abs(int v) {
     return v < 0 ? -v : v;
 }
 
-/* WPM supplies a baseline; a recent press adds a short charging surge. */
-static int np_energy(const kso_state_t *s) {
+/* WPM supplies a baseline; a recent press adds a short charging surge.
+ * The surge decays on an ease-out curve; lag_ms samples it late so trailing
+ * layers settle one frame after the hero (follow-through). */
+static int np_energy(const kso_state_t *s, uint32_t lag_ms) {
     int energy = (int)(s->wpm / 16u);
-    uint32_t age = s->now_ms - s->last_press_ms;
+    uint32_t age = s->now_ms - s->last_press_ms - lag_ms;
     if (s->last_press_ms != 0u && age < 1800u) {
-        energy += 3;
-        if (age < 350u) energy += 2;
+        energy += 1 + ease_out((int)((1800u - age) * 256u / 1800u)) / 64;
     }
     if (energy > NP_ENERGY_MAX) energy = NP_ENERGY_MAX;
     return energy;
@@ -196,10 +242,11 @@ static void np_arc(kso_canvas_t *c, np_point_t a, np_point_t b, int energy,
 }
 
 static void np_node_position(const kso_state_t *s, int index, int gx, int gy,
-                             np_point_t *point) {
+                             int contract, np_point_t *point) {
     uint32_t phase = s->now_ms / 125u + (uint32_t)index * 11u;
-    point->x = 32 + gx + kso_sin32(phase + 8u) * 23 / 127;
-    point->y = 63 + gy + kso_sin32(phase) * 32 / 127;
+    /* contract is the 1-frame anticipation pull-in before a discharge. */
+    point->x = 32 + gx + kso_sin32(phase + 8u) * (23 - contract) / 127;
+    point->y = 63 + gy + kso_sin32(phase) * (32 - contract * 2) / 127;
 }
 
 static void np_draw_node(kso_canvas_t *c, np_point_t point, uint32_t now_ms,
@@ -213,7 +260,7 @@ static void np_draw_node(kso_canvas_t *c, np_point_t point, uint32_t now_ms,
 
 /* Stepped, faceted monolith with a dark channel and an energized center seam. */
 static void np_obelisk(kso_canvas_t *c, int cx, int top, int energy,
-                       uint32_t now_ms, bool flash) {
+                       uint32_t now_ms, bool flash, bool antic) {
     const int height = 78;
     for (int row = 0; row < height; row++) {
         int half;
@@ -241,7 +288,8 @@ static void np_obelisk(kso_canvas_t *c, int cx, int top, int energy,
     kso_fill_rect(c, cx - 1, top + 14, 3, 59, false);
     for (int y = top + 14; y < top + 73; y++) {
         uint32_t h = np_hash((uint32_t)y * 23u + now_ms / 80u);
-        uint32_t density = (uint32_t)(58 + energy * 24 + (flash ? 80 : 0));
+        uint32_t density = (uint32_t)(58 + energy * 24 + (flash ? 80 : 0)
+                                      - (antic ? 30 : 0));
         if (flash || (h >> 24) < density) kso_px(c, cx, y, true);
         if (energy >= 6 && ((y + (int)(now_ms / 100u)) & 1) == 0) {
             kso_px(c, cx - 1, y, true);
@@ -265,9 +313,23 @@ static void np_obelisk(kso_canvas_t *c, int cx, int top, int energy,
 /* A bright but bounded flash: solid core, expanding ring, and sine rays. */
 static void np_discharge(kso_canvas_t *c, int cx, int cy, uint32_t age,
                          int energy) {
-    if (age >= NP_FLASH_MS) return;
-    int core = 2 + energy / 2 + (age < 80u ? 2 : 0);
-    int radius = 5 + (int)(age * 18u / NP_FLASH_MS);
+    if (age >= NP_FLASH_MS + 100u) return;
+    if (age >= NP_FLASH_MS) {
+        /* Follow-through: a Bayer afterglow ring settles one frame after
+         * the flash core ends. */
+        int p = (int)((age - NP_FLASH_MS) * 256u / 100u);
+        int radius = 23 + ease_out(p) * 6 / 256;
+        int opacity = 8 - ease_in(p) * 8 / 256;
+        for (uint32_t a = 0; a < 32u; a++) {
+            int x = cx + kso_sin32(a + 8u) * radius / 127;
+            int y = cy + kso_sin32(a) * radius / 127;
+            if (bayer_lit(x, y, opacity)) kso_px(c, x, y, true);
+        }
+        return;
+    }
+    int core = 2 + energy / 2 + (age < 100u ? 2 : 0);
+    /* Ease-out expansion: the discharge ring decelerates as it grows. */
+    int radius = 5 + ease_out((int)(age * 256u / NP_FLASH_MS)) * 18 / 256;
     kso_fill_circle(c, cx, cy, core, true);
     np_ring(c, cx, cy, radius);
 
@@ -307,13 +369,20 @@ static void np_draw_wpm(kso_canvas_t *c, int cx, int y, uint8_t wpm) {
 }
 
 static void render_left(kso_canvas_t *c, const kso_state_t *s) {
-    int energy = np_energy(s);
+    int energy = np_energy(s, 0u);
+    /* Follow-through: arcs sample the charge surge 100 ms late. */
+    int arc_energy = np_energy(s, 100u);
     int gx = np_glitch(s, 3u);
     int gy = np_glitch(s, 17u);
     uint32_t cycle_phase = s->now_ms % NP_CYCLE_MS;
     bool flash = cycle_phase < NP_FLASH_MS;
+    /* Anticipation: one frame before the cycle, nodes pull in and the seam
+     * dims — a counter-move before the discharge. */
+    bool antic = cycle_phase >= NP_CYCLE_MS - 100u;
+    int contract = antic ? 1 : 0;
     uint32_t tick = s->now_ms / 75u;
     np_point_t nodes[NP_NODE_COUNT];
+    bool arc_flash[NP_NODE_COUNT];
 
     kso_draw_text_centered(c, 32, 2, "NECRON", true);
     kso_draw_text_centered(c, 32, 11, "PYLON", true);
@@ -321,14 +390,20 @@ static void render_left(kso_canvas_t *c, const kso_state_t *s) {
     np_dust(c, s->now_ms, 77u, 23, 108);
 
     for (int i = 0; i < NP_NODE_COUNT; i++) {
-        np_node_position(s, i, gx, gy, &nodes[i]);
+        uint32_t start = (uint32_t)i * 100u;
+        np_node_position(s, i, gx, gy, contract, &nodes[i]);
+        /* Stagger: the discharge travels around the triangle, one arc per
+         * 100 ms frame (300 ms cap). */
+        arc_flash[i] = cycle_phase >= start && cycle_phase < start + 300u;
     }
-    np_arc(c, nodes[0], nodes[1], energy, tick, 11u, gx, flash);
-    np_arc(c, nodes[1], nodes[2], energy, tick, 29u, gx, flash);
-    np_arc(c, nodes[2], nodes[0], energy, tick, 47u, gx, flash);
+    np_arc(c, nodes[0], nodes[1], arc_energy, tick, 11u, gx, arc_flash[0]);
+    np_arc(c, nodes[1], nodes[2], arc_energy, tick, 29u, gx, arc_flash[1]);
+    np_arc(c, nodes[2], nodes[0], arc_energy, tick, 47u, gx, arc_flash[2]);
 
-    np_obelisk(c, 32 + gx, 26 + gy, energy, s->now_ms, flash);
-    if (flash) np_discharge(c, 32 + gx, 60 + gy, cycle_phase, energy);
+    np_obelisk(c, 32 + gx, 26 + gy, energy, s->now_ms, flash, antic);
+    if (cycle_phase < NP_FLASH_MS + 100u) {
+        np_discharge(c, 32 + gx, 60 + gy, cycle_phase, energy);
+    }
     for (int i = 0; i < NP_NODE_COUNT; i++) {
         np_draw_node(c, nodes[i], s->now_ms, i, energy);
     }
@@ -435,7 +510,7 @@ static void np_phase_gauge(kso_canvas_t *c, int energy) {
 }
 
 static void render_right(kso_canvas_t *c, const kso_state_t *s) {
-    int energy = np_energy(s);
+    int energy = np_energy(s, 0u);
     int gx = np_glitch(s, 7u);
     int gy = np_glitch(s, 23u);
     bool flash = (s->now_ms % NP_CYCLE_MS) < NP_FLASH_MS;

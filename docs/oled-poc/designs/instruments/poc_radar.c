@@ -4,18 +4,43 @@
  *
  * Always mode: 10 fps while awake. A contact radar that reads only now_ms and
  * wpm, so one state always paints one frame. The beam steps through 32
- * positions per turn at 75 ms per step and every contact cools behind it.
+ * positions per turn at 100 ms per step (quantized to the frame grid) and
+ * every contact cools behind it.
  *
  * Left:  three range rings, a dotted crosshair, the sweep with a comet tail
  *        and four contacts whose weight follows the angle to the beam.
  * Right: a four-row track list with live range bars, the range label, WPM.
+ *
+ * Motion: the beam rotation and track-list scan are continuous loops and
+ *         stay linear per spec (the one sanctioned use of linear). HERO =
+ *         beam + fresh contact return (5 px cross on the beat); SUPPORT =
+ *         cooling contacts (Bayer-dithered density falloff over 1200 ms
+ *         instead of three binary tiers) and the hot-row marker (breathing
+ *         dither underline); TEXTURE = range-bar sine wobble. All durations
+ *         are multiples of 100 ms.
  */
 #include "oled_canvas.h"
 
+/* --- Motion language (docs/oled-poc/MOTION_SPEC.md) -----------------------
+ * Contact cooling and the hot-row marker fade via 4x4 Bayer ordered
+ * dithering. The beam rotation is a continuous loop and stays linear per
+ * spec. All durations are multiples of 100 ms.
+ */
+static const uint8_t BAYER4[16] = {
+     0,  8,  2, 10,
+    12,  4, 14,  6,
+     3, 11,  1,  9,
+    15,  7, 13,  5
+};
+
+static bool dither_on(int x, int y, int opacity) {
+    return BAYER4[(y & 3) * 4 + (x & 3)] < opacity;
+}
+
 #define RADAR_CX 32
 #define RADAR_CY 64
-#define SWEEP_STEPS 32u          /* 32 angles per turn, one per 75 ms */
-#define SWEEP_MS 75u
+#define SWEEP_STEPS 32u          /* 32 angles per turn, one per 100 ms */
+#define SWEEP_MS 100u            /* quantized to the 100 ms frame grid */
 #define TRACK_ROWS 4u
 
 /* Bearing in sweep steps (0..31) and range in px for the four contacts.
@@ -94,17 +119,25 @@ static void contacts(kso_canvas_t *c, uint32_t phase) {
         int x = RADAR_CX + kso_sin32(bearing + 8u) * r / 127;
         int y = RADAR_CY + kso_sin32(bearing) * r / 127;
         unsigned lag = sweep_lag(phase, bearing);
-        if (lag < 3u) {
-            kso_px(c, x, y, true);       /* fresh return: a 3 px cross */
-            kso_px(c, x - 1, y, true);
-            kso_px(c, x + 1, y, true);
-            kso_px(c, x, y - 1, true);
-            kso_px(c, x, y + 1, true);
-        } else if (lag < 9u) {
-            kso_px(c, x, y, true);       /* cooling: two pixels */
-            kso_px(c, x, y + 1, true);
-        } else {
-            kso_px(c, x, y, true);       /* stale return: one pixel */
+        /* Bayer-dithered cooling: return density falls smoothly over the
+         * 1200 ms behind the beam instead of three binary brightness tiers;
+         * a stale return keeps one pixel as an anchor. */
+        int op = lag < 12u ? (int)((12u - lag) * 16u / 12u) : 0;
+        if (op <= 0) {
+            kso_px(c, x, y, true);
+            continue;
+        }
+        for (int dy = -1; dy <= 1; dy++) {
+            for (int dx = -1; dx <= 1; dx++) {
+                if (dither_on(x + dx, y + dy, op)) kso_px(c, x + dx, y + dy, true);
+            }
+        }
+        if (lag == 0u) {
+            /* fresh return on the beat: full 5 px cross (the hero flash) */
+            kso_px(c, x - 2, y, true);
+            kso_px(c, x + 2, y, true);
+            kso_px(c, x, y - 2, true);
+            kso_px(c, x, y + 2, true);
         }
     }
 }
@@ -120,8 +153,15 @@ static void track_row(kso_canvas_t *c, const kso_state_t *s, unsigned row,
     if (value > 99) value = 99;
     fmt_num(num, (unsigned)value, 2);
 
-    if (row == hot) kso_fill_rect(c, 2, y - 2, 13, 11, true);
-    kso_draw_text(c, 2, y, id, row != hot);
+    if (row == hot) {
+        /* hot row marker: breathing Bayer-dithered underline instead of a
+         * hard inverse block, so the scan glides rather than strobes */
+        int op = 8 + (kso_sin32(s->now_ms / 100u) + 127) * 8 / 254;
+        for (int k = 0; k < 13; k++) {
+            if (dither_on(2 + k, y + 9, op)) kso_px(c, 2 + k, y + 9, true);
+        }
+    }
+    kso_draw_text(c, 2, y, id, true);
     kso_rect(c, 16, y, 29, 7, true);
     kso_fill_rect(c, 17, y + 1, value * 27 / 99, 5, true);
     kso_draw_text(c, 48, y, num, true);

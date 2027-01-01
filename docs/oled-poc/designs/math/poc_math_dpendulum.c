@@ -8,13 +8,25 @@
  * dt = S/60 split into SUB substeps) with the standard angular-acceleration
  * equations and sin/cos from kso_sin32. Every frame re-runs the simulation
  * from the fixed seed theta1 = 90 deg, theta2 = -90 deg for k steps, where
- * k = 200 + (now_ms/33 mod 701) never exceeds TOTAL = 900, and draws the
- * last WINDOW = 200 steps, so no mutable state survives between frames.
+ * k never exceeds TOTAL = 900, and draws the last WINDOW = 200 steps, so no
+ * mutable state survives between frames.
  *
  * Left:  pivot, both arms, both bobs, and the trail of the last 200 bob2
  *        positions inside a framed field.
  * Right: phase portrait polyline (theta1 vs theta2, wrapped to the turn)
  *        of the same window, plus the current angle readout in degrees.
+ *
+ * Motion: the simulation window slides through the precomputed trajectory
+ *   with ease-in-out over a 23100 ms cycle (slow at the ends, fast in the
+ *   middle) instead of a linear crawl — the HERO swing breathes. The trail
+ *   ghost-fades through the Bayer matrix by age (oldest dim, newest solid),
+ *   which is both the TEXTURE layer and the physical follow-through of the
+ *   bob. Anticipation: during the last 100 ms of the cycle the lower bob
+ *   shrinks one frame before the window wraps; follow-through: trail and
+ *   bobs fade back in through the Bayer matrix during the first 100 ms.
+ * SUPPORT: the right-half readout rows (T1, T2, WPM) re-reveal staggered
+ *   100 ms apart after each wrap. The arms themselves swing on true circular
+ *   arcs (inherent to the physics). All beats quantized to 100 ms.
  */
 #include "oled_canvas.h"
 
@@ -24,11 +36,53 @@
 #define WINDOW  200             /* drawn window: last 200 macro steps */
 #define SUB     4               /* substeps per macro step, dt = S/60 each */
 #define WCLAMP  20480           /* |omega| clamp, omega stored as rad/s * S */
+#define SIM_CYCLE_MS 23100u     /* eased window-slide cycle (100 ms quantum) */
 
 #define PIV_X   32
 #define PIV_Y   46
 #define ARM1    13              /* arm lengths in px */
 #define ARM2    15
+
+/* --- Motion kit (docs/oled-poc/MOTION_SPEC.md): sine-table easing and
+ * Bayer-4 ordered dithering for 1-bit fades. px_fade only SETS pixels. */
+static const uint8_t BAYER4[16] = {
+     0,  8,  2, 10,
+    12,  4, 14,  6,
+     3, 11,  1,  9,
+    15,  7, 13,  5
+};
+
+/* t in [0,256] -> [0,256], decelerating into rest (enters, landings). */
+static int ease_out(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    /* interpolated between table entries so long ramps stay smooth at 10 fps */
+    int ph = (t * 8) / 256;
+    int frac = (t * 8) % 256;
+    int s0 = kso_sin32((uint32_t)ph);
+    int s1 = kso_sin32((uint32_t)ph + 1u);
+    return ((s0 + ((s1 - s0) * frac) / 256) * 256) / 127;
+}
+
+/* t in [0,256] -> [0,256], symmetric slow-start/slow-end (repositions).
+ * (1 - cos(pi*t))/2 on the 32-step table: cos(p) = sin(p + 8). */
+static int ease_in_out(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    /* interpolated between table entries so long ramps stay smooth at 10 fps */
+    int ph = (t * 16) / 256;
+    int frac = (t * 16) % 256;
+    int s0 = kso_sin32((uint32_t)ph + 8u);
+    int s1 = kso_sin32((uint32_t)ph + 9u);
+    int s = s0 + ((s1 - s0) * frac) / 256;
+    return 128 - (s * 128) / 127;
+}
+
+/* Bayer-dithered pixel: level 0..16 fakes opacity on the 1-bit panel. */
+static void px_fade(kso_canvas_t *c, int x, int y, int level) {
+    if (level <= 0) return;
+    if (level >= 16 || BAYER4[((y & 3) << 2) | (x & 3)] < level) kso_px(c, x, y, true);
+}
 
 /* Phase of a raw angle for kso_sin32: 32 steps per turn mapped onto S. */
 static uint32_t ang_ph(int32_t a) {
@@ -92,8 +146,7 @@ static void substep(struct dsim *p) {
 
 /* Re-run the simulation from the fixed seed for k steps (k <= TOTAL) and
  * record the wrapped angle phases of the last WINDOW steps. */
-static void simulate(uint32_t now_ms, uint8_t *p1, uint8_t *p2) {
-    uint32_t k = WINDOW + (now_ms / 33u) % (uint32_t)(TOTAL - WINDOW + 1);
+static void simulate(uint32_t k, uint8_t *p1, uint8_t *p2) {
     struct dsim st;
     st.th1 = 8 * S;                     /* 90 deg */
     st.th2 = -8 * S;                    /* -90 deg */
@@ -108,6 +161,27 @@ static void simulate(uint32_t now_ms, uint8_t *p1, uint8_t *p2) {
             n++;
         }
     }
+}
+
+/* Shared per-frame motion state: eased window position k, wrap fade level
+ * (follow-through materialize) and the bob radius (anticipation shrink). */
+struct dmotion {
+    uint32_t k;
+    int fade;
+    int bob_r;
+};
+
+static void motion_at(uint32_t now_ms, uint8_t wpm, struct dmotion *dm) {
+    uint32_t tsw = now_ms % SIM_CYCLE_MS;
+    int prog = (int)(tsw * 256u / SIM_CYCLE_MS);
+    dm->k = WINDOW + (uint32_t)(((TOTAL - WINDOW) * ease_in_out(prog)) / 256);
+    /* follow-through: trail and bobs materialize through Bayer over the
+     * first 200 ms after the wrap (reads at 10 fps) */
+    dm->fade = 16;
+    if (tsw < 200u) dm->fade = (ease_out((int)(tsw * 256u / 200u)) * 16) / 256;
+    /* anticipation: lower bob shrinks one frame before the wrap */
+    int r = wpm >= 60u ? 3 : 2;
+    dm->bob_r = (tsw >= SIM_CYCLE_MS - 100u) ? r - 1 : r;
 }
 
 /* Bob2 position (px) from pivot; y grows downward, theta=0 hangs. */
@@ -144,18 +218,22 @@ static void deg_text(char *out, uint8_t p) {
 }
 
 static void render_left(kso_canvas_t *c, const kso_state_t *s) {
+    struct dmotion dm;
+    motion_at(s->now_ms, s->wpm, &dm);
     uint8_t p1[WINDOW], p2[WINDOW];
-    simulate(s->now_ms, p1, p2);
+    simulate(dm.k, p1, p2);
 
     kso_draw_text_centered(c, 32, 2, "DPEND", true);
     kso_rect(c, 1, 12, 62, 90, true);
 
-    /* trail: the last WINDOW bob2 positions */
+    /* trail: the last WINDOW bob2 positions, ghost-fading through the Bayer
+     * matrix by age (TEXTURE + physical follow-through of the bob) */
     for (int i = 0; i < WINDOW; i++) {
-        kso_px(c, bob_x(p1[i], p2[i]), bob_y(p1[i], p2[i]), true);
+        int level = (6 + (i * 10) / WINDOW) * dm.fade / 16;
+        px_fade(c, bob_x(p1[i], p2[i]), bob_y(p1[i], p2[i]), level);
     }
 
-    /* arms and bobs at the newest step */
+    /* arms and bobs at the newest step; arms swing on true circular arcs */
     int x1 = PIV_X + (ARM1 * kso_sin32(p1[WINDOW - 1])) / 127;
     int y1 = PIV_Y + (ARM1 * kso_sin32(p1[WINDOW - 1] + 8u)) / 127;
     int x2 = bob_x(p1[WINDOW - 1], p2[WINDOW - 1]);
@@ -163,19 +241,26 @@ static void render_left(kso_canvas_t *c, const kso_state_t *s) {
     kso_line(c, PIV_X, PIV_Y, x1, y1, true);
     kso_line(c, x1, y1, x2, y2, true);
     kso_fill_circle(c, PIV_X, PIV_Y, 2, true);
-    kso_fill_circle(c, x1, y1, 2, true);
-    kso_fill_circle(c, x2, y2, s->wpm >= 60u ? 3 : 2, true);
+    if (dm.fade >= 16) {
+        kso_fill_circle(c, x1, y1, 2, true);
+        kso_fill_circle(c, x2, y2, dm.bob_r, true);
+    } else {
+        px_fade(c, x1, y1, dm.fade);
+        px_fade(c, x2, y2, dm.fade);
+    }
 
     kso_hline(c, 3, 104, 58, true);
     kso_draw_text_centered(c, 32, 108, "TRAIL 200", true);
-    uint32_t k = WINDOW + (s->now_ms / 33u) % (uint32_t)(TOTAL - WINDOW + 1);
     kso_draw_text(c, 4, 118, "K", true);
-    draw_u32(c, 16, 118, k);
+    draw_u32(c, 16, 118, dm.k);
 }
 
 static void render_right(kso_canvas_t *c, const kso_state_t *s) {
+    struct dmotion dm;
+    motion_at(s->now_ms, s->wpm, &dm);
     uint8_t p1[WINDOW], p2[WINDOW];
-    simulate(s->now_ms, p1, p2);
+    simulate(dm.k, p1, p2);
+    uint32_t tsw = s->now_ms % SIM_CYCLE_MS;
 
     kso_draw_text_centered(c, 32, 2, "PHASE", true);
     kso_rect(c, 3, 12, 58, 84, true);            /* plot frame x 3..60, y 12..95 */
@@ -192,19 +277,25 @@ static void render_right(kso_canvas_t *c, const kso_state_t *s) {
     }
     int cx = 4 + (p1[WINDOW - 1] * 56) / 32;
     int cy = 13 + (p2[WINDOW - 1] * 82) / 32;
-    kso_fill_circle(c, cx, cy, 2, true);
+    if (dm.fade >= 16) kso_fill_circle(c, cx, cy, 2, true);
+    else px_fade(c, cx, cy, dm.fade);
 
-    /* angle readout of the newest step, degrees */
+    /* angle readout of the newest step, degrees; SUPPORT rows re-reveal
+     * staggered 100 ms apart after each wrap (T1, then T2, then WPM) */
     char b1[8], b2[8];
     deg_text(b1, p1[WINDOW - 1]);
     deg_text(b2, p2[WINDOW - 1]);
     kso_hline(c, 3, 99, 58, true);
     kso_draw_text(c, 4, 104, "T1", true);
     kso_draw_text(c, 22, 104, b1, true);
-    kso_draw_text(c, 4, 114, "T2", true);
-    kso_draw_text(c, 22, 114, b2, true);
-    kso_draw_text(c, 4, 122, "WPM", true);
-    draw_u32(c, 28, 122, s->wpm);
+    if (tsw >= 100u) {
+        kso_draw_text(c, 4, 114, "T2", true);
+        kso_draw_text(c, 22, 114, b2, true);
+    }
+    if (tsw >= 200u) {
+        kso_draw_text(c, 4, 122, "WPM", true);
+        draw_u32(c, 28, 122, s->wpm);
+    }
 }
 
 void kso_preset_render(kso_canvas_t *c, const kso_state_t *s) {

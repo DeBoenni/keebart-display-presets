@@ -6,18 +6,33 @@
  * TurtleAnimations legacy/oscillator.py and legacy/oscillator2.py (a sum of
  * sines under a slow decay envelope), integerized with kso_sin32.
  *
- * Left:  fading pen trail — the recent ~1.1 s of the damped pen path drawn as
- *        a polyline, head dot bright, older points dimmed by a linear fade.
+ * Left:  fading pen trail — the recent ~1.2 s of the damped pen path drawn
+ *        as a polyline, head dot bright, older segments dimmed by Bayer
+ *        dither density.
  * Right: gridded scope view of the same figure — the full 3:2 Lissajous
  *        trace, a travelling dot on the curve and a decay-envelope bar.
+ *
+ * Motion: the four pen oscillators and the 4500 ms decay envelope are
+ * continuous ambient loops and keep their rates (per spec, continuous
+ * loops stay linear); every beat timer is quantized to 100 ms. Hero: the
+ * pen head + trail (left) / the travelling dot (right). Support: crosshair,
+ * grid, envelope bar. The linear amplitude fade is replaced by a true
+ * Bayer-dithered density fade along the trail (12 samples x 100 ms).
+ * Follow-through: the travelling dot drags a 3-dot dithered comet trail
+ * lagging 100/200/300 ms. Anticipation: the dot holds one curve step back
+ * for the first 100 ms of each 18.1 s loop before relaunching.
  */
 #include "oled_canvas.h"
+#include "kso_motion.h"
+
+#define HG_TRAIL_N 12u      /* trail samples, one per 100 ms frame */
 
 static uint32_t ph_deg(uint32_t deg) {
     return (deg % 360u) * 8u / 90u;
 }
 
-/* Damped pen: sum of two sines per axis under a slow envelope. Range +-30/+-36. */
+/* Damped pen: sum of two sines per axis under a slow envelope. Range +-30/+-36.
+ * Oscillator periods are continuous ambient loops (see header). */
 static void pen_xy(uint32_t t, int *x, int *y) {
     int s1 = kso_sin32(t / 50u);
     int s2 = kso_sin32(t / 31u + 11u);
@@ -29,22 +44,21 @@ static void pen_xy(uint32_t t, int *x, int *y) {
 }
 
 static void render_left(kso_canvas_t *c, const kso_state_t *s) {
-    int headx = 32, heady = 62;
-    int prevx = 32, prevy = 62;
-    for (uint32_t k = 0; k <= 72u; k++) {
-        uint32_t t = s->now_ms - k * 16u;            /* wrap-safe */
-        int f = 127 - (int)(k * 2u);                  /* linear fade */
-        if (f < 20) f = 20;
+    int pts[HG_TRAIL_N][2];
+    for (uint32_t k = 0; k < HG_TRAIL_N; k++) {
+        uint32_t t = s->now_ms - k * 100u;           /* 100 ms quantized */
         int bx, by;
         pen_xy(t, &bx, &by);
-        int x = 32 + bx * f / 127;
-        int y = 62 + by * f / 127;
-        if (k == 0u) { headx = x; heady = y; }
-        else kso_line(c, prevx, prevy, x, y, true);
-        prevx = x;
-        prevy = y;
+        pts[k][0] = 32 + bx;
+        pts[k][1] = 62 + by;
     }
-    kso_fill_circle(c, headx, heady, 2, true);
+    /* Bayer-dithered density fade: newest segment solid, older segments
+     * progressively sparser (replaces the old linear amplitude fade). */
+    for (uint32_t k = 0; k + 1u < HG_TRAIL_N; k++) {
+        int level = 16 - (int)(k + 1u);
+        kmo_line_d(c, pts[k][0], pts[k][1], pts[k + 1u][0], pts[k + 1u][1], level);
+    }
+    kso_fill_circle(c, pts[0][0], pts[0][1], 2, true);   /* head dot */
     /* crosshair behind the trail */
     kso_hline(c, 12, 62, 40, true);
     kso_vline(c, 32, 42, 40, true);
@@ -64,13 +78,24 @@ static void render_right(kso_canvas_t *c, const kso_state_t *s) {
         int y = 62 + 40 * kso_sin32(ph_deg(2u * d)) / 127;
         kso_px(c, x, y, true);
     }
-    /* travelling dot on the curve */
-    uint32_t head = (s->now_ms / 25u) % 181u;
+    /* travelling dot on the curve: one curve step per 100 ms frame.
+     * Anticipation: holds one step back for the first 100 ms of a loop. */
+    uint32_t head = (s->now_ms / 100u) % 181u;
+    if (head == 0u) head = 180u;
+    /* Follow-through: comet trail lagging 100/200/300 ms, Bayer-faded. */
+    static const int trail_level[3] = {10, 6, 3};
+    for (int i = 0; i < 3; i++) {
+        uint32_t hd = (head + 181u - (uint32_t)(i + 1)) % 181u;
+        uint32_t d = hd * 2u;
+        int tx = 32 + 26 * kso_sin32(ph_deg(3u * d + 40u)) / 127;
+        int ty = 62 + 40 * kso_sin32(ph_deg(2u * d)) / 127;
+        kmo_dither_px(c, tx, ty, trail_level[i]);
+    }
     uint32_t d = head * 2u;
     int hx = 32 + 26 * kso_sin32(ph_deg(3u * d + 40u)) / 127;
     int hy = 62 + 40 * kso_sin32(ph_deg(2u * d)) / 127;
     kso_fill_circle(c, hx, hy, 2, true);
-    /* decay-envelope bar */
+    /* decay-envelope bar (4500 ms envelope — multiple of 100 ms) */
     int amp = 70 + 57 * kso_sin32(s->now_ms / 4500u) / 127;
     kso_rect(c, 4, 118, 56, 6, true);
     kso_fill_rect(c, 5, 119, amp * 54 / 127, 4, true);

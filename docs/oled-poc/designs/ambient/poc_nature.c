@@ -14,12 +14,53 @@
  *        petals opening from WPM and recent presses. right_presses raises the
  *        stem; a triangle-winged butterfly loops above it and hashed seed
  *        pixels drift on sine paths.
+ *
+ * Motion: (docs/oled-poc/MOTION_SPEC.md, "Premium Minimal")
+ *   Easing: the press bloom decays on an ease_out curve (fast attack,
+ *     gentle 1800ms tail) instead of a flat +4 step; all drift is sinusoidal
+ *     (naturally eased). Petals sample the bloom energy 100ms apart (cap
+ *     500ms), so the flower opens as a staggered ripple around the head —
+ *     the follow-through of each press.
+ *   Layers: HERO = the flower bloom (press-reactive, eased, staggered);
+ *     SUPPORT = the butterfly loop and stem sway; TEXTURE = pollen motes
+ *     and drifting seeds, now Bayer-dithered twinkles, plus the sun rays.
+ *   Timing: stem sway 140->100ms, sun 220->200ms, pollen 260/340->300/400ms,
+ *     butterfly flap 85->100ms, loop 180->200ms, flower turn 420->400ms,
+ *     seeds 260/390->300/400ms — all multiples of 100ms.
  */
 #include "oled_canvas.h"
 
 #define LEFT_BASE_Y 92
 #define RIGHT_BASE_Y 109
 #define RIGHT_MAX_STEM 53
+
+/* --- Motion helpers (docs/oled-poc/MOTION_SPEC.md) ---------------------- */
+
+/* 4x4 Bayer ordered-dither matrix: simulates opacity levels 0..16 on 1-bit. */
+static const uint8_t BAYER4[16] = {
+     0,  8,  2, 10,
+    12,  4, 14,  6,
+     3, 11,  1,  9,
+    15,  7, 13,  5
+};
+
+/* Ordered-dither test: pixel (x,y) lights when its Bayer threshold < level. */
+static inline bool bayer_on(int x, int y, int level) {
+    if (level <= 0) return false;
+    if (level >= 16) return true;
+    return BAYER4[((y & 3) << 2) + (x & 3)] < (uint8_t)level;
+}
+
+/* Ease-out (decelerate into rest): t in [0,256] -> [0,256]. */
+static inline int ease_out(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    return (kso_sin32((uint32_t)((t * 8) / 256)) * 256) / 127;
+}
+
+/* Ease-in (accelerate away): t in [0,256] -> [0,256]. */
+
+/* Ease-in-out (symmetric): t in [0,256] -> [0,256]. */
 
 static int iabs(int v) {
     return v < 0 ? -v : v;
@@ -30,12 +71,17 @@ static uint32_t garden_hash(uint32_t i) {
     return (i * 2654435761u + 97u) >> 24;
 }
 
-/* WPM gives a baseline; a recent, non-future press adds a visible bloom. */
-static int typing_energy(const kso_state_t *s) {
+/* WPM gives a baseline; a recent, non-future press adds a bloom that decays
+ * on an ease_out curve (fast attack, gentle 1800ms tail). `delay_ms` lets
+ * petals sample older energy for the staggered bloom ripple. */
+static int typing_energy(const kso_state_t *s, uint32_t delay_ms) {
     int energy = (int)(s->wpm / 16u);
-    if (s->last_press_ms != 0u && s->now_ms >= s->last_press_ms &&
-        s->now_ms - s->last_press_ms < 1800u) {
-        energy += 4;
+    if (s->last_press_ms != 0u && s->now_ms >= s->last_press_ms) {
+        uint32_t since = s->now_ms - s->last_press_ms + delay_ms;
+        if (since < 1800u) {
+            int p = (int)(since * 256u / 1800u);
+            energy += 4 * (256 - ease_out(p)) / 256;
+        }
     }
     if (energy > 8) energy = 8;
     return energy;
@@ -90,7 +136,7 @@ static int stem_x(uint32_t now_ms, int row, int height) {
     int safe_height = height > 0 ? height : 1;
     if (amplitude > 6) amplitude = 6;
     if (amplitude < 1) amplitude = 1;
-    int bend = kso_sin32(now_ms / 140u + (uint32_t)(row / 12));
+    int bend = kso_sin32(now_ms / 100u + (uint32_t)(row / 12));
     return 32 + (bend * row / safe_height) * amplitude / 127;
 }
 
@@ -167,21 +213,23 @@ static void left_air(kso_canvas_t *c, uint32_t now_ms) {
     /* A small sun with eight sine-positioned rays. */
     kso_fill_circle(c, 54, 21, 4, true);
     for (uint32_t i = 0; i < 8u; i++) {
-        uint32_t phase = now_ms / 220u + i * 4u;
+        uint32_t phase = now_ms / 200u + i * 4u;
         int dx = kso_sin32(phase + 8u);
         int dy = kso_sin32(phase);
         kso_line(c, 54 + dx * 5 / 127, 21 + dy * 5 / 127,
                  54 + dx * 8 / 127, 21 + dy * 8 / 127, true);
     }
-    /* Fixed hash positions, gentle sine drift: no random or persistent state. */
+    /* Fixed hash positions, gentle sine drift, Bayer-dithered twinkle:
+     * no random or persistent state. */
     for (uint32_t i = 0; i < 5u; i++) {
         uint32_t hx = garden_hash(i * 2u + 31u);
         uint32_t hy = garden_hash(i * 2u + 32u);
         int x = 3 + (int)(hx % 58u);
         int y = 27 + (int)(hy % 53u);
-        int dx = kso_sin32(now_ms / 260u + i * 5u) * 3 / 127;
-        int dy = kso_sin32(now_ms / 340u + i * 3u + 8u) * 4 / 127;
-        kso_px(c, x + dx, y + dy, true);
+        int dx = kso_sin32(now_ms / 300u + i * 5u) * 3 / 127;
+        int dy = kso_sin32(now_ms / 400u + i * 3u + 8u) * 4 / 127;
+        int level = 8 + kso_sin32(now_ms / 500u + i * 7u) * 8 / 127;
+        if (bayer_on(x + dx, y + dy, level)) kso_px(c, x + dx, y + dy, true);
     }
 }
 
@@ -233,19 +281,22 @@ static void draw_petal(kso_canvas_t *c, int species, int x, int y, int energy) {
 }
 
 static void draw_flower(kso_canvas_t *c, const kso_state_t *s,
-                        int cx, int cy, int energy) {
+                        int cx, int cy) {
     int species = species_for_layer(s->layer);
     int petals = species_petals(species);
-    int distance = 6 + energy;
-    uint32_t turn = s->now_ms / 420u + (uint32_t)species * 3u;
+    uint32_t turn = s->now_ms / 400u + (uint32_t)species * 3u;
     for (int i = 0; i < petals; i++) {
+        /* staggered bloom: each petal samples the press energy 100ms apart
+         * (cap 500ms), so the flower opens as a ripple, not all at once */
+        int e_i = typing_energy(s, (uint32_t)(i % 5) * 100u);
+        int distance = 6 + e_i;
         uint32_t phase = turn + (uint32_t)i * 32u / (uint32_t)petals;
         int dx = kso_sin32(phase + 8u);
         int dy = kso_sin32(phase);
         int px = cx + dx * distance / 127;
         int py = cy + dy * distance / 127;
         kso_line(c, cx, cy, px, py, true);
-        draw_petal(c, species, px, py, energy);
+        draw_petal(c, species, px, py, e_i);
     }
     /* A cleared ring and a small seed head keep the centre legible. */
     kso_fill_circle(c, cx, cy, 4, false);
@@ -268,7 +319,7 @@ static void wing_triangle(kso_canvas_t *c, int cx, int cy, int direction,
 }
 
 static void butterfly(kso_canvas_t *c, int cx, int cy, uint32_t now_ms) {
-    int flap = kso_sin32(now_ms / 85u);
+    int flap = kso_sin32(now_ms / 100u);
     int spread = 2 + (flap + 127) * 6 / 254;
     int wing_height = 2 + spread / 2;
     wing_triangle(c, cx, cy, -1, spread, wing_height);
@@ -284,10 +335,12 @@ static void drifting_seeds(kso_canvas_t *c, uint32_t now_ms) {
         uint32_t hy = garden_hash(i * 2u + 2u);
         int x = (int)(hx % 64u);
         int y = 20 + (int)(hy % 76u);
-        int dx = kso_sin32(now_ms / 260u + i * 3u) * 4 / 127;
-        int dy = kso_sin32(now_ms / 390u + i * 5u + 8u) * 5 / 127;
-        kso_px(c, x + dx, y + dy, true);
-        if ((hx & 3u) == 0u) kso_px(c, x + dx + 1, y + dy, true);
+        int dx = kso_sin32(now_ms / 300u + i * 3u) * 4 / 127;
+        int dy = kso_sin32(now_ms / 400u + i * 5u + 8u) * 5 / 127;
+        int level = 10 + kso_sin32(now_ms / 600u + i * 9u) * 6 / 127;
+        if (bayer_on(x + dx, y + dy, level)) kso_px(c, x + dx, y + dy, true);
+        if ((hx & 3u) == 0u && bayer_on(x + dx + 1, y + dy, level))
+            kso_px(c, x + dx + 1, y + dy, true);
     }
 }
 
@@ -321,7 +374,6 @@ static void render_left(kso_canvas_t *c, const kso_state_t *s) {
 
 static void render_right(kso_canvas_t *c, const kso_state_t *s) {
     int species = species_for_layer(s->layer);
-    int energy = typing_energy(s);
     int height = right_stem_height(s->right_presses);
     int flower_y = RIGHT_BASE_Y - height;
     const char *layer_name = s->layer_name[0] ? s->layer_name : "BASE";
@@ -330,10 +382,10 @@ static void render_right(kso_canvas_t *c, const kso_state_t *s) {
     int flower_x = grow_stem(c, s->now_ms, RIGHT_BASE_Y, height);
     leaf_pair(c, s->now_ms, RIGHT_BASE_Y, height, height * 30 / 100, 1);
     leaf_pair(c, s->now_ms, RIGHT_BASE_Y, height, height * 65 / 100, 2);
-    draw_flower(c, s, flower_x, flower_y, energy);
+    draw_flower(c, s, flower_x, flower_y);
 
     /* A slow sine loop, with wing area continuously driven by another sine. */
-    uint32_t loop = s->now_ms / 180u;
+    uint32_t loop = s->now_ms / 200u;
     int bx = 32 + kso_sin32(loop) * 22 / 127;
     int by = 30 + kso_sin32(loop + 8u) * 8 / 127;
     butterfly(c, bx, by, s->now_ms);

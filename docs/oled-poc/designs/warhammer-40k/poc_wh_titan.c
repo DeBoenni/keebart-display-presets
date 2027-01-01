@@ -7,6 +7,17 @@
  * reactor pulses need no retained animation state. Recent typing snaps the
  * searchlight forward and boosts reactor output.
  *
+ * Motion: ease-out on the searchlight lock blend and reactor surge decay;
+ * ease-in on the boost-tail fade; Bayer dither for the tail marker. HERO:
+ * the typing boost — the searchlight sweep blends into a fixed forward lock
+ * over 200 ms (ease-out) and the reactor surges on an eased 2400 ms decay.
+ * Anticipation: the reactor core contracts 1 px on the press frame before
+ * expanding. Follow-through: the locked ground marker lingers 100 ms after
+ * the boost, Bayer-fading. SUPPORT: weapon-bar boost segments light in a
+ * 100 ms stagger (cap 400 ms); alternating gait legs. TEXTURE: starfield,
+ * searchlight sweep and crossing walk (continuous loops, linear per spec).
+ * Beat durations are multiples of 100 ms.
+ *
  * Left:  an original geometric war machine with a boxy torso, shoulder
  *        cannon and alternating reverse-jointed legs crosses a cratered
  *        horizon while its searchlight sweeps the ground.
@@ -20,19 +31,54 @@
 #define TITAN_INPUT_MS 600u
 #define TITAN_GROUND_Y 110
 
+/* --- Motion language (docs/oled-poc/MOTION_SPEC.md) --------------------
+ * Easing helpers on the integer sine, 4x4 Bayer dither for 1-bit fades.
+ * All beat durations are multiples of 100 ms (one frame at 10 fps).
+ * -------------------------------------------------------------------- */
+
+/* 4x4 Bayer matrix: simulated opacity 0..16 on a 1-bit panel. */
+static const uint8_t BAYER4[16] = {
+     0,  8,  2, 10,
+    12,  4, 14,  6,
+     3, 11,  1,  9,
+    15,  7, 13,  5
+};
+
+/* True when pixel (x, y) lights at the given dither opacity (0..16). */
+static bool bayer_lit(int x, int y, int opacity) {
+    if (opacity <= 0) return false;
+    if (opacity >= 16) return true;
+    return BAYER4[(y & 3) * 4 + (x & 3)] < opacity;
+}
+
+/* Ease-out (decelerate into rest): t in [0, 256] -> [0, 256]. */
+static int ease_out(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    int phase = (t * 8) / 256;  /* first quarter of the sine table */
+    return (kso_sin32((uint32_t)phase) * 256) / 127;
+}
+
+/* Ease-in (accelerate away): for exits and fade-outs. */
+static int ease_in(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    return 256 - ease_out(256 - t);
+}
+
 /* Recent input is a short, deterministic boost rather than stored state. */
 static bool titan_input_active(const kso_state_t *s) {
     uint32_t since = s->now_ms - s->last_press_ms;
     return s->last_press_ms != 0u && since < TITAN_INPUT_MS;
 }
 
-/* Reactor level 0..8: WPM supplies the baseline and typing adds a surge. */
+/* Reactor level 0..8: WPM supplies the baseline and typing adds a surge.
+ * The surge decays on an ease-out curve over 2400 ms. */
 static int titan_reactor_level(const kso_state_t *s) {
     uint32_t since = s->now_ms - s->last_press_ms;
     int level = (int)s->wpm / 18;
-    if (s->last_press_ms != 0u) {
-        if (since < TITAN_INPUT_MS) level += 4;
-        else if (since < 2400u) level += (int)((2400u - since) / 600u);
+    if (s->last_press_ms != 0u && since < 2400u) {
+        level += 1 + ease_out((int)((2400u - since) * 256u / 2400u)) / 64;
     }
     if (level > 8) level = 8;
     return level;
@@ -168,8 +214,13 @@ static void titan_reactor(kso_canvas_t *c, const kso_state_t *s, int level) {
     const int cy = 38;
     uint32_t phase = s->now_ms / 110u;
     int wave = kso_sin32(phase);
-    int glow_r = 4 + level / 2 + (wave + 127) / 64;
-    int core_r = 2 + level / 3;
+    /* Anticipation: the core contracts 1 px on the press frame before the
+     * surge expands it. */
+    uint32_t since = s->now_ms - s->last_press_ms;
+    int contract = (s->last_press_ms != 0u && since < 100u) ? 1 : 0;
+    int glow_r = 4 + level / 2 + (wave + 127) / 64 - contract;
+    int core_r = 2 + level / 3 - contract;
+    if (core_r < 1) core_r = 1;
 
     kso_fill_circle(c, cx, cy, 20, true);
     kso_fill_circle(c, cx, cy, 18, false);
@@ -205,12 +256,17 @@ static void titan_output_text(kso_canvas_t *c, uint8_t wpm) {
     kso_draw_text_centered(c, 32, 82, text, true);
 }
 
-/* Four segmented cells per weapon; empty cells remain visible as outlines. */
-static void titan_weapon_bar(kso_canvas_t *c, int y, const char *label, int level) {
+/* Four segmented cells per weapon; empty cells remain visible as outlines.
+ * Boost segments above `base` light in a 100 ms stagger (cap 400 ms). */
+static void titan_weapon_bar(kso_canvas_t *c, int y, const char *label, int level,
+                             int base, uint32_t age) {
     if (level > 4) level = 4;
     kso_draw_text(c, 2, y, label, true);
     kso_rect(c, 40, y - 1, 22, 9, true);
-    if (level > 0) kso_fill_rect(c, 41, y, level * 5, 7, true);
+    for (int i = 0; i < level; i++) {
+        if (i >= base && age < (uint32_t)(i - base) * 100u) continue;
+        kso_fill_rect(c, 41 + i * 5, y, 5, 7, true);
+    }
     for (int i = 1; i < 4; i++) kso_vline(c, 40 + i * 5, y, 7, false);
 }
 
@@ -224,11 +280,17 @@ static void render_left(kso_canvas_t *c, const kso_state_t *s) {
     int source_x = x + 30;
     int source_y = body_y + 6;
     int target_x = 32 + kso_sin32(s->now_ms / 140u) * 28 / 127;
+    uint32_t boost_age = s->last_press_ms != 0u ? s->now_ms - s->last_press_ms
+                                                : 0xFFFFFFFFu;
+    int lock_x = source_x + 12;
+    if (lock_x > 60) lock_x = 60;
+    if (lock_x < 4) lock_x = 4;
 
     if (boosted) {
-        target_x = source_x + 12;
-        if (target_x > 60) target_x = 60;
-        if (target_x < 4) target_x = 4;
+        /* Eased lock: the sweep blends into the fixed forward lock over
+         * 200 ms (ease-out) instead of snapping. */
+        int blend = ease_out((int)(boost_age * 256u / 200u));
+        target_x = (target_x * (256 - blend) + lock_x * blend) / 256;
     }
 
     kso_draw_text_centered(c, 32, 2, "TITAN", true);
@@ -236,13 +298,26 @@ static void render_left(kso_canvas_t *c, const kso_state_t *s) {
     titan_sky(c, s->now_ms);
     titan_ground(c);
     titan_searchlight(c, source_x, source_y, target_x, boosted, s->now_ms);
+    /* Follow-through: the locked ground marker lingers one frame after the
+     * boost ends, Bayer-fading over 100 ms. */
+    if (!boosted && boost_age >= TITAN_INPUT_MS &&
+        boost_age < TITAN_INPUT_MS + 100u) {
+        int opacity = 16 - ease_in((int)((boost_age - TITAN_INPUT_MS) * 256u / 100u)) * 16 / 256;
+        if (bayer_lit(lock_x, TITAN_GROUND_Y - 2, opacity)) {
+            kso_hline(c, lock_x - 2, TITAN_GROUND_Y - 2, 5, true);
+        }
+    }
     titan_walker(c, x, body_y, gait, s->now_ms);
 }
 
 static void render_right(kso_canvas_t *c, const kso_state_t *s) {
     bool boosted = titan_input_active(s);
-    int cannon = (int)s->wpm / 32 + (boosted ? 2 : 1);
-    int salvo = (int)s->wpm / 45 + (boosted ? 2 : 0);
+    int cannon_base = (int)s->wpm / 32 + 1;
+    int cannon = cannon_base + (boosted ? 1 : 0);
+    int salvo_base = (int)s->wpm / 45;
+    int salvo = salvo_base + (boosted ? 2 : 0);
+    uint32_t age = s->last_press_ms != 0u ? s->now_ms - s->last_press_ms
+                                          : 0xFFFFFFFFu;
 
     kso_draw_text_centered(c, 32, 2, "TITAN", true);
     kso_hline(c, 2, 11, 60, true);
@@ -250,8 +325,8 @@ static void render_right(kso_canvas_t *c, const kso_state_t *s) {
     kso_draw_text_centered(c, 32, 63, "REACTOR", true);
     kso_draw_text_centered(c, 32, 72, "OUTPUT", true);
     titan_output_text(c, s->wpm);
-    titan_weapon_bar(c, 96, "CANNON", cannon);
-    titan_weapon_bar(c, 108, "SALVO", salvo);
+    titan_weapon_bar(c, 96, "CANNON", cannon, cannon_base, age);
+    titan_weapon_bar(c, 108, "SALVO", salvo, salvo_base, age);
     kso_hline(c, 2, 118, 60, true);
     kso_draw_text_centered(c, 32, 121, "COCKPIT", true);
 }

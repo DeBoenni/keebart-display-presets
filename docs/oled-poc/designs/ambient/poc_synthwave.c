@@ -16,8 +16,53 @@
  * Left half:  grid + "OUTRUN" label; the fan sweeps to bottom x -44..20.
  * Right half: grid + WPM digits; the fan sweeps to bottom x 8..72 and
  *             wpm > 60 doubles the grid phase speed.
+ *
+ * Motion: ease-out family per MOTION_SPEC.md; all periods are multiples of
+ *   100 ms and the grid phase advances once per 100 ms frame.
+ *   HERO    — a sun surge every 6000 ms: 100 ms anticipation (the disc
+ *             shrinks 1 px), a 500 ms ease-out swell (+2 px), a 300 ms hold,
+ *             a 400 ms ease-in-out settle — plus two halo rings that expand
+ *             on ease-out curves, staggered 100 ms apart (follow-through),
+ *             fading through Bayer dither as they travel.
+ *   SUPPORT — the sun also breathes +-1 px on a slow sine (naturally eased);
+ *             the grid rows flow linearly on purpose (continuous loop, the
+ *             one case the spec exempts) but quantized to 100 ms frames.
+ *   TEXTURE — stars twinkle through Bayer dither density (was binary
+ *             on/off); the sun's lower half keeps its checkerboard dither;
+ *             the fan lines and horizon stay still anchors.
  */
 #include "oled_canvas.h"
+
+/* --- Motion kit (MOTION_SPEC.md): easing + Bayer dither --- */
+static const uint8_t BAYER4[16] = {
+     0,  8,  2, 10,
+    12,  4, 14,  6,
+     3, 11,  1,  9,
+    15,  7, 13,  5
+};
+
+/* t in [0,256] -> eased [0,256]; fast start, gentle settle */
+static int ease_out(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    int phase = (t * 8) / 256;              /* first quarter sine, phase 0..8 */
+    return (kso_sin32((uint32_t)phase) * 256) / 127;
+}
+
+/* t in [0,256] -> eased [0,256]; symmetric S-curve */
+static int ease_in_out(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    int phase = (t * 16) / 256;             /* half period, phase 0..15 */
+    return 128 - (kso_sin32((uint32_t)phase + 8u) * 128) / 127;
+}
+
+/* 1-bit "opacity": level 0..16 via ordered 4x4 Bayer dither */
+static void px_dither(kso_canvas_t *c, int x, int y, int level) {
+    if (level <= 0) return;
+    if (level >= 16) { kso_px(c, x, y, true); return; }
+    kso_px(c, x, y, BAYER4[(y & 3) * 4 + (x & 3)] < level);
+}
 
 #define HORIZON_Y  72
 #define SUN_CX     32
@@ -27,21 +72,39 @@
 #define D_BASE     65536u      /* depth of the newest row at phase 0 */
 #define PHASE_MAX  1024u       /* phase steps per depth halving */
 #define D_MIN      64u         /* depth clamp: never a zero divide */
+#define SW_CYCLE   6000u
+
+/* Surge envelope in px of sun radius; e = ms into the 6000 ms cycle.
+ * [0,100) anticipation -1, [100,600) ease-out swell -1 -> +2,
+ * [600,900) hold +2, [900,1300) ease-in-out settle -> 0, else rest. */
+static int sun_surge(uint32_t e) {
+    if (e < 100u) return -1;                       /* anticipation */
+    if (e < 600u) {
+        int t = ease_out((int)((e - 100u) * 256u / 500u));
+        return -1 + (3 * t) / 256;
+    }
+    if (e < 900u) return 2;                        /* hold (>= 200 ms rest) */
+    if (e < 1300u) {
+        int t = ease_in_out((int)((e - 900u) * 256u / 400u));
+        return 2 - (2 * t) / 256;
+    }
+    return 0;
+}
 
 /* Half-chord of the sun circle at dy rows off center (integer sqrt). */
-static int sun_chord(int dy) {
-    int hw = SUN_R;
-    while (hw > 0 && hw * hw + dy * dy > SUN_R * SUN_R) hw--;
+static int sun_chord(int dy, int r) {
+    int hw = r;
+    while (hw > 0 && hw * hw + dy * dy > r * r) hw--;
     return hw;
 }
 
 /* Sun disc: solid, then a checkerboard dither on the lower half, then three
  * cleared slats (3, 2 and 3 px tall) cut through the lower half. */
-static void draw_sun(kso_canvas_t *c) {
-    kso_fill_circle(c, SUN_CX, SUN_CY, SUN_R, true);
-    for (int dy = 1; dy <= SUN_R; dy++) {
+static void draw_sun(kso_canvas_t *c, int r) {
+    kso_fill_circle(c, SUN_CX, SUN_CY, r, true);
+    for (int dy = 1; dy <= r; dy++) {
         int y = SUN_CY + dy;
-        int hw = sun_chord(dy);
+        int hw = sun_chord(dy, r);
         for (int dx = -hw; dx <= hw; dx++) {
             if (((SUN_CX + dx + y) & 1) != 0) kso_px(c, SUN_CX + dx, y, false);
         }
@@ -49,14 +112,32 @@ static void draw_sun(kso_canvas_t *c) {
     static const int SLATS[3][2] = {{48, 3}, {55, 2}, {61, 3}};
     for (int i = 0; i < 3; i++) {
         for (int j = 0; j < SLATS[i][1]; j++) {
-            int hw = sun_chord(SLATS[i][0] + j - SUN_CY);
+            int hw = sun_chord(SLATS[i][0] + j - SUN_CY, r);
             kso_hline(c, SUN_CX - hw, SLATS[i][0] + j, 2 * hw + 1, false);
         }
     }
 }
 
-/* Sparse stars above the horizon: hash-fixed positions, slow sine twinkle
- * so different stars fade in and out over ~20 s. */
+/* HERO halo: two dithered rings expand on ease-out curves above the
+ * horizon, the second 100 ms behind the first (follow-through). */
+static void sun_halo(kso_canvas_t *c, uint32_t now, int base_r) {
+    uint32_t cyc = now % SW_CYCLE;
+    for (int k = 0; k < 2; k++) {
+        uint32_t e = (cyc + SW_CYCLE - (uint32_t)k * 100u) % SW_CYCLE;
+        if (e >= 700u) continue;                 /* each ring lives 700 ms */
+        int t = ease_out((int)(e * 256u / 700u));
+        int r = base_r + 2 + (12 * t) / 256;
+        int level = 16 - (int)(e * 16u / 700u);
+        for (uint32_t a = 0u; a < 32u; a += 2u) {
+            int hx = SUN_CX + kso_sin32(a) * r / 127;
+            int hy = SUN_CY + kso_sin32(a + 8u) * r / 127;
+            if (hy < HORIZON_Y) px_dither(c, hx, hy, level);
+        }
+    }
+}
+
+/* Sparse stars above the horizon: hash-fixed positions, twinkling through
+ * Bayer dither density on a quantized 700 ms sine (TEXTURE). */
 static void draw_stars(kso_canvas_t *c, uint32_t now_ms) {
     for (uint32_t i = 0; i < 14u; i++) {
         uint32_t h = (i * 2654435761u + 0x9e3779b9u) >> 16;
@@ -65,16 +146,19 @@ static void draw_stars(kso_canvas_t *c, uint32_t now_ms) {
         int dx = x - SUN_CX;
         int dy = y - SUN_CY;
         if (dx * dx + dy * dy < (SUN_R + 3) * (SUN_R + 3)) continue; /* off the sun */
-        if (kso_sin32(now_ms / 700u + i * 5u) > 30) kso_px(c, x, y, true);
+        int level = 8 + kso_sin32(now_ms / 700u + i * 5u) * 8 / 127;
+        px_dither(c, x, y, level);
     }
 }
 
-/* Perspective rows. Every PHASE_MAX phase steps (about 1 s) all depths
- * halve, and the phase interpolates the halving so rows flow continuously
- * downward: D_new = D_BASE * 2048 / (2048 + 2*phase), then D = D_new >> k.
+/* Perspective rows. Every PHASE_MAX phase steps all depths halve, and the
+ * phase interpolates the halving so rows flow continuously downward:
+ * D_new = D_BASE * 2048 / (2048 + 2*phase), then D = D_new >> k.
+ * The phase advances once per 100 ms frame (quantized); the flow itself
+ * stays linear — a continuous loop, which the spec exempts from easing.
  * `speed` multiplies the phase advance: 1 = normal, 2 = doubled. */
 static void draw_grid_rows(kso_canvas_t *c, uint32_t now_ms, uint32_t speed) {
-    uint32_t phase = (now_ms * speed) % PHASE_MAX;
+    uint32_t phase = ((now_ms / 100u) * 10u * speed) % PHASE_MAX;
     uint32_t d_new = (D_BASE * 2048u) / (2048u + 2u * phase);
     for (int k = 0; k < 10; k++) {
         uint32_t d = d_new >> (unsigned)k;
@@ -87,7 +171,7 @@ static void draw_grid_rows(kso_canvas_t *c, uint32_t now_ms, uint32_t speed) {
 
 /* Fan lines from the vanishing point (32, HORIZON_Y) to bottom-edge x
  * positions spread over [x0, x1]; the span differs per half so the two
- * displays read as one mirrored world side by side. */
+ * displays read as one mirrored world side by side. Static anchor. */
 static void draw_fan(kso_canvas_t *c, int x0, int x1) {
     for (int i = 0; i < 7; i++) {
         int xb = x0 + i * (x1 - x0) / 6;
@@ -118,12 +202,18 @@ static void draw_wpm(kso_canvas_t *c, uint8_t wpm) {
 
 /* Shared synthwave scene; per-half fan span and grid phase speed. */
 static void draw_scene(kso_canvas_t *c, const kso_state_t *s,
-                       int fan_x0, int fan_x1, uint32_t ms_per_step) {
-    draw_stars(c, s->now_ms);
-    draw_sun(c);
+                       int fan_x0, int fan_x1, uint32_t speed) {
+    uint32_t now = s->now_ms;
+    /* sun radius: slow sine breath +-1 px plus the 6000 ms surge (HERO) */
+    int r = SUN_R + kso_sin32(now / 2000u) / 127 + sun_surge(now % SW_CYCLE);
+    if (r < SUN_R - 2) r = SUN_R - 2;
+
+    draw_stars(c, now);
+    draw_sun(c, r);
+    sun_halo(c, now, r);
     kso_hline(c, 0, HORIZON_Y, (int)KSO_WIDTH, true);
     draw_fan(c, fan_x0, fan_x1);
-    draw_grid_rows(c, s->now_ms, ms_per_step);
+    draw_grid_rows(c, now, speed);
 }
 
 static void render_left(kso_canvas_t *c, const kso_state_t *s) {

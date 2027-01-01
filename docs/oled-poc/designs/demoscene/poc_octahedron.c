@@ -12,8 +12,19 @@
  *        so the equator is never seen edge-on. Twelve edges, then six dots.
  * Right: a square pyramid turning on one axis beside a ticked vertical axis
  *        with a marker riding it, plus a "SPIN nnn" degree readout.
+ *
+ * Motion: spin clocks quantized to 100 ms (one phase step per frame; tilt
+ * wander cycle 48 s stays as-is — a multiple of 100 ms). Hero: the turning
+ * solid. Support: axis + marker, SPIN readout (telemetry — exact). Texture:
+ * a Bayer-dithered ghost wireframe one frame (100 ms) behind the solid
+ * (follow-through trail that softens the steppy 10 fps rotation).
+ * Anticipation + follow-through: every 8000 ms the solid does a zoom
+ * heartbeat — 100 ms pull-in (focal -8, wind-up), an ease-out-back bloom
+ * (overshoot past +8), then an ease-out settle over 300 ms. One "wow"
+ * moment per 8 s (restraint).
  */
 #include "oled_canvas.h"
+#include "kso_motion.h"
 
 #define OCT_FOCAL 340
 #define OCT_FOV   340
@@ -55,12 +66,13 @@ static void rot_y(int x, int y, int z, uint32_t ph, int *ox, int *oy, int *oz) {
 }
 
 /* Perspective divide. The depth floor keeps a vertex that lands on or behind
-   the eye from turning into a division by zero or a wild coordinate. */
-static void project(int x, int y, int z, int cx, int cy, int *px, int *py) {
+   the eye from turning into a division by zero or a wild coordinate.
+   `focal` carries the zoom-heartbeat offset. */
+static void project(int x, int y, int z, int cx, int cy, int focal, int *px, int *py) {
     int d = z + OCT_FOV;
     if (d < OCT_FOV / 2) d = OCT_FOV / 2;
-    *px = cx + (x * OCT_FOCAL) / d;
-    *py = cy - (y * OCT_FOCAL) / d;
+    *px = cx + (x * focal) / d;
+    *py = cy - (y * focal) / d;
 }
 
 /* Tilt wanders over 3 to 5 of 32 steps on a 48 s cycle: enough pitch that the
@@ -70,17 +82,41 @@ static uint32_t tilt_of(uint32_t t) {
     return (uint32_t)(4 + w / 64);
 }
 
+/* Zoom heartbeat every 8000 ms: 100 ms anticipation pull-in (-8 focal),
+ * ease-out-back bloom (overshoot), ease-out settle over 300 ms. */
+static int zoom_pop(uint32_t now) {
+    uint32_t beat = now % 8000u;
+    if (beat < 100u) return -8;
+    if (beat < 400u) return -8 + 16 * kmo_ease_out_back(beat - 100u, 300u) / 1000;
+    if (beat < 700u) return 8 - 8 * kmo_ease_out(beat - 400u, 300u) / 1000;
+    return 0;
+}
+
 static void render_left(kso_canvas_t *c, const kso_state_t *s) {
     int px[6], py[6];
-    uint32_t yaw = s->now_ms / 62u;
+    uint32_t yaw = s->now_ms / 100u;                 /* quantized spin */
     uint32_t tilt = tilt_of(s->now_ms);
+    int focal = OCT_FOCAL + zoom_pop(s->now_ms);
 
     kso_draw_text_centered(c, 32, 1, "OCTAHEDRON", true);
+
+    /* Follow-through: ghost wireframe one 100 ms frame behind, dithered. */
+    uint32_t gyaw = (s->now_ms - 100u) / 100u;
+    int gx[6], gy[6];
+    for (int i = 0; i < 6; i++) {
+        int rx, ry, rz;
+        rot_xy(OCT_V[i][0], OCT_V[i][1], OCT_V[i][2], tilt, gyaw, &rx, &ry, &rz);
+        project(rx, ry, rz, OCT_CX, OCT_CY, focal, &gx[i], &gy[i]);
+    }
+    for (int i = 0; i < 12; i++) {
+        kmo_line_d(c, gx[OCT_E[i][0]], gy[OCT_E[i][0]],
+                      gx[OCT_E[i][1]], gy[OCT_E[i][1]], 4);
+    }
 
     for (int i = 0; i < 6; i++) {
         int rx, ry, rz;
         rot_xy(OCT_V[i][0], OCT_V[i][1], OCT_V[i][2], tilt, yaw, &rx, &ry, &rz);
-        project(rx, ry, rz, OCT_CX, OCT_CY, &px[i], &py[i]);
+        project(rx, ry, rz, OCT_CX, OCT_CY, focal, &px[i], &py[i]);
     }
     for (int i = 0; i < 12; i++) {
         kso_line(c, px[OCT_E[i][0]], py[OCT_E[i][0]],
@@ -94,8 +130,9 @@ static void render_left(kso_canvas_t *c, const kso_state_t *s) {
 
 static void render_right(kso_canvas_t *c, const kso_state_t *s) {
     int px[5], py[5];
-    uint32_t spin = s->now_ms / 40u;
+    uint32_t spin = s->now_ms / 100u;                /* quantized spin */
     uint32_t deg = (spin % 32u) * 45u / 4u;        /* 0 to 348, 32 steps */
+    int focal = OCT_FOCAL + zoom_pop(s->now_ms);
 
     kso_draw_text_centered(c, 30, 1, "PYRAMID", true);
 
@@ -105,10 +142,23 @@ static void render_right(kso_canvas_t *c, const kso_state_t *s) {
     int mark = 18 + (int)(deg * 86u / 360u);
     kso_fill_rect(c, 52, mark, 3, 3, true);
 
+    /* Follow-through: ghost pyramid one frame behind, dithered. */
+    uint32_t gspin = (s->now_ms - 100u) / 100u;
+    int gx[5], gy[5];
+    for (int i = 0; i < 5; i++) {
+        int rx, ry, rz;
+        rot_y(PYR_V[i][0], PYR_V[i][1], PYR_V[i][2], gspin, &rx, &ry, &rz);
+        project(rx, ry, rz, 26, 62, focal, &gx[i], &gy[i]);
+    }
+    for (int i = 0; i < 8; i++) {
+        kmo_line_d(c, gx[PYR_E[i][0]], gy[PYR_E[i][0]],
+                      gx[PYR_E[i][1]], gy[PYR_E[i][1]], 4);
+    }
+
     for (int i = 0; i < 5; i++) {
         int rx, ry, rz;
         rot_y(PYR_V[i][0], PYR_V[i][1], PYR_V[i][2], spin, &rx, &ry, &rz);
-        project(rx, ry, rz, 26, 62, &px[i], &py[i]);
+        project(rx, ry, rz, 26, 62, focal, &px[i], &py[i]);
     }
     for (int i = 0; i < 8; i++) {
         kso_line(c, px[PYR_E[i][0]], py[PYR_E[i][0]],

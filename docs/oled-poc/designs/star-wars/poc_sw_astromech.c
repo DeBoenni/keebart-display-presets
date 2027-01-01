@@ -14,6 +14,14 @@
  * Right: diagnostic panel with a triple-size last-beep word derived from
  *        last_key, five-digit L/R press odometers, and eight demo cell pips
  *        that drain during idle and recharge on typing bursts.
+ *
+ * Motion: ease-in-out on the droid roll (accelerates from center, decelerates
+ * into the target detent, symmetric return). Hero = droid roll on press:
+ * anticipation = droid dips 1px for 100ms before rolling out; follow-through
+ * = beep bubble settles 100ms after the droid stops. Support = eye lens
+ * tracking the dome arc (sine). Texture = starfield (static hash placement).
+ * Beep bubble fades via 4x4 Bayer dither over its final 200ms. Roll timing
+ * quantized to 100ms multiples (ROLL_OUT 300ms, HOLD 600ms, RETURN 1100ms).
  */
 #include "oled_canvas.h"
 
@@ -21,14 +29,50 @@
 #define DROID_CENTER_X   22
 #define DROID_LEFT_X      6
 #define DROID_RIGHT_X    38
-#define ROLL_OUT_MS     240u
-#define ROLL_HOLD_MS    650u
+#define ROLL_OUT_MS     300u
+#define ROLL_HOLD_MS    600u
 #define ROLL_RETURN_MS 1100u
 #define BEEP_MS         700u
 #define BLINK_MS         90u
 #define CHARGE_MS      1500u
 #define CELL_DRAIN_MS 20000u
 #define CELL_PIPS         8u
+#define ROLL_ANTIC_MS   100u
+#define BEEP_FADE_MS    200u
+
+/* ---- Motion utilities (MOTION_SPEC.md): easing + Bayer dither ---- */
+
+static const uint8_t BAYER4[16] = {
+     0,  8,  2, 10,
+    12,  4, 14,  6,
+     3, 11,  1,  9,
+    15,  7, 13,  5
+};
+
+/* t in [0,256] -> [0,256]: fast start, gentle settle (enters/landings). */
+static int ease_out(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    return (kso_sin32((uint32_t)((t * 8) / 256)) * 256) / 127;
+}
+
+/* t in [0,256] -> [0,256]: symmetric S-curve (moves/repositions). */
+static int ease_in_out(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    int s = kso_sin32((uint32_t)((t * 16) / 256 + 24)); /* -127..127 */
+    return (s + 127) * 256 / 254;
+}
+
+/* Bayer-dithered fill: opacity 0..16 simulates gray on the 1-bit panel. */
+static void dither_fill(kso_canvas_t *c, int x, int y, int w, int h, int opacity) {
+    if (opacity <= 0) return;
+    if (opacity >= 16) { kso_fill_rect(c, x, y, w, h, true); return; }
+    for (int j = 0; j < h; j++)
+        for (int i = 0; i < w; i++)
+            if ((int)BAYER4[((y + j) & 3) * 4 + ((x + i) & 3)] < opacity)
+                kso_px(c, x + i, y + j, true);
+}
 
 /* Original 20x28 dome droid, row-major MSB-first 1bpp (three bytes/row). */
 static const uint8_t DROID_MASK[84] = {
@@ -115,19 +159,31 @@ static bool seek_right(const kso_state_t *s) {
     return right_last;
 }
 
+/* Droid horizontal position with eased roll and 100ms anticipation dip.
+ * Motion: 100ms anticipation (droid leans 1px opposite the target), then
+ * ease-in-out roll to the detent, hold, then ease-in-out return to center. */
 static int droid_x(const kso_state_t *s, bool right) {
     int target = right ? DROID_RIGHT_X : DROID_LEFT_X;
     int delta = target - DROID_CENTER_X;
     uint32_t age = press_age(s);
     if (age >= ROLL_RETURN_MS) return DROID_CENTER_X;
 
-    int t = (int)age;
-    if (age < ROLL_OUT_MS) {
-        return DROID_CENTER_X + delta * t / (int)ROLL_OUT_MS;
+    /* Anticipation: first 100ms, lean 1px AWAY from the target. */
+    if (age < ROLL_ANTIC_MS) {
+        return DROID_CENTER_X - (right ? 1 : -1);
+    }
+
+    uint32_t roll_age = age - ROLL_ANTIC_MS;
+    if (roll_age < ROLL_OUT_MS) {
+        int p = (int)(roll_age * 256u / ROLL_OUT_MS);
+        return DROID_CENTER_X + (delta * ease_in_out(p)) / 256;
     }
     if (age < ROLL_HOLD_MS) return target;
-    return DROID_CENTER_X + delta * (int)(ROLL_RETURN_MS - age) /
-           (int)(ROLL_RETURN_MS - ROLL_HOLD_MS);
+    /* Return: ease-in-out back to center over the remaining window. */
+    uint32_t ret = age - ROLL_HOLD_MS;
+    uint32_t ret_total = ROLL_RETURN_MS - ROLL_HOLD_MS;
+    int p = (int)(ret * 256u / ret_total);
+    return target - (delta * ease_in_out(p)) / 256;
 }
 
 static void draw_u32_right(kso_canvas_t *c, int right, int y, uint32_t value) {
@@ -229,13 +285,29 @@ static void draw_treads(kso_canvas_t *c, int x, int y,
 
 static void draw_beep(kso_canvas_t *c, int cx, const kso_state_t *s) {
     uint32_t age = press_age(s);
-    if (age >= BEEP_MS) return;
-    int y = 40 + (age < 100u ? -2 : 0);
+    /* Follow-through: bubble lingers 100ms past BEEP_MS with Bayer fade. */
+    if (age >= BEEP_MS + BEEP_FADE_MS) return;
+    /* Pop-up: rises 2px in the first 100ms (ease-out), then holds. */
+    int rise = age < 100u ? 2 - (ease_out((int)(age * 256u / 100u)) * 2) / 256 : 0;
+    int y = 40 - rise;
+    /* Bayer fade-out over the final 200ms. */
+    int opacity = 16;
+    if (age >= BEEP_MS) {
+        opacity = 16 - (int)((age - BEEP_MS) * 16u / BEEP_FADE_MS);
+    }
     kso_fill_round_rect(c, cx - 11, y, 22, 15, 4, false);
-    kso_round_rect(c, cx - 11, y, 22, 15, 4, true);
-    kso_draw_text_centered(c, cx, y + 4, beep_for_key(s->last_key), true);
-    kso_line(c, cx - 3, y + 15, cx, y + 23, true);
-    kso_line(c, cx + 3, y + 15, cx, y + 23, true);
+    /* Dithered border during fade, solid otherwise. */
+    if (opacity >= 16) {
+        kso_round_rect(c, cx - 11, y, 22, 15, 4, true);
+        kso_draw_text_centered(c, cx, y + 4, beep_for_key(s->last_key), true);
+        kso_line(c, cx - 3, y + 15, cx, y + 23, true);
+        kso_line(c, cx + 3, y + 15, cx, y + 23, true);
+    } else {
+        dither_fill(c, cx - 11, y, 22, 1, opacity);
+        dither_fill(c, cx - 11, y + 14, 22, 1, opacity);
+        dither_fill(c, cx - 11, y, 1, 15, opacity);
+        dither_fill(c, cx + 10, y, 1, 15, opacity);
+    }
 }
 
 /* Demo cell: one pip drains per 20 s idle; a fresh burst restores charge. */

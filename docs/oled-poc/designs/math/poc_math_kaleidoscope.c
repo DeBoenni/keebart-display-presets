@@ -12,6 +12,18 @@
  * Left:  S=8 kaleidoscope - bounding ring, 8 sector spokes, 8 mirrored
  *        replica dots plus a short trail of the master point.
  * Right: S=6 kaleidoscope inside a hexagon frame with "SECTORS 6" text.
+ *
+ * Motion: the master path is a dual-sine arc by construction (organic, no
+ *   straight lines); its rate clocks (now/37, now/61) are ambient drift
+ *   inside the continuous loop. The HERO replicas perform a bloom every
+ *   4 s: each sector's stamp radius swells +1 px on a sine envelope,
+ *   staggered 100 ms apart around the ring (capped at 500 ms). 
+ *   ANTICIPATION: during the 100 ms before each bloom the master point
+ *   contracts ~1 px (counter-move); FOLLOW-THROUGH: it materializes back
+ *   through the Bayer matrix during the first 100 ms after, and the master
+ *   trail ghosts fade through Bayer by age (100 ms steps). TEXTURE: the
+ *   bounding ring (left) and the inner hexagon vertices (right) breathe
+ *   through Bayer on a 6.4 s loop. All beats quantized to 100 ms.
  */
 #include "oled_canvas.h"
 
@@ -21,6 +33,35 @@
 #define SECT_L   8
 #define SECT_R   6
 #define BASE_R   8          /* sector base phase of the right half (pointy-top) */
+#define BLOOM_MS 4000u      /* bloom cycle */
+#define BLOOM_LEN 400u      /* per-sector bloom duration */
+
+/* --- Motion kit (docs/oled-poc/MOTION_SPEC.md): sine-table easing and
+ * Bayer-4 ordered dithering for 1-bit fades. px_fade only SETS pixels. */
+static const uint8_t BAYER4[16] = {
+     0,  8,  2, 10,
+    12,  4, 14,  6,
+     3, 11,  1,  9,
+    15,  7, 13,  5
+};
+
+/* t in [0,256] -> [0,256], decelerating into rest (enters, landings). */
+static int ease_out(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    /* interpolated between table entries so long ramps stay smooth at 10 fps */
+    int ph = (t * 8) / 256;
+    int frac = (t * 8) % 256;
+    int s0 = kso_sin32((uint32_t)ph);
+    int s1 = kso_sin32((uint32_t)ph + 1u);
+    return ((s0 + ((s1 - s0) * frac) / 256) * 256) / 127;
+}
+
+/* Bayer-dithered pixel: level 0..16 fakes opacity on the 1-bit panel. */
+static void px_fade(kso_canvas_t *c, int x, int y, int level) {
+    if (level <= 0) return;
+    if (level >= 16 || BAYER4[((y & 3) << 2) | (x & 3)] < level) kso_px(c, x, y, true);
+}
 
 /* Integer atan2 in 32-step units: phase 0 on +x, 8 on +y, counter-clockwise.
  * Octant reduction plus atan(t) ~= t / (1 + 0.28 t^2), all in int32. */
@@ -71,28 +112,38 @@ static void spokes(kso_canvas_t *c, int cx, int cy, int len, int sectors, int ba
     }
 }
 
-/* Dotted bounding ring: one pixel per 32-step phase. */
-static void ring(kso_canvas_t *c, int cx, int cy, int r) {
+/* Dotted bounding ring: one pixel per 32-step phase, breathing through
+ * Bayer at `level` (TEXTURE). */
+static void ring(kso_canvas_t *c, int cx, int cy, int r, int level) {
     for (int ph = 0; ph < 32; ph++) {
-        kso_px(c, cx + r * kso_sin32((uint32_t)ph + 8u) / 127,
-                  cy - r * kso_sin32((uint32_t)ph) / 127, true);
+        px_fade(c, cx + r * kso_sin32((uint32_t)ph + 8u) / 127,
+                   cy - r * kso_sin32((uint32_t)ph) / 127, level);
     }
 }
 
 /* Fold angle a into one sector (triangle wave, scaled by S) and stamp one
  * dot per sector; odd sectors mirror the offset, giving mirror symmetry
- * across every sector boundary. */
+ * across every sector boundary. HERO bloom: each sector's stamp radius
+ * swells +1 px on a sine envelope, staggered 100 ms apart (cap 500 ms). */
 static void replicas(kso_canvas_t *c, int cx, int cy, int r, int a,
-                     int sectors, int base) {
+                     int sectors, int base, uint32_t cyc) {
     if (sectors <= 0) return;
     int aa = (a - base + 32) % 32;
     int g = (aa * sectors) % 64;           /* position in a 2-sector period */
     int u = g <= 32 ? g : 64 - g;           /* folded offset, in a*S units */
     for (int k = 0; k < sectors; k++) {
+        int st = k * 100;
+        if (st > 500) st = 500;
+        int extra = 0;
+        if (cyc >= (uint32_t)st && cyc < (uint32_t)st + BLOOM_LEN) {
+            int pl = kso_sin32((cyc - (uint32_t)st) * 16u / BLOOM_LEN);
+            if (pl > 0) extra = pl / 64;    /* 0..1..0 swell */
+        }
+        int rr = r + extra;
         int off = (k & 1) ? (32 - u) : u;
         int ph = base + (32 * k + off) / sectors;
-        int x = cx + r * kso_sin32((uint32_t)ph + 8u) / 127;
-        int y = cy - r * kso_sin32((uint32_t)ph) / 127;
+        int x = cx + rr * kso_sin32((uint32_t)ph + 8u) / 127;
+        int y = cy - rr * kso_sin32((uint32_t)ph) / 127;
         kso_fill_circle(c, x, y, 2, true);
     }
 }
@@ -129,22 +180,48 @@ static int amplitude(uint8_t wpm) {
     return amp;
 }
 
+/* Shared master-point state with the bloom anticipation contract applied. */
+static void master_at(const kso_state_t *s, int amp, int ay, int *dx, int *dy,
+                      uint32_t *cyc) {
+    master(s->now_ms, amp, ay, dx, dy);
+    *cyc = s->now_ms % BLOOM_MS;
+    /* anticipation: contract ~1 px during the 100 ms before each bloom */
+    if (*cyc >= BLOOM_MS - 100u) {
+        *dx = (*dx * 255) / 256;
+        *dy = (*dy * 255) / 256;
+    }
+}
+
+/* Master dot: solid at rest, Bayer materialize during the first 200 ms
+ * after the bloom wrap (follow-through; 200 ms so it reads at 10 fps). */
+static void master_dot(kso_canvas_t *c, int x, int y, uint32_t cyc) {
+    if (cyc < 200u) {
+        px_fade(c, x, y, (ease_out((int)(cyc * 256u / 200u)) * 16) / 256);
+    } else {
+        kso_fill_circle(c, x, y, 1, true);
+    }
+}
+
 static void render_left(kso_canvas_t *c, const kso_state_t *s) {
     int amp = amplitude(s->wpm);
     int ay = amp * 3 / 4;
     int dx, dy;
-    master(s->now_ms, amp, ay, &dx, &dy);
+    uint32_t cyc;
+    master_at(s, amp, ay, &dx, &dy, &cyc);
 
     kso_draw_text_centered(c, CX, 2, "KALEIDO", true);
-    ring(c, CX, CY, RING_R);
+    /* TEXTURE: bounding ring breathing through Bayer (6.4 s) */
+    ring(c, CX, CY, RING_R, 10 + (kso_sin32(s->now_ms / 200u) * 4) / 127);
     spokes(c, CX, CY, RING_R, SECT_L, 0);
-    for (int j = 4; j >= 1; j--) {          /* short trail of the master */
+    /* follow-through: master trail ghosts fade through Bayer by age */
+    for (int j = 4; j >= 1; j--) {          /* 100 ms steps */
         int tx, ty;
-        master(s->now_ms - (uint32_t)(j * 120), amp, ay, &tx, &ty);
-        kso_px(c, CX + tx, CY - ty, true);
+        master(s->now_ms - (uint32_t)(j * 100), amp, ay, &tx, &ty);
+        px_fade(c, CX + tx, CY - ty, 16 - j * 3);   /* 13,10,7,4 */
     }
-    replicas(c, CX, CY, isqrt32(dx * dx + dy * dy), angle_of(dx, dy), SECT_L, 0);
-    kso_fill_circle(c, CX + dx, CY - dy, 1, true);
+    replicas(c, CX, CY, isqrt32(dx * dx + dy * dy), angle_of(dx, dy),
+             SECT_L, 0, cyc);
+    master_dot(c, CX + dx, CY - dy, cyc);
     kso_fill_circle(c, CX, CY, 1, true);
 
     kso_hline(c, 2, 97, 60, true);
@@ -156,14 +233,23 @@ static void render_left(kso_canvas_t *c, const kso_state_t *s) {
 static void render_right(kso_canvas_t *c, const kso_state_t *s) {
     int amp = amplitude(s->wpm);
     int dx, dy;
-    master(s->now_ms, amp, amp * 3 / 4, &dx, &dy);
+    uint32_t cyc;
+    master_at(s, amp, amp * 3 / 4, &dx, &dy, &cyc);
 
     kso_draw_text_centered(c, CX, 2, "HEX MATH", true);
     hexagon(c, CX, CY, RING_R, BASE_R);
     hexagon(c, CX, CY, RING_R / 2, BASE_R);
+    /* TEXTURE: inner hexagon vertices breathing through Bayer (6.4 s) */
+    int vlevel = 10 + (kso_sin32(s->now_ms / 200u + 8u) * 4) / 127;
+    for (int k = 0; k < 6; k++) {
+        int ph = BASE_R + (32 * k) / 6;
+        px_fade(c, CX + (RING_R / 2) * kso_sin32((uint32_t)ph + 8u) / 127,
+                   CY - (RING_R / 2) * kso_sin32((uint32_t)ph) / 127, vlevel);
+    }
     spokes(c, CX, CY, RING_R, SECT_R, BASE_R);
-    replicas(c, CX, CY, isqrt32(dx * dx + dy * dy), angle_of(dx, dy), SECT_R, BASE_R);
-    kso_fill_circle(c, CX + dx, CY - dy, 1, true);
+    replicas(c, CX, CY, isqrt32(dx * dx + dy * dy), angle_of(dx, dy),
+             SECT_R, BASE_R, cyc);
+    master_dot(c, CX + dx, CY - dy, cyc);
     kso_fill_circle(c, CX, CY, 1, true);
 
     kso_hline(c, 2, 97, 60, true);

@@ -13,6 +13,9 @@
  *        before each automatic teleport (anticipation) and settles down
  *        over two frames on arrival (follow-through); the carried block
  *        wobbles to rest after the jump and the burst ring eases out.
+ *        The vanish scatter and the right-side streaks/burst ring dissolve
+ *        through the 4x4 Bayer matrix (kmo_dither_px / kmo_fade_out_level)
+ *        instead of cutting off in one frame.
  */
 #include "oled_canvas.h"
 #include "kso_motion.h"
@@ -91,14 +94,16 @@ static void en_render_left(kso_canvas_t *c, const kso_state_t *s) {
     if (t.q < 260u) {
         /* vanish: scatter burst flying out of the old spot */
         int x0 = en_spot(t.n - 1u) + 6;
-        /* ease-out: the scatter bursts out fast, then decelerates */
+        /* ease-out: the scatter bursts out fast, then decelerates;
+           particles dissolve through the Bayer matrix as they fly */
         int r = kmo_ease_out(t.q, 260u) * 65 / 1000;
+        int lvl = kmo_fade_out_level(t.q, 260u);
         for (int i = 0; i < 14; i++) {
             uint32_t h = en_hash((uint32_t)i * 5u + t.n * 17u + 1u);
             int px = x0 + kso_sin32(h & 31u) * r / 127;
             int py = 78 + kso_sin32((h & 31u) + 8u) * r / 127;
-            kso_px(c, px, py, true);
-            if ((h & 3u) == 0u) kso_px(c, px + 1, py, true);
+            kmo_dither_px(c, px, py, lvl);
+            if ((h & 3u) == 0u) kmo_dither_px(c, px + 1, py, lvl);
         }
     } else if (t.q < EN_JUMP_MS) {
         /* arrive: ring and motes converging on the new spot */
@@ -138,20 +143,25 @@ static void en_render_right(kso_canvas_t *c, const kso_state_t *s) {
     kso_vline(c, 57, 30, 82, true);
 
     if (t.q < EN_JUMP_MS) {
+        /* streaks and burst ring dissolve through the Bayer matrix over
+           the final 200 ms of the jump (was a hard one-frame cut) */
+        int lvl = t.q > EN_JUMP_MS - 200u
+            ? kmo_fade_out_level(t.q - (EN_JUMP_MS - 200u), 200u)
+            : 16;
         /* teleport streaks: jittered dashed vertical lines */
         for (int i = 0; i < 12; i++) {
             uint32_t h = en_hash((uint32_t)i * 3u + t.n * 29u + 2u);
             int x = 20 + (int)(h % 25u);
             int y0 = 24 + (int)((h >> 5) % 20u);
             int len = 18 + (int)((h >> 10) % 22u);
-            for (int y = y0; y < y0 + len; y += 2) kso_px(c, x, y, true);
+            for (int y = y0; y < y0 + len; y += 2) kmo_dither_px(c, x, y, lvl);
         }
         /* burst ring around the carried block (ease-out expansion) */
         int r = kmo_ease_out(t.q, EN_JUMP_MS) * 32 / 1000;
         for (int a = 0; a < 16; a++) {
             int px = 40 + kso_sin32((uint32_t)a * 2u) * r / 127;
             int py = 59 + kso_sin32((uint32_t)a * 2u + 8u) * r / 127;
-            kso_px(c, px, py, true);
+            kmo_dither_px(c, px, py, lvl);
         }
     }
 

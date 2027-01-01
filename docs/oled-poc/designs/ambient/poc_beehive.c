@@ -12,21 +12,59 @@
  *        WPM readout.
  * Right: honeycomb 4x3 filled by press count with a shimmer on filled cells,
  *        waggle-dance bee after a recent press, press + WPM readout.
+ *
+ * Motion: (docs/oled-poc/MOTION_SPEC.md, "Premium Minimal")
+ *   Easing: the waggle dance (HERO on the right) runs a 2000ms phrase —
+ *     100ms anticipation crouch, 1500ms figure-8 with ease_in_out on the
+ *     loop phase, 400ms ease_out follow-through settle back to rest.
+ *     Orbiting bees get a slow per-bee angular surge (2000ms sine) so the
+ *     swarm never moves in lockstep.
+ *   Layers: HERO = waggle dance (right) / bee swarm (left); SUPPORT = the
+ *     honeycomb, whose newest cell Bayer-fades in over 200ms after the press
+ *     that filled it and whose shimmer ripples 100ms-staggered per cell;
+ *     TEXTURE = grass sway.
+ *   Timing: wing buzz 70->100ms, shimmer 260->300ms, orbit period rounded
+ *     to 100ms; every beat is a multiple of 100ms.
  */
 #include "oled_canvas.h"
 
-/* 1 while the last press is within window_ms, else 0 (wrap-safe). */
-static int recent_of(const kso_state_t *s, uint32_t window_ms) {
-    if (s->last_press_ms == 0u) return 0;
-    if (s->now_ms < s->last_press_ms) return 0;
-    return (s->now_ms - s->last_press_ms) <= window_ms ? 1 : 0;
+/* --- Motion helpers (docs/oled-poc/MOTION_SPEC.md) ---------------------- */
+
+/* 4x4 Bayer ordered-dither matrix: simulates opacity levels 0..16 on 1-bit. */
+static const uint8_t BAYER4[16] = {
+     0,  8,  2, 10,
+    12,  4, 14,  6,
+     3, 11,  1,  9,
+    15,  7, 13,  5
+};
+
+/* Ordered-dither test: pixel (x,y) lights when its Bayer threshold < level. */
+static inline bool bayer_on(int x, int y, int level) {
+    if (level <= 0) return false;
+    if (level >= 16) return true;
+    return BAYER4[((y & 3) << 2) + (x & 3)] < (uint8_t)level;
 }
 
-/* Orbit period in ms from wpm: faster typing, faster orbits. */
+/* Ease-out (decelerate into rest): t in [0,256] -> [0,256]. */
+static inline int ease_out(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    return (kso_sin32((uint32_t)((t * 8) / 256)) * 256) / 127;
+}
+
+/* Ease-in-out (symmetric): t in [0,256] -> [0,256]. */
+static inline int ease_in_out(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    return 128 - (kso_sin32((uint32_t)((t * 16) / 256 + 8u)) * 128) / 127;
+}
+
+/* Orbit period in ms from wpm: faster typing, faster orbits.
+ * Rounded to 100ms so the beat stays on the frame quantum. */
 static int orbit_period(int wpm) {
     int p = 2200 - wpm * 14;
     if (p < 700) p = 700;
-    return p;
+    return (p / 100) * 100;
 }
 
 static void draw_u32(kso_canvas_t *c, int x, int y, uint32_t v) {
@@ -41,11 +79,11 @@ static void draw_u32(kso_canvas_t *c, int x, int y, uint32_t v) {
     kso_draw_text(c, x, y, buf + i, true);
 }
 
-/* Bee: 3x2 body blob plus a 2-frame buzzing wing. */
+/* Bee: 3x2 body blob plus a 2-frame buzzing wing (100ms frame quantum). */
 static void bee(kso_canvas_t *c, int x, int y, uint32_t now_ms) {
     kso_fill_rect(c, x - 1, y - 1, 3, 2, true);
     kso_px(c, x, y + 1, true);
-    if (((now_ms / 70u) & 1u) == 0u) kso_px(c, x, y - 2, true);
+    if (((now_ms / 100u) & 1u) == 0u) kso_px(c, x, y - 2, true);
     else kso_px(c, x + 1, y - 2, true);
 }
 
@@ -76,7 +114,10 @@ static void render_left(kso_canvas_t *c, const kso_state_t *s) {
         uint32_t n = (uint32_t)i * 2654435761u + 555u;
         int rx = 12 + (int)((n >> 8) % 15u);    /* 12..26 */
         int ry = 5 + (int)((n >> 16) % 6u);     /* 5..10 */
-        uint32_t ang = (s->now_ms / step + (uint32_t)i * 11u) & 31u;
+        /* organic surge: each bee's angular position breathes on its own slow
+         * 2000ms sine, so the swarm surges and drifts instead of locking */
+        int surge = kso_sin32(s->now_ms / 2000u + (uint32_t)i * 5u) / 16;
+        uint32_t ang = (s->now_ms / step + (uint32_t)i * 11u + (uint32_t)surge) & 31u;
         int bx = 32 + (kso_sin32(ang) * rx) / 127;
         int by = 64 + (kso_sin32(ang + 8u) * ry) / 127;
         bee(c, bx, by, s->now_ms);
@@ -86,8 +127,9 @@ static void render_left(kso_canvas_t *c, const kso_state_t *s) {
     draw_u32(c, 10, 120, s->wpm);
 }
 
-/* Hex cell, pointy-top, circumradius r; filled = full of honey. */
-static void hex_cell(kso_canvas_t *c, int cx, int cy, int r, int filled) {
+/* Hex cell, pointy-top, circumradius r; filled = full of honey.
+ * Filled cells are plotted pixel-by-pixel so the Bayer matrix can fade them. */
+static void hex_cell(kso_canvas_t *c, int cx, int cy, int r, int filled, int level) {
     if (r < 2) return;
     int w = r * 3 / 4;
     if (w < 1) w = 1;
@@ -95,7 +137,9 @@ static void hex_cell(kso_canvas_t *c, int cx, int cy, int r, int filled) {
         for (int dy = -r; dy <= r; dy++) {
             int ay = dy < 0 ? -dy : dy;
             int hw = (ay > r / 2) ? (2 * w * (r - ay)) / r : w;
-            kso_hline(c, cx - hw, cy + dy, 2 * hw + 1, true);
+            for (int dx = -hw; dx <= hw; dx++) {
+                if (bayer_on(cx + dx, cy + dy, level)) kso_px(c, cx + dx, cy + dy, true);
+            }
         }
     } else {
         kso_line(c, cx, cy - r, cx + w, cy - r / 2, true);
@@ -111,25 +155,49 @@ static void render_right(kso_canvas_t *c, const kso_state_t *s) {
     kso_draw_text_centered(c, 32, 2, "HONEY", true);
     uint32_t total = s->left_presses + s->right_presses;
     int n = total > 12u ? 12 : (int)total;
-    /* 4x3 honeycomb, cells fill one-by-one with total presses */
+    uint32_t since = 0xFFFFFFFFu;
+    if (s->last_press_ms != 0u && s->now_ms >= s->last_press_ms) {
+        since = s->now_ms - s->last_press_ms;
+    }
+    /* 4x3 honeycomb, cells fill one-by-one with total presses; the newest
+     * cell Bayer-fades in over 200ms after the press that filled it */
     for (int row = 0; row < 3; row++) {
         for (int col = 0; col < 4; col++) {
             int idx = row * 4 + col;
             int cx = 9 + col * 12 + ((row & 1) ? 6 : 0);
             int cy = 34 + row * 10;
             int filled = idx < n;
-            hex_cell(c, cx, cy, 7, filled);
-            /* shimmer on filled cells */
-            if (filled && ((s->now_ms / 260u + (uint32_t)idx) % 6u) == 0u) {
+            int level = 16;
+            if (filled && idx == n - 1 && since < 200u) {
+                level = ease_out((int)(since * 256u / 200u)) * 16 / 256;
+            }
+            hex_cell(c, cx, cy, 7, filled, level);
+            /* shimmer on filled cells, staggered per cell index so the
+             * sparkle ripples across the comb (follow-through after fills) */
+            if (filled && ((s->now_ms / 300u + (uint32_t)idx) % 6u) == 0u) {
                 kso_px(c, cx, cy - 8, true);
             }
         }
     }
-    /* waggle dance: figure-8 above the comb for 2 s after a press */
-    if (recent_of(s, 2000u)) {
-        uint32_t tt = s->now_ms / 70u;
-        int wx = 32 + (kso_sin32(tt) * 9) / 127;
-        int wy = 16 + (kso_sin32(tt * 2u) * 4) / 127;
+    /* HERO after a press: waggle dance, 2000ms phrase — 100ms anticipation
+     * crouch, 1500ms figure-8 with ease_in_out on the loop phase, then a
+     * 400ms ease_out follow-through settle from the last pose back to rest */
+    if (since < 2000u) {
+        int wx = 32, wy = 16;
+        if (since < 100u) {
+            wy = 18;                                 /* anticipation crouch */
+        } else if (since < 1600u) {
+            int p = (int)((since - 100u) * 256u / 1500u);
+            int e = ease_in_out(p);
+            uint32_t tt = (uint32_t)(e / 8);         /* eased loop phase 0..32 */
+            wx = 32 + (kso_sin32(tt) * 9) / 127;
+            wy = 16 + (kso_sin32(tt * 2u) * 4) / 127;
+        } else {
+            int p = (int)((since - 1600u) * 256u / 400u);
+            int e = ease_out(p);
+            wx = 31 + e / 256;                       /* settle (31,15) -> (32,16) */
+            wy = 15 + e / 256;
+        }
         bee(c, wx, wy, s->now_ms);
     }
     kso_hline(c, 0, 116, 64, true);

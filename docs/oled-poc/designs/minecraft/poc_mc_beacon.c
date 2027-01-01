@@ -10,7 +10,9 @@
  * cycles the effect, the effect glyph pops up with ease-out-back, and rising
  * motes ease out (fast launch off the pyramid, gentle hang near the sky)
  * instead of a linear rise. Sweep rotation, orbit and twinkle stay linear /
- * ambient on purpose (restraint: one hero per frame).
+ * ambient on purpose (restraint: one hero per frame). The starfield twinkle
+ * is a Bayer-dithered density fade (kmo_dither_px) rather than a binary
+ * blink, so stars soften in and out instead of popping.
  */
 #include "oled_canvas.h"
 #include "kso_motion.h"
@@ -48,7 +50,11 @@ static void bc_stars(kso_canvas_t *c, uint32_t now) {
         uint32_t h = bc_hash(i);
         int x = (int)(h & 63u);
         int y = (int)((h >> 6) % 88u);
-        if (((h >> 12) ^ (now / 500u)) & 3u) kso_px(c, x, y, true);
+        /* Bayer-dithered twinkle: per-star density ramp 16->0->16 (100 ms
+           steps) instead of a hard on/off blink. */
+        uint32_t tw = (now / 100u + (h >> 12) + i * 3u) % 32u;
+        int lvl = tw < 16u ? 16 - (int)tw : (int)tw - 16;
+        kmo_dither_px(c, x, y, lvl);
     }
 }
 

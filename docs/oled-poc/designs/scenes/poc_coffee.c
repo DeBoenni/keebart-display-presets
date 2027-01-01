@@ -15,8 +15,59 @@
  * Inspired by TurtleAnimations legacy/arc_weave.py (rising woven arcs,
  * re-imagined here as steam wisps) and physics/forces.py (gravity-driven
  * falling sand in the hourglass).
+ *
+ * Motion: easing family is decelerate-first (ease_out) for the steam rise
+ * and the sand-pile growth, accelerate (ease_in) for the gravity-driven
+ * grain fall, symmetric (ease_in_out) for the steam sway envelope.
+ * HERO left  = the two steam wisps: each rises over a 1200 ms cycle with
+ *              ease-out segment spacing, sways on a sine arc whose amplitude
+ *              breathes through ease_in_out, and dissolves through a 4x4
+ *              Bayer fade toward the top; the second wisp is staggered one
+ *              frame (100 ms) behind the first.
+ * HERO right = the hourglass grain on a 1500 ms cycle: 100 ms anticipation
+ *              coil at the top, 700 ms ease-in fall with a dithered motion
+ *              trail, then the pile grows through a Bayer density ramp one
+ *              frame (100 ms) after landing (follow-through), 200 ms hold.
+ * SUPPORT    = cup/saucer anchor, verdict marquee (status marquee, linear by
+ *              design), IDLE/WPM readouts. TEXTURE = the steam sway drift.
+ * All beats are multiples of 100 ms; one wow moment (the grain drop) per
+ * cycle, everything else holds still.
  */
 #include "oled_canvas.h"
+
+/* --- Motion toolkit (docs/oled-poc/MOTION_SPEC.md) --------------------- */
+/* 4x4 Bayer threshold matrix: pixel (x,y) is lit at opacity `level` (0..16)
+   when BAYER4[(y&3)*4 + (x&3)] < level. Simulated opacity on 1-bit. */
+static const uint8_t BAYER4[16] = {
+     0,  8,  2, 10,
+    12,  4, 14,  6,
+     3, 11,  1,  9,
+    15,  7, 13,  5
+};
+
+/* Easing on the 32-step sine table; t in [0,256] maps to [0,256]. */
+static int ease_out(int t) {          /* decelerate into rest: enters, landings */
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    return (kso_sin32((uint32_t)(t / 32)) * 256) / 127;
+}
+
+static int ease_in(int t) {           /* accelerate away: exits, gravity */
+    return 256 - ease_out(256 - t);
+}
+
+static int ease_in_out(int t) {       /* symmetric slow ends: repositions */
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    return 128 - (kso_sin32((uint32_t)(t / 16) + 8u) * 128) / 127;
+}
+
+/* Ordered-dither gate: is pixel (x,y) lit at opacity level 0..16? */
+static bool dither_px(int x, int y, int level) {
+    if (level <= 0) return false;
+    if (level >= 16) return true;
+    return BAYER4[((y & 3) << 2) + (x & 3)] < (uint8_t)level;
+}
 
 static void draw_u32(kso_canvas_t *c, int x, int y, uint32_t v) {
     char buf[11];
@@ -44,13 +95,24 @@ static void ring(kso_canvas_t *c, int cx, int cy, int r, bool on) {
     }
 }
 
-/* One rising steam wisp: a vertical sine curve above x=sx. */
+/* One steam wisp (HERO, left): rises over a 1200 ms cycle. Segments appear
+   with ease-out spacing (fast off the cup, slow near the top), sway on a
+   sine arc whose amplitude breathes 0..3..0 px through ease_in_out, and
+   dissolve through a 4x4 Bayer fade in the upper segments. */
 static void steam(kso_canvas_t *c, uint32_t t, int sx, uint32_t seed) {
+    uint32_t cyc = t % 1200u;
+    int rise = ease_out((int)(cyc * 256u / 1200u));          /* 0..256 */
+    int tri = (int)(cyc < 600u ? cyc * 256u / 600u
+                               : (1200u - cyc) * 256u / 600u);
+    int env = ease_in_out(tri);                              /* 0..256..0 */
+    int amp = (env * 3) / 256;                               /* 0..3 px */
     for (int k = 0; k < 12; k++) {
-        int x = sx + kso_sin32(t / 160u + (uint32_t)k * 3u + seed) * 3 / 127;
+        if (rise < k * 256 / 12) continue;                   /* not risen yet */
+        int density = 16 - (k * 16) / 12;                    /* thins with height */
+        int x = sx + (kso_sin32(t / 200u + (uint32_t)k * 3u + seed) * amp) / 127;
         int y = 70 - k;
-        kso_px(c, x, y, true);
-        if ((k & 3) == 0) kso_px(c, x + 1, y, true);
+        if (dither_px(x, y, density)) kso_px(c, x, y, true);
+        if ((k & 3) == 0 && dither_px(x + 1, y, density - 4)) kso_px(c, x + 1, y, true);
     }
 }
 
@@ -65,9 +127,9 @@ static void render_left(kso_canvas_t *c, const kso_state_t *s) {
     kso_hline(c, 20, 78, 24, true);
     /* handle */
     ring(c, 48, 86, 5, true);
-    /* steam */
+    /* steam: second wisp staggered one frame (100 ms) behind the first */
     steam(c, t, 27, 0u);
-    steam(c, t, 37, 11u);
+    steam(c, t + 100u, 37, 11u);
 
     kso_draw_text_centered(c, 32, 112, "COFFEE", true);
 }
@@ -79,7 +141,7 @@ static void render_right(kso_canvas_t *c, const kso_state_t *s) {
     bool brk = since >= 5000u;
     const char *msg = brk ? "TAKE A BREAK" : "BACK TO IT";
 
-    /* verdict in a narrow window so it always scrolls */
+    /* verdict in a narrow window so it always scrolls (status marquee) */
     kso_draw_marquee_centered(c, 12, 40, 8, msg, t, true);
 
     kso_draw_text(c, 4, 24, "IDLE", true);
@@ -88,7 +150,13 @@ static void render_right(kso_canvas_t *c, const kso_state_t *s) {
     kso_draw_text(c, 4, 36, "WPM", true);
     draw_u32(c, 40, 36, s->wpm);
 
-    /* hourglass: frame is static, one grain falls and the pile grows */
+    /* hourglass: frame is static; the grain is the hero on a 1500 ms cycle.
+       0-100 ms    anticipation: the grain coils 1 px up at the top
+       100-800 ms  ease-in fall (gravity accelerates) + dithered trail
+       800-900 ms  impact hold at the neck
+       900-1400 ms pile grows through a Bayer density ramp (ease_out),
+                   starting one frame after landing (follow-through)
+       1400-1500 ms hold: the eye rests before the next grain */
     int cx = 32, top = 84, mid = 101, bot = 118, half = 10;
     kso_hline(c, cx - half, top, 2 * half + 1, true);
     kso_hline(c, cx - half, bot, 2 * half + 1, true);
@@ -96,13 +164,32 @@ static void render_right(kso_canvas_t *c, const kso_state_t *s) {
     kso_line(c, cx + half, top, cx, mid, true);
     kso_line(c, cx, mid, cx - half, bot, true);
     kso_line(c, cx, mid, cx + half, bot, true);
-    uint32_t cyc = t / 70u;                          /* sand cycle tick */
-    int fall = (int)(cyc % 14u);                     /* 0..13 */
-    kso_px(c, cx, top + 2 + fall, true);             /* falling grain */
-    int pile = (int)(cyc % 12u);                     /* bottom pile 0..11 */
-    for (int j = 0; j < pile; j++) {
-        int w = j / 2;
-        kso_hline(c, cx - w, bot - 1 - j, 2 * w + 1, true);
+
+    uint32_t cyc = t % 1500u;
+    int gy = top + 2;
+    if (cyc < 100u) {
+        gy = top + 1;                                       /* anticipation */
+    } else if (cyc < 800u) {
+        int p = ease_in((int)((cyc - 100u) * 256u / 700u));
+        gy = top + 2 + (p * (mid - top - 2)) / 256;         /* gravity fall */
+        if (dither_px(cx, gy - 2, 6)) kso_px(c, cx, gy - 2, true);  /* trail */
+        if (dither_px(cx, gy - 4, 3)) kso_px(c, cx, gy - 4, true);
+    } else {
+        gy = mid;                                           /* landed */
+    }
+    kso_px(c, cx, gy, true);
+
+    if (cyc >= 900u) {
+        int p = ease_out((int)((cyc - 900u) * 256u / 500u));
+        int pile = (p * 11) / 256;                          /* 0..11 rows */
+        int density = (p * 16) / 256;
+        for (int j = 0; j < pile; j++) {
+            int w = j / 2;
+            for (int i = -w; i <= w; i++) {
+                if (dither_px(cx + i, bot - 1 - j, density))
+                    kso_px(c, cx + i, bot - 1 - j, true);
+            }
+        }
     }
 }
 

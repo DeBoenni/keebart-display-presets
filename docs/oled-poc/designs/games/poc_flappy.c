@@ -14,8 +14,41 @@
  *
  * Inspired by physics/particles.py (projectile velocity/gravity feel) from
  * the TurtleAnimations reference repo, re-expressed as pure functions of now_ms.
+ *
+ * Motion: hero = bird bobbing on a kso_sin32 arc; the wing trails the bob
+ *   velocity (follow-through) instead of a binary flap. Support = FLAP hint
+ *   arrows: one eased hop per 1000 ms — 100 ms anticipation dip, 400 ms
+ *   ease-out rise, 100 ms hold, 400 ms ease-in fall — staggered 100 ms
+ *   apart. Texture = pipes + ground. Collision adds a Bayer-dithered impact
+ *   burst (the one wow moment). All durations multiples of 100 ms.
  */
 #include "oled_canvas.h"
+
+/* --- Motion kit (docs/oled-poc/MOTION_SPEC.md): easing + Bayer dither --- */
+static const uint8_t BAYER4[16] = {
+     0,  8,  2, 10,
+    12,  4, 14,  6,
+     3, 11,  1,  9,
+    15,  7, 13,  5
+};
+
+/* t in [0,256] -> [0,256]; decelerate into rest (enters, hops up). */
+static int ease_out(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    return (kso_sin32((uint32_t)((t * 8) / 256)) * 256) / 127;
+}
+
+/* t in [0,256] -> [0,256]; accelerate away (exits, hops down). */
+static int ease_in(int t) {
+    return 256 - ease_out(256 - t);
+}
+
+/* Ordered-dither pixel: lit when the Bayer threshold is below `level` (0..16). */
+static void dither_px(kso_canvas_t *c, int x, int y, int level) {
+    if (level <= 0) return;
+    if (level >= 16 || BAYER4[(y & 3) * 4 + (x & 3)] < level) kso_px(c, x, y, true);
+}
 
 #define PIPE_SPACING 20
 #define PIPE_W 8
@@ -71,7 +104,8 @@ static int pipe_gap(int k) {
 }
 
 static int bird_y(uint32_t now) {
-    return 64 + kso_sin32(now / 28u) * 36 / 127;
+    /* bob phase quantized: 4 sine steps per 100 ms (800 ms period) */
+    return 64 + kso_sin32((now / 100u) * 4u) * 36 / 127;
 }
 
 /* Score + collision flag, shared by both halves so they agree. */
@@ -118,17 +152,31 @@ static void render_left(kso_canvas_t *c, const kso_state_t *s) {
         kso_rect(c, BIRD_X - 3, by - 3, 7, 7, true);
         kso_line(c, BIRD_X - 3, by - 3, BIRD_X + 3, by + 3, true);
         kso_line(c, BIRD_X + 3, by - 3, BIRD_X - 3, by + 3, true);
+        /* impact burst: Bayer-dithered ring pulsing on the 100 ms grid */
+        int lvl = 8 + kso_sin32(now / 100u) * 8 / 127;
+        dither_px(c, BIRD_X - 5, by, lvl);
+        dither_px(c, BIRD_X + 5, by, lvl);
+        dither_px(c, BIRD_X, by - 5, lvl);
+        dither_px(c, BIRD_X, by + 5, lvl);
     } else {
         kso_fill_circle(c, BIRD_X, by, 3, true);
         kso_px(c, BIRD_X + 2, by - 1, false);
-        if ((now / 150u) & 1u) {
-            kso_px(c, BIRD_X - 3, by + 1, true);
-            kso_px(c, BIRD_X - 2, by + 2, true);
-        } else {
-            kso_px(c, BIRD_X - 3, by - 1, true);
-            kso_px(c, BIRD_X - 2, by - 2, true);
-        }
+        /* wing trails the bob velocity (follow-through), no binary flap */
+        int vy = kso_sin32((now / 100u) * 4u + 8u);   /* cos of bob phase */
+        int wy = by + 1 - vy * 2 / 127;
+        kso_px(c, BIRD_X - 3, wy, true);
+        kso_px(c, BIRD_X - 2, wy + 1, true);
     }
+}
+
+/* One eased hop per 1000 ms: 100 ms anticipation dip, 400 ms ease-out
+   rise, 100 ms hold, 400 ms ease-in fall. `delay` staggers the arrows. */
+static int flap_arrow_y(uint32_t now, uint32_t delay) {
+    uint32_t t = (now + 1000u - delay) % 1000u;
+    if (t < 100u) return 93;                                            /* dip */
+    if (t < 500u) return 93 - 10 * ease_out((int)((t - 100u) * 256u / 400u)) / 256;
+    if (t < 600u) return 83;                                            /* hold */
+    return 83 + 10 * ease_in((int)((t - 600u) * 256u / 400u)) / 256;
 }
 
 static void render_right(kso_canvas_t *c, const kso_state_t *s) {
@@ -147,9 +195,10 @@ static void render_right(kso_canvas_t *c, const kso_state_t *s) {
 
     kso_hline(c, 4, 66, 56, true);
     kso_draw_text(c, 2, 74, "FLAP", true);
-    int ay = 92 + kso_sin32(now / 20u) * 10 / 127;
-    kso_draw_char(c, 30, ay, '^', true);
-    kso_draw_char(c, 30, ay + 8, '^', true);
+    int ay1 = flap_arrow_y(now, 0u);
+    int ay2 = flap_arrow_y(now, 100u);   /* staggered 100 ms */
+    kso_draw_char(c, 30, ay1, '^', true);
+    kso_draw_char(c, 30, ay2 + 8, '^', true);
 
     kso_hline(c, 4, 112, 56, true);
     kso_draw_text(c, 2, 118, "WPM", true);

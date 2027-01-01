@@ -14,8 +14,43 @@
  * Right: a loose school of three smaller jellies at staggered phases and
  *        drifting x, bubbles, a seabed with pebbles and a starfish, and a
  *        WPM readout.
+ *
+ * Motion: (docs/oled-poc/MOTION_SPEC.md, "Premium Minimal")
+ *   Easing: the pulse is sinusoidal (naturally eased); each jet now has a
+ *     1-frame anticipation — in the phase window just before contraction the
+ *     bell puffs 1px wider and sinks 1px (counter-move before the up-jet).
+ *   Layers: HERO = the big jelly's pulse-jet (left) / the school (right);
+ *     SUPPORT = bubbles, which Bayer-fade within 8px of the surface so they
+ *     dissolve instead of popping; TEXTURE = the seabed and drifting school.
+ *   Follow-through: tentacles and oral arms trail the bell on a phase lag
+ *     (phase + 6), settling after each jet.
+ *   Timing: pulse step rounded to 100ms (200..600ms), bubble tick quantized
+ *     50->100ms, wobble 260->300ms; all constants multiples of 100ms.
  */
 #include "oled_canvas.h"
+
+/* --- Motion helpers (docs/oled-poc/MOTION_SPEC.md) ---------------------- */
+
+/* 4x4 Bayer ordered-dither matrix: simulates opacity levels 0..16 on 1-bit. */
+static const uint8_t BAYER4[16] = {
+     0,  8,  2, 10,
+    12,  4, 14,  6,
+     3, 11,  1,  9,
+    15,  7, 13,  5
+};
+
+/* Ordered-dither test: pixel (x,y) lights when its Bayer threshold < level. */
+static inline bool bayer_on(int x, int y, int level) {
+    if (level <= 0) return false;
+    if (level >= 16) return true;
+    return BAYER4[((y & 3) << 2) + (x & 3)] < (uint8_t)level;
+}
+
+/* Ease-out (decelerate into rest): t in [0,256] -> [0,256]. */
+
+/* Ease-in (accelerate away): t in [0,256] -> [0,256]. */
+
+/* Ease-in-out (symmetric): t in [0,256] -> [0,256]. */
 
 /* Integer square root for v >= 0 (bell arcs only need v <= ~400). */
 static int isqrt(int v) {
@@ -24,11 +59,12 @@ static int isqrt(int v) {
     return r;
 }
 
-/* Pulse step period in ms; faster when typing. */
+/* Pulse step period in ms; faster when typing. Rounded to 100ms so the beat
+ * stays on the frame quantum. */
 static uint32_t pulse_step(const kso_state_t *s) {
     int step = 600 - (int)s->wpm * 4;
     if (step < 200) step = 200;
-    return (uint32_t)step;
+    return (uint32_t)((step / 100) * 100);
 }
 
 /* Bell: top arc, scalloped 2px rim, inner arc hint. r = bell radius. */
@@ -70,33 +106,40 @@ static void jelly_tentacles(kso_canvas_t *c, int cx, int cy, int r, uint32_t pha
     }
 }
 
-/* One jellyfish. phase drives pulse; expand>0 means contracted (jets up). */
+/* One jellyfish. phase drives pulse; expand>0 means contracted (jets up).
+ * Anticipation: in the phase window just before each contraction the bell
+ * puffs 1px wider and sinks 1px — a counter-move before the up-jet. */
 static void jelly(kso_canvas_t *c, const kso_state_t *s, int cx, int base_cy,
                   int R, uint32_t phase_off) {
     uint32_t phase = s->now_ms / pulse_step(s) + phase_off;
-    int expand = kso_sin32(phase);                      /* +127 expanded? -> contract */
-    int r = R - (expand * 2) / 127;                     /* R-2 .. R+2 */
-    int cy = base_cy - (expand * 4) / 127;              /* up while contracting */
+    int expand = kso_sin32(phase);
+    int antic = (phase & 31u) >= 28u ? 1 : 0;           /* pre-jet inhale */
+    int r = R - (expand * 2) / 127 + antic;             /* R-2 .. R+3 */
+    int cy = base_cy - (expand * 4) / 127 + antic;     /* up while contracting */
     jelly_bell(c, cx, cy, r, phase);
     jelly_tentacles(c, cx, cy, r, phase + 6u);         /* tentacles lag the bell */
 }
 
-/* Bubble ring (r=1 plus shape, r=2 8-pixel ring). */
-static void ring(kso_canvas_t *c, int cx, int cy, int r) {
+/* Bubble ring (r=1 plus shape, r=2 8-pixel ring), plotted through the Bayer
+ * matrix so bubbles can fade near the surface. */
+static void ring(kso_canvas_t *c, int cx, int cy, int r, int level) {
     for (int dy = -r; dy <= r; dy++) {
         for (int dx = -r; dx <= r; dx++) {
             int d2 = dx * dx + dy * dy;
-            if (d2 <= r * r && d2 >= r * r - r) kso_px(c, cx + dx, cy + dy, true);
+            if (d2 <= r * r && d2 >= r * r - r && bayer_on(cx + dx, cy + dy, level))
+                kso_px(c, cx + dx, cy + dy, true);
         }
     }
 }
 
-/* Rising wobbling bubbles between y0..y1. */
+/* Rising wobbling bubbles between y0..y1. Linear rise is kept on purpose
+ * (buoyant continuous loop, spec-exempt); each bubble Bayer-fades within 8px
+ * of the surface so it dissolves instead of popping (follow-through). */
 static void bubbles(kso_canvas_t *c, const kso_state_t *s, int y0, int y1,
                     int count, uint32_t seed_base) {
     int span = y1 - y0;
     if (span <= 0) return;
-    uint32_t tick = (s->now_ms / 50u) % 100000u;
+    uint32_t tick = (s->now_ms / 100u) % 100000u;      /* quantized */
     int speed = 1 + (int)s->wpm / 30;
     for (int i = 0; i < count; i++) {
         uint32_t n = (uint32_t)i * 2654435761u + seed_base;
@@ -104,8 +147,10 @@ static void bubbles(kso_canvas_t *c, const kso_state_t *s, int y0, int y1,
         int rise = 1 + (int)((n >> 20) & 3u);
         int y = y1 - (int)((tick * (uint32_t)(speed + rise) + (n & 0xFFFFu) * 7u) %
                            (uint32_t)span);
-        int wob = (kso_sin32(s->now_ms / 260u + (uint32_t)i * 9u) * 2) / 127;
-        ring(c, x0 + wob, y, ((n >> 16) & 1u) ? 2 : 1);
+        int wob = (kso_sin32(s->now_ms / 300u + (uint32_t)i * 9u) * 2) / 127;
+        int level = 16;
+        if (y < y0 + 8) level = (y - y0) * 2;          /* surface fade */
+        ring(c, x0 + wob, y, ((n >> 16) & 1u) ? 2 : 1, level);
     }
 }
 

@@ -10,8 +10,68 @@
  *        by typing energy, rotating every 3 s; key counter + energy pips.
  * Right: small kaomoji in a frame, mood label with blinking cursor, layer
  *        name; a layer change forces the surprised face (O_O) for 2 s.
+ *
+ * Motion: ease-out family per MOTION_SPEC.md; all periods are multiples of
+ *   100 ms.
+ *   HERO    — the face transitions: every 3000 ms rotation beat the rows
+ *             crossfade through Bayer dither over 200 ms (ease-out), row 1
+ *             staggered 100 ms after row 0 (follow-through), with a 100 ms
+ *             eased anticipation crouch (rows dip 2 px) before the beat.
+ *             On the right, a layer change crossfades the surprised face in
+ *             over 200 ms and back out over the last 200 ms of its 2 s.
+ *   SUPPORT — the rows bounce on a quantized 200 ms sine (naturally eased,
+ *             never linear); the mood cursor blinks on a 200 ms beat.
+ *   TEXTURE — the newest energy pip shimmers through Bayer dither on a
+ *             200 ms sine instead of snapping on.
  */
 #include "oled_canvas.h"
+
+/* --- Motion kit (MOTION_SPEC.md): easing + Bayer dither --- */
+static const uint8_t BAYER4[16] = {
+     0,  8,  2, 10,
+    12,  4, 14,  6,
+     3, 11,  1,  9,
+    15,  7, 13,  5
+};
+
+/* Ordered-dither test: pixel (x,y) lights when its Bayer threshold < level. */
+static bool bayer_on(int x, int y, int level) {
+    if (level <= 0) return false;
+    if (level >= 16) return true;
+    return BAYER4[(y & 3) * 4 + (x & 3)] < (uint8_t)level;
+}
+
+/* t in [0,256] -> eased [0,256]; fast start, gentle settle */
+static int ease_out(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    int phase = (t * 8) / 256;              /* first quarter sine, phase 0..8 */
+    return (kso_sin32((uint32_t)phase) * 256) / 127;
+}
+
+/* t in [0,256] -> eased [0,256]; symmetric S-curve */
+static int ease_in_out(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    int phase = (t * 16) / 256;             /* half period, phase 0..15 */
+    return 128 - (kso_sin32((uint32_t)phase + 8u) * 128) / 127;
+}
+
+/* 1-bit "opacity": level 0..16 via ordered 4x4 Bayer dither */
+static void px_dither(kso_canvas_t *c, int x, int y, int level) {
+    if (level <= 0) return;
+    if (level >= 16) { kso_px(c, x, y, true); return; }
+    kso_px(c, x, y, bayer_on(x, y, level));
+}
+
+/* Crossfade level (0..16) for a 200 ms eased transition that started
+ * `local` ms ago; 16 once the transition has completed. */
+static int xfade_level(uint32_t local) {
+    if (local >= 200u) return 16;
+    return ease_out((int)(local * 256u / 200u)) * 16 / 256;
+}
+
+#define KM_ROT 3000u   /* board rotation beat */
 
 static const char *MOODS[4] = { "CHILL", "HAPPY", "HYPE", "PANIC" };
 static const char *FACES[4][3] = {
@@ -39,8 +99,8 @@ static int tier_of(int e) {
     return 3;
 }
 
-/* 5x7 font drawn at 2x scale: 10x14 cell, 12 px pitch. */
-static void draw_text2x(kso_canvas_t *c, int x, int y, const char *text) {
+/* 2x text plotted through the Bayer matrix so faces can crossfade. */
+static void draw_text2x_dither(kso_canvas_t *c, int x, int y, const char *text, int level) {
     for (const char *p = text; *p; p++, x += 12) {
         unsigned char u = (unsigned char)*p;
         if (u < 32u || u > 126u) u = '?';
@@ -48,11 +108,39 @@ static void draw_text2x(kso_canvas_t *c, int x, int y, const char *text) {
         for (int col = 0; col < 5; col++) {
             for (int row = 0; row < 7; row++) {
                 if (g[col] & (uint8_t)(1u << row)) {
-                    kso_fill_rect(c, x + col * 2, y + row * 2, 2, 2, true);
+                    for (int dy = 0; dy < 2; dy++) {
+                        for (int dx = 0; dx < 2; dx++) {
+                            if (bayer_on(x + col * 2 + dx, y + row * 2 + dy, level)) {
+                                kso_px(c, x + col * 2 + dx, y + row * 2 + dy, true);
+                            }
+                        }
+                    }
                 }
             }
         }
     }
+}
+
+/* 1x text plotted through the Bayer matrix (right-half crossfades). */
+static void draw_text_dither(kso_canvas_t *c, int x, int y, const char *text, int level) {
+    for (; *text; text++, x += 6) {
+        unsigned char u = (unsigned char)*text;
+        if (u < 32u || u > 126u) u = '?';
+        const uint8_t *cols = KSO_FONT_5X7[u - 32u];
+        for (int col = 0; col < 5; col++) {
+            uint8_t bits = cols[col];
+            for (int row = 0; row < 7; row++) {
+                if ((bits & (uint8_t)(1u << row)) && bayer_on(x + col, y + row, level)) {
+                    kso_px(c, x + col, y + row, true);
+                }
+            }
+        }
+    }
+}
+
+static void draw_text_dither_centered(kso_canvas_t *c, int cx, int y, const char *text, int level) {
+    int w = kso_text_width(text);
+    draw_text_dither(c, cx - w / 2, y, text, level);
 }
 
 static int text2x_width(const char *t) {
@@ -76,26 +164,61 @@ static void draw_u32(kso_canvas_t *c, int x, int y, uint32_t v) {
 static void render_left(kso_canvas_t *c, const kso_state_t *s) {
     int e = energy_of(s);
     int tier = tier_of(e);
-    uint32_t idx = (s->now_ms / 3000u) % 3u;
-    const char *r0 = FACES[tier][idx];
-    const char *r1 = FACES[tier][(idx + 1u) % 3u];
+    uint32_t rot = s->now_ms % KM_ROT;
+    uint32_t idx = (s->now_ms / KM_ROT) % 3u;
 
     kso_draw_text_centered(c, 32, 2, MOODS[tier], true);
     kso_hline(c, 4, 12, 56, true);
     kso_rect(c, 2, 28, 60, 54, true);
 
-    /* two big rows, bouncing out of phase */
-    int b0 = (kso_sin32(s->now_ms / 140u) * 3) / 127;
-    int b1 = (kso_sin32(s->now_ms / 140u + 16u) * 3) / 127;
-    draw_text2x(c, 32 - text2x_width(r0) / 2, 34 + b0, r0);
-    draw_text2x(c, 32 - text2x_width(r1) / 2, 62 + b1, r1);
+    /* bounce: quantized 200 ms sine (naturally eased), rows out of phase */
+    int b0 = (kso_sin32(s->now_ms / 200u) * 3) / 127;
+    int b1 = (kso_sin32(s->now_ms / 200u + 16u) * 3) / 127;
+    /* anticipation: eased 2 px crouch during the 100 ms before the beat */
+    if (rot >= KM_ROT - 100u) {
+        int t = ease_in_out((int)((rot - (KM_ROT - 100u)) * 256u / 100u));
+        b0 -= (2 * t) / 256;
+        b1 -= (2 * t) / 256;
+    }
+
+    /* two big rows; each crossfades to the next face over 200 ms through
+     * Bayer dither, row 1 staggered 100 ms after row 0 (follow-through) */
+    for (int row = 0; row < 2; row++) {
+        const char *cur = FACES[tier][(idx + (uint32_t)row) % 3u];
+        const char *prev = FACES[tier][(idx + (uint32_t)row + 2u) % 3u];
+        int y = (row == 0 ? 34 : 62) + (row == 0 ? b0 : b1);
+        int lvl = 16;
+        if (rot < 300u) {
+            uint32_t start = (uint32_t)row * 100u;
+            lvl = rot < start ? 0 : xfade_level(rot - start);
+        }
+        if (lvl < 16) {
+            draw_text2x_dither(c, 32 - text2x_width(prev) / 2, y, prev, 16 - lvl);
+        }
+        if (lvl > 0) {
+            draw_text2x_dither(c, 32 - text2x_width(cur) / 2, y, cur, lvl);
+        }
+    }
 
     kso_hline(c, 4, 96, 56, true);
     kso_draw_text(c, 2, 102, "KEYS", true);
     draw_u32(c, 32, 102, s->left_presses + s->right_presses);
     for (int i = 0; i < 8; i++) {
-        if (i < e) kso_fill_rect(c, 8 + i * 7, 116, 5, 5, true);
-        else kso_rect(c, 8 + i * 7, 116, 5, 5, true);
+        if (i < e) {
+            if (i == e - 1) {
+                /* newest pip shimmers through Bayer dither (TEXTURE) */
+                int level = 12 + kso_sin32(s->now_ms / 200u + (uint32_t)i * 3u) * 4 / 127;
+                for (int yy = 0; yy < 5; yy++) {
+                    for (int xx = 0; xx < 5; xx++) {
+                        px_dither(c, 8 + i * 7 + xx, 116 + yy, level);
+                    }
+                }
+            } else {
+                kso_fill_rect(c, 8 + i * 7, 116, 5, 5, true);
+            }
+        } else {
+            kso_rect(c, 8 + i * 7, 116, 5, 5, true);
+        }
     }
 }
 
@@ -115,11 +238,30 @@ static void render_right(kso_canvas_t *c, const kso_state_t *s) {
     int e = energy_of(s);
     int tier = tier_of(e);
     const char *mood = MOODS[tier];
-    const char *face = surprised ? "O_O" : FACES[tier][(s->now_ms / 3000u) % 3u];
+    uint32_t rot = s->now_ms % KM_ROT;
+    uint32_t idx = (s->now_ms / KM_ROT) % 3u;
+    const char *cur = FACES[tier][idx];
+    const char *prev = FACES[tier][(idx + 2u) % 3u];
 
-    int b = (kso_sin32(s->now_ms / 140u + 8u) * 3) / 127;
+    int b = (kso_sin32(s->now_ms / 200u + 8u) * 3) / 127;
     kso_rect(c, 12, 4 + b, 40, 12, true);
-    kso_draw_text_centered(c, 32, 6 + b, face, true);
+
+    /* face: rotation crossfade (200 ms Bayer), overridden by the surprised
+     * face which crossfades in over 200 ms and out over its last 200 ms */
+    if (surprised) {
+        uint32_t elapsed = 2000u - (uint32_t)(km_surprise_until - s->now_ms);
+        int lvl = 16;
+        if (elapsed < 200u) lvl = xfade_level(elapsed);
+        else if (elapsed > 1800u) lvl = (int)((2000u - elapsed) * 16u / 200u);
+        if (lvl < 16) draw_text_dither_centered(c, 32, 6 + b, cur, 16 - lvl);
+        if (lvl > 0) draw_text_dither_centered(c, 32, 6 + b, "O_O", lvl);
+    } else if (rot < 200u) {
+        int lvl = xfade_level(rot);
+        if (lvl < 16) draw_text_dither_centered(c, 32, 6 + b, prev, 16 - lvl);
+        if (lvl > 0) draw_text_dither_centered(c, 32, 6 + b, cur, lvl);
+    } else {
+        kso_draw_text_centered(c, 32, 6 + b, cur, true);
+    }
 
     kso_draw_text_centered(c, 32, 26, mood, true);
     if (((s->now_ms / 200u) & 1u) == 0u) {

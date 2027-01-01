@@ -12,7 +12,9 @@
  *       100 ms anticipation dip, an eased lunge and a gravity fall-back,
  *       with the splash retimed to the impact (eased ripple, arcing
  *       droplets). Bubbles rise ease-out and each depth step eases
- *       within its 350 ms slot.
+ *       within its 350 ms slot. The light rays, splash, bubbles and beam
+ *       shimmer fade through the 4x4 Bayer matrix (kmo_dither_px /
+ *       kmo_fade_*_level) instead of hard on/off patterns.
  */
 #include "oled_canvas.h"
 #include "kso_motion.h"
@@ -61,11 +63,15 @@ static void oc_render_left(kso_canvas_t *c, const kso_state_t *s) {
         if (kso_sin32((uint32_t)x / 2u + s->now_ms / 130u) > 100) kso_px(c, x, y - 1, true);
     }
 
-    /* Dithered slanted light rays from above the surface. */
+    /* Slanted light rays from above the surface, shimmering by Bayer
+       density (was a fixed dotted pattern). */
     for (int k = 0; k < 4; k++) {
         int bx = 6 + k * 15 + kso_sin32(s->now_ms / 500u + (uint32_t)k * 8u) * 4 / 127;
+        uint32_t tw = (s->now_ms / 100u + (uint32_t)k * 8u) % 32u;
+        int lvl = tw < 16u ? 16 - (int)tw : (int)tw - 16;
+        if (lvl < 4) lvl = 4; /* keep rays faintly visible */
         for (int t = 0; t <= 20; t += 2) {
-            kso_px(c, bx + t * 8 / 20, t + 2, true);
+            kmo_dither_px(c, bx + t * 8 / 20, t + 2, lvl);
         }
     }
 
@@ -88,22 +94,25 @@ static void oc_render_left(kso_canvas_t *c, const kso_state_t *s) {
     oc_fish(c, fx, fy);
 
     /* Splash follows the impact (the fish reaches the surface at dt=400):
-     * ripple expands ease-out, droplets arc up and fall back. */
+     * ripple expands ease-out, droplets arc up and fall back; both fade
+     * through the Bayer matrix over the final 200 ms. */
     if (dt >= 400u && dt < OC_BITE_MS + 200u) {
         uint32_t sdt = dt - 400u;
         int r = kmo_ease_out(sdt, 700u) * 6 / 1000;
         int sx = fx + 6;
-        kso_hline(c, sx - r, 24, 2 * r + 1, true);
-        if (r >= 3) kso_hline(c, sx - r + 2, 25, 2 * r - 3, true);
+        int lvl = sdt > 500u ? kmo_fade_out_level(sdt - 500u, 200u) : 16;
+        kmo_dither_hline(c, sx - r, 24, 2 * r + 1, lvl);
+        if (r >= 3) kmo_dither_hline(c, sx - r + 2, 25, 2 * r - 3, lvl);
         for (int i = 0; i < 6; i++) {
             int d = 3 + kso_sin32(sdt * 16u / 700u) * 5 / 127 + (i & 1);
             int dx = kso_sin32((uint32_t)i * 11u + sdt / 40u) * d / 127;
-            kso_px(c, sx + dx, 23 - d, true);
-            kso_px(c, sx - dx, 23 - d + 1, true);
+            kmo_dither_px(c, sx + dx, 23 - d, lvl);
+            kmo_dither_px(c, sx - dx, 23 - d + 1, lvl);
         }
     }
 
-    /* Rising bubbles. */
+    /* Rising bubbles; each fades in at the depth and dissolves through the
+       Bayer matrix as it reaches the surface. */
     for (int i = 0; i < 7; i++) {
         uint32_t h = oc_hash((uint32_t)i * 3u + 5u);
         uint32_t period = 2400u + (h & 3u) * 500u;
@@ -111,7 +120,14 @@ static void oc_render_left(kso_canvas_t *c, const kso_state_t *s) {
         /* Ease-out rise: bubbles slow as they near the surface. */
         int y = 104 - kmo_ease_out_long(age, period) * 76 / 1000;
         int x = 8 + (int)(h % 48u) + kso_sin32(s->now_ms / 200u + (uint32_t)i * 5u) * 3 / 127;
-        kso_fill_circle(c, x, y, 1, true);
+        int lvl = age < 100u ? kmo_fade_in_level(age, 100u)
+                : age > period - 150u ? kmo_fade_out_level(age - (period - 150u), 150u)
+                : 16;
+        kmo_dither_px(c, x, y, lvl);
+        kmo_dither_px(c, x + 1, y, lvl);
+        kmo_dither_px(c, x - 1, y, lvl);
+        kmo_dither_px(c, x, y + 1, lvl);
+        kmo_dither_px(c, x, y - 1, lvl);
     }
 
     /* Swaying seaweed along the bottom. */
@@ -149,7 +165,10 @@ static void oc_render_right(kso_canvas_t *c, const kso_state_t *s) {
         if (span < 4) span = 4;
         int yy = 3 + (int)((hs >> 8) % (uint32_t)span);
         int xx = 41 + (int)(hs & 5u);
-        if (((hs >> 5) & 3u) != 0u) kso_px(c, xx, yy, true);
+        /* shimmer twinkles by Bayer density (was a binary hash gate) */
+        uint32_t tw = (s->now_ms / 100u + (uint32_t)i * 5u + (hs & 7u)) % 32u;
+        int lvl = tw < 16u ? 16 - (int)tw : (int)tw - 16;
+        kmo_dither_px(c, xx, yy, lvl);
     }
 
     kso_draw_text(c, 30, 122, "OCEAN", true);

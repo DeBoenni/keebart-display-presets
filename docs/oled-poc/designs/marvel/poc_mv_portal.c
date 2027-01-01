@@ -11,6 +11,15 @@
  *        arcs, and a mirrored mini-starfield visible through the opening.
  * Right: the same gate edge-on as a thin ellipse, with deterministic
  *        particles streaming through it and a WPM readout.
+ *
+ * Motion: decelerate (ease-out) family on the gate opening; ease-in decay on
+ *         the press afterglow. Hero = the gate opening on a press (100 ms
+ *         anticipation dip, then a 200 ms ease-out expansion); support =
+ *         counter-rotating rune ring and particle streams; texture =
+ *         starfield twinkle and edge stars. Follow-through: interior stars
+ *         Bayer-fade in staggered 100 ms apart (cap 500 ms) after the gate
+ *         opens, and particle trails thin out via Bayer density. All
+ *         durations are multiples of 100 ms.
  */
 #include "oled_canvas.h"
 
@@ -22,6 +31,36 @@
 #define PORTAL_PRESS_MS    1200u
 #define PORTAL_STAR_COUNT  10u
 #define PORTAL_PARTICLES   14u
+
+/* --- Motion language (docs/oled-poc/MOTION_SPEC.md) ----------------------
+ * Easing on the 32-step sine table, t in [0,256] -> [0,256]; Bayer 4x4
+ * ordered dither simulates opacity on the 1-bit panel.
+ * ------------------------------------------------------------------------ */
+static const uint8_t BAYER4[16] = {
+     0,  8,  2, 10,
+    12,  4, 14,  6,
+     3, 11,  1,  9,
+    15,  7, 13,  5
+};
+
+static int ease_out(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    return (kso_sin32((uint32_t)((t * 8) / 256)) * 256) / 127;
+}
+
+static int ease_in(int t) {
+    return 256 - ease_out(256 - t);
+}
+
+/* Lit when the ordered Bayer threshold is below level (0..16). */
+static void dither_px(kso_canvas_t *c, int x, int y, int level) {
+    if (level <= 0) return;
+    if (level >= 16 ||
+        BAYER4[((unsigned)y & 3u) * 4u + ((unsigned)x & 3u)] < (unsigned)level) {
+        kso_px(c, x, y, true);
+    }
+}
 
 /* Original tiny geometric marks, row-major MSB-first 1bpp. */
 static const uint8_t PORTAL_RUNES[4][5] = {
@@ -50,16 +89,32 @@ static uint32_t portal_press_age(const kso_state_t *s) {
     return s->now_ms - s->last_press_ms;
 }
 
-/* WPM gives a steady opening; a recent press adds a decaying extra boost. */
+/* WPM gives a steady opening; a recent press adds an afterglow that decays
+ * on an ease-in curve (fast drop, gentle tail). */
 static int portal_boost(const kso_state_t *s) {
     int boost = (int)(s->wpm / 32u);
     uint32_t age = portal_press_age(s);
     if (boost > 3) boost = 3;
     if (age < PORTAL_PRESS_MS) {
-        boost += (int)((PORTAL_PRESS_MS - age) / 400u);
+        int remaining = (int)((PORTAL_PRESS_MS - age) * 256u / PORTAL_PRESS_MS);
+        boost += ease_in(remaining) * PORTAL_MAX_BOOST / 256;
     }
     if (boost > PORTAL_MAX_BOOST) boost = PORTAL_MAX_BOOST;
     return boost;
+}
+
+/* Gate radius on an eased press timeline: a 100 ms anticipation dip, then a
+ * 200 ms ease-out opening toward the WPM/afterglow target radius. */
+static int portal_radius(const kso_state_t *s) {
+    uint32_t age = portal_press_age(s);
+    int target = PORTAL_BASE_R + portal_boost(s);
+    if (age < 100u) return PORTAL_BASE_R - 1;
+    if (age < 300u) {
+        int t = ease_out((int)((age - 100u) * 256u / 200u));
+        int from = PORTAL_BASE_R - 1;
+        return from + (target - from) * t / 256;
+    }
+    return target;
 }
 
 /* One integer parametric point; phase + 8 is cosine on the 32-step table. */
@@ -125,9 +180,11 @@ static void portal_swirl(kso_canvas_t *c, int cx, int cy, int r,
     }
 }
 
-/* Hash-placed stars in mirrored pairs, clipped to the dark inner opening. */
+/* Hash-placed stars in mirrored pairs, clipped to the dark inner opening.
+ * After a press they Bayer-fade in staggered 100 ms apart (cap 500 ms) —
+ * follow-through one beat behind the gate opening. */
 static void portal_starfield(kso_canvas_t *c, int cx, int cy, int r,
-                             uint32_t now_ms) {
+                             uint32_t now_ms, uint32_t open_age) {
     int span = r - 6;
     int limit = span * span;
     for (uint32_t i = 0; i < PORTAL_STAR_COUNT; i++) {
@@ -136,21 +193,29 @@ static void portal_starfield(kso_canvas_t *c, int cx, int cy, int r,
         int dx = (int)(hx % (uint32_t)(span * 2 + 1)) - span;
         int dy = (int)(hy % (uint32_t)(span * 2 + 1)) - span;
         int x, y;
+        int level = 16;
         if (dx * dx + dy * dy > limit) continue;
-        if (((now_ms / 180u + i) & 3u) == 0u) continue;
+        if (((now_ms / 200u + i) & 3u) == 0u) continue;
+        if (open_age != UINT32_MAX) {
+            uint32_t start = 100u + (i % 5u) * 100u;
+            if (open_age < start) continue;
+            if (open_age < start + 200u) {
+                level = (int)((open_age - start) * 16u / 200u) + 1;
+            }
+        }
         x = cx + dx;
         y = cy + dy;
-        kso_px(c, x, y, true);
-        kso_px(c, cx - dx, y, true);
+        dither_px(c, x, y, level);
+        dither_px(c, cx - dx, y, level);
         if ((i & 1u) == 0u) {
-            kso_px(c, x, cy - dy, true);
-            kso_px(c, cx - dx, cy - dy, true);
+            dither_px(c, x, cy - dy, level);
+            dither_px(c, cx - dx, cy - dy, level);
         }
         if ((i % 5u) == 0u) {
-            kso_px(c, x - 1, y, true);
-            kso_px(c, x + 1, y, true);
-            kso_px(c, x, y - 1, true);
-            kso_px(c, x, y + 1, true);
+            dither_px(c, x - 1, y, level);
+            dither_px(c, x + 1, y, level);
+            dither_px(c, x, y - 1, level);
+            dither_px(c, x, y + 1, level);
         }
     }
 }
@@ -175,7 +240,7 @@ static void portal_edge_stars(kso_canvas_t *c, uint32_t now_ms) {
     for (uint32_t i = 0; i < 18u; i++) {
         int x = (int)(portal_hash(i * 3u + 1u) % 64u);
         int y = 24 + (int)(portal_hash(i * 3u + 2u) % 68u);
-        if (((now_ms / 220u + i) & 3u) == 0u) continue;
+        if (((now_ms / 200u + i) & 3u) == 0u) continue;
         kso_px(c, x, y, true);
         if ((portal_hash(i + 71u) & 4u) != 0u) kso_px(c, x + 1, y, true);
     }
@@ -186,17 +251,17 @@ static void portal_particles(kso_canvas_t *c, int cx, int cy, int rx,
                              uint32_t now_ms) {
     for (uint32_t i = 0; i < PORTAL_PARTICLES; i++) {
         uint32_t h = portal_hash(i * 5u + 11u);
-        uint32_t travel = (now_ms / 38u + i * 13u + h) % 80u;
+        uint32_t travel = (now_ms / 40u + i * 13u + h) % 80u;
         int x = (int)travel - 8;
         bool forward = (i & 1u) == 0u;
         int lane = (int)(portal_hash(i * 7u + 23u) % 21u) - 10;
-        int y = cy + lane + (kso_sin32(now_ms / 160u + i * 3u) * 2) / 127;
+        int y = cy + lane + (kso_sin32(now_ms / 200u + i * 3u) * 2) / 127;
         int dir;
         if (!forward) x = 71 - x;
         dir = forward ? -1 : 1;
         for (int j = 0; j < 4; j++) {
-            if (j == 3 && ((i + now_ms / 100u) & 1u) != 0u) continue;
-            kso_px(c, x + dir * j, y, true);
+            /* Bayer-faded trail: the tail thins out behind the bright head. */
+            dither_px(c, x + dir * j, y, 16 - j * 4);
         }
         if (x >= cx - rx - 2 && x <= cx + rx + 2 && (i % 3u) == 0u) {
             kso_blit_mask(c, x - 2, y - 2, 5, 5, PORTAL_SPARK, true);
@@ -228,16 +293,17 @@ static void portal_wpm(kso_canvas_t *c, uint8_t wpm) {
 }
 
 static void render_left(kso_canvas_t *c, const kso_state_t *s) {
-    int r = PORTAL_BASE_R + portal_boost(s);
-    uint32_t spin = s->now_ms / 110u;
-    uint32_t swirl = s->now_ms / 75u;
+    int r = portal_radius(s);
+    uint32_t spin = s->now_ms / 100u;
+    uint32_t swirl = s->now_ms / 100u;
 
     kso_draw_text_centered(c, 32, 3, "MYSTIC", true);
     kso_draw_text_centered(c, 32, 13, "PORTAL", true);
     portal_rune_ring(c, PORTAL_CX, PORTAL_CY, r + 5, spin);
     portal_swirl(c, PORTAL_CX, PORTAL_CY, r, swirl);
-    portal_starfield(c, PORTAL_CX, PORTAL_CY, r, s->now_ms);
-    if (((s->now_ms / 240u) & 1u) == 0u) {
+    portal_starfield(c, PORTAL_CX, PORTAL_CY, r, s->now_ms,
+                     portal_press_age(s));
+    if (((s->now_ms / 200u) & 1u) == 0u) {
         kso_blit_mask(c, PORTAL_CX - 2, PORTAL_CY - 2, 5, 5,
                       PORTAL_SPARK, true);
     }
@@ -245,10 +311,10 @@ static void render_left(kso_canvas_t *c, const kso_state_t *s) {
 }
 
 static void render_right(kso_canvas_t *c, const kso_state_t *s) {
-    int boost = portal_boost(s);
-    int rx = 5 + boost / 2;
-    int ry = 27 + boost;
-    uint32_t phase = s->now_ms / 90u;
+    int open = portal_radius(s) - PORTAL_BASE_R;
+    int rx = 5 + open / 2;
+    int ry = 27 + open;
+    uint32_t phase = s->now_ms / 100u;
 
     kso_draw_text_centered(c, 32, 3, "EDGE ON", true);
     kso_draw_text_centered(c, 32, 13, "STREAM", true);

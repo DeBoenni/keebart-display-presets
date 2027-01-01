@@ -12,8 +12,36 @@
  *
  * Left:  snake at 170 ms/tick, AUTO tag, score in the header, length footer.
  * Right: faster snake at 100 ms/tick, FAST tag, WPM footer.
+ *
+ * Motion: the head now eases from its previous cell into the new one
+ *   (ease_out) with a 2 px perpendicular sine arc, so the slither reads
+ *   organic instead of grid-teleporting; the body keeps its grid steps.
+ *   Hero = head, support = body, texture = food with a Bayer-dithered
+ *   breathing pulse (replaces the binary blink). Left tick quantized to
+ *   200 ms; right stays 100 ms.
  */
 #include "oled_canvas.h"
+
+/* --- Motion kit (docs/oled-poc/MOTION_SPEC.md): easing + Bayer dither --- */
+static const uint8_t BAYER4[16] = {
+     0,  8,  2, 10,
+    12,  4, 14,  6,
+     3, 11,  1,  9,
+    15,  7, 13,  5
+};
+
+/* t in [0,256] -> [0,256]; decelerate into rest (head settles into cell). */
+static int ease_out(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    return (kso_sin32((uint32_t)((t * 8) / 256)) * 256) / 127;
+}
+
+/* Ordered-dither pixel: lit when the Bayer threshold is below `level` (0..16). */
+static void dither_px(kso_canvas_t *c, int x, int y, int level) {
+    if (level <= 0) return;
+    if (level >= 16 || BAYER4[(y & 3) * 4 + (x & 3)] < level) kso_px(c, x, y, true);
+}
 
 #define COLS 8
 #define ROWS 13
@@ -222,9 +250,12 @@ static void render_half(kso_canvas_t *c, const kso_state_t *s,
     /* playfield border: x 0..63, y 11..116 */
     kso_rect(c, 0, FIELD_Y - 1, (int)KSO_WIDTH, ROWS * CELL + 2, true);
 
-    /* food: 4x4 block, blinking while alive */
+    /* food: 4x4 block with a Bayer-dithered breathing pulse (texture) */
     if (!g.dead || (step & 1u) == 0u) {
-        kso_fill_rect(c, g.fx * CELL + 2, FIELD_Y + g.fy * CELL + 2, 4, 4, true);
+        int lvl = 12 + kso_sin32(s->now_ms / 200u) * 4 / 127;   /* 8..16 */
+        for (int j = 0; j < 4; j++)
+            for (int i = 0; i < 4; i++)
+                dither_px(c, g.fx * CELL + 2 + i, FIELD_Y + g.fy * CELL + 2 + j, lvl);
     }
 
     /* body, tail first so the head paints over it */
@@ -232,9 +263,19 @@ static void render_half(kso_canvas_t *c, const kso_state_t *s,
         kso_fill_rect(c, g.x[i] * CELL + 1, FIELD_Y + g.y[i] * CELL + 1, 6, 6, true);
     }
 
-    /* head: solid 8x8 cell with direction eyes (X eyes when dead) */
-    int hx = g.x[0] * CELL;
-    int hy = FIELD_Y + g.y[0] * CELL;
+    /* head: eases from the previous cell into the new one (ease_out) with a
+       2 px perpendicular arc, so the slither reads organic, not robotic */
+    int fr = (int)((s->now_ms % tick_ms) * 256u / tick_ms);
+    int e = ease_out(fr);
+    int pcx = (g.len > 1 ? g.x[1] : g.x[0]) * CELL;
+    int pcy = (g.len > 1 ? g.y[1] : g.y[0]) * CELL;
+    int hcx = g.x[0] * CELL, hcy = g.y[0] * CELL;
+    int hx = pcx + (hcx - pcx) * e / 256;
+    int hy = FIELD_Y + pcy + (hcy - pcy) * e / 256;
+    int ddx = hcx - pcx, ddy = hcy - pcy;
+    int bump = kso_sin32((uint32_t)(fr / 16)) * 2 / 127;   /* 0..2..0 px */
+    if (ddx != 0) hy += bump;
+    else if (ddy != 0) hx += bump;
     kso_fill_rect(c, hx, hy, CELL, CELL, true);
     if (g.dead) {
         kso_px(c, hx + 2, hy + 2, false);
@@ -269,6 +310,6 @@ static void render_half(kso_canvas_t *c, const kso_state_t *s,
 
 void kso_preset_render(kso_canvas_t *c, const kso_state_t *s) {
     kso_clear(c);
-    if (s->is_left) render_half(c, s, 170u, 0x51a11u, false);
+    if (s->is_left) render_half(c, s, 200u, 0x51a11u, false);
     else            render_half(c, s, 100u, 0xd00du, true);
 }

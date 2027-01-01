@@ -17,8 +17,41 @@
  *        up for 800 ms after a press), L/R split bars, an 8-mark layer dial
  *        with a pointer caret that shares the kick-settle swing, and a
  *        last-key echo box that flashes inverse on its press.
+ *
+ * Motion: easing family = ease-out (odometer roll, 800 ms) plus a damped
+ *         sine kick-settle on the needle and layer pointer. HERO = gauge
+ *         needle kick; SUPPORT = odometer roll, mod chips (Bayer-dithered
+ *         fade-in, staggered 100 ms per chip), last-key echo (dithered ghost
+ *         fade); TEXTURE = none beyond the static rail. Anticipation: the
+ *         first 100 ms of each kick is a counter-swing opposite the main
+ *         swing. All durations are multiples of 100 ms.
  */
 #include "oled_canvas.h"
+
+/* --- Motion language (docs/oled-poc/MOTION_SPEC.md) -----------------------
+ * Ease-out drives the odometer roll; the needle/pointer use a damped sine
+ * kick with a 100 ms anticipation counter-swing. Fades use 4x4 Bayer ordered
+ * dithering. All durations are multiples of 100 ms.
+ */
+static int ease_out(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    return (kso_sin32((uint32_t)((t * 8) / 256)) * 256) / 127;
+}
+
+static const uint8_t BAYER4[16] = {
+     0,  8,  2, 10,
+    12,  4, 14,  6,
+     3, 11,  1,  9,
+    15,  7, 13,  5
+};
+
+static bool dither_on(int x, int y, int opacity) {
+    return BAYER4[(y & 3) * 4 + (x & 3)] < opacity;
+}
+
+static uint8_t db_prev_mods;   /* last seen modifier bitmask */
+static uint32_t db_mods_ms;    /* when the mod bitmask last changed */
 
 #define DB_MAX_WPM  150
 #define DB_CX       32
@@ -110,8 +143,11 @@ static uint32_t db_since(const kso_state_t *s) {
 }
 
 /* Damped settling kick: a sine of press age, decaying over 1200 ms. Every
- * press makes the needle and the dial pointer swing, then settle. */
+ * press makes the needle and the dial pointer swing, then settle.
+ * Anticipation: the first 100 ms is a small counter-swing in the opposite
+ * direction before the main swing develops. */
 static int db_kick(uint32_t since) {
+    if (since < 100u) return -kso_sin32(since / 12u) / 64;
     int amp = since < 1200u ? (int)((1200u - since) / 100u) : 0;
     return kso_sin32(since / 30u) * amp / 127;
 }
@@ -190,19 +226,38 @@ static void render_left(kso_canvas_t *c, const kso_state_t *s) {
                      90, lock_name[i], true);
     }
 
-    /* Mod bar: four chips, filled with inverse caption while held. */
+    /* Mod bar: four chips, filled with inverse caption while held. A chip
+     * that becomes held fades in through Bayer dither over 200 ms, staggered
+     * 100 ms per chip, so the row ripples instead of popping. */
     static const uint8_t mod_bit[4] = {
         KSO_MOD_CTRL, KSO_MOD_SHIFT, KSO_MOD_ALT, KSO_MOD_GUI
     };
     static const char *const mod_name[4] = {"CTL", "SFT", "ALT", "GUI"};
+    if (s->mods != db_prev_mods) {
+        db_prev_mods = s->mods;
+        db_mods_ms = s->now_ms;
+    }
+    uint32_t mod_age = s->now_ms - db_mods_ms;
     kso_draw_text_centered(c, 32, 97, "MODS", true);
     for (int i = 0; i < 4; i++) {
         int x = 1 + i * 16;
         bool held = (s->mods & mod_bit[i]) != 0;
-        if (held) kso_fill_round_rect(c, x, 106, 15, 12, 3, true);
-        else kso_round_rect(c, x, 106, 15, 12, 3, true);
+        int op = 16;
+        if (held && mod_age < (uint32_t)i * 100u + 200u) {
+            uint32_t local = mod_age > (uint32_t)i * 100u
+                           ? mod_age - (uint32_t)i * 100u : 0u;
+            op = (int)(local * 16u / 200u);
+        }
+        kso_round_rect(c, x, 106, 15, 12, 3, true);
+        if (held && op > 0) {
+            for (int j = 1; j < 11; j++) {
+                for (int k = 1; k < 14; k++) {
+                    if (dither_on(x + k, 106 + j, op)) kso_px(c, x + k, 106 + j, true);
+                }
+            }
+        }
         db_micro_text(c, x + (15 - db_micro_width(mod_name[i])) / 2,
-                     109, mod_name[i], !held);
+                     109, mod_name[i], !held || op < 16);
     }
 }
 
@@ -223,8 +278,9 @@ static void render_right(kso_canvas_t *c, const kso_state_t *s) {
         int x = 2 + i * 10;
         kso_rect(c, x, 15, 9, 18, true);
         if (i == 5 && total != 0u && since < DB_ROLL_MS) {
-            /* Ones card rolls: old digit exits the top, new enters below. */
-            int shift = (int)(since / 50u);       /* 0..15 across the roll */
+            /* Ones card rolls: old digit exits the top, new enters below.
+             * Ease-out over 800 ms: fast start, gentle settle into place. */
+            int shift = ease_out((int)(since * 256u / DB_ROLL_MS)) * 16 / 256;
             char old = (char)('0' + (int)((total - 1u) % 10u));
             db_digit_win(c, old, x + 2, 20 - shift, x + 1, x + 7, 16, 31);
             db_digit_win(c, digs[i], x + 2, 35 - shift, x + 1, x + 7, 16, 31);
@@ -257,15 +313,23 @@ static void render_right(kso_canvas_t *c, const kso_state_t *s) {
     const char *lname = s->layer_name[0] ? s->layer_name : "BASE";
     kso_draw_marquee_centered(c, 2, 60, 73, lname, s->now_ms, true);
 
-    /* Last-key echo: inverse flash for 250 ms, outline afterwards. */
+    /* Last-key echo: inverse flash for 100 ms, then a Bayer-dithered ghost
+     * fade over the next 200 ms (follow-through) before the plain outline. */
     kso_draw_text_centered(c, 32, 84, "LAST KEY", true);
     const char *key = s->last_key[0] ? s->last_key : "-";
-    if (since < 250u) {
+    if (since < 100u) {
         kso_fill_round_rect(c, 2, 94, 60, 18, 3, true);
         kso_draw_text_centered(c, 32, 99, key, false);
     } else {
         kso_round_rect(c, 2, 94, 60, 18, 3, true);
         kso_draw_text_centered(c, 32, 99, key, true);
+        if (since < 300u) {
+            int op = (int)((300u - since) * 16u / 200u);
+            for (int i = 0; i < 60; i++) {
+                if (dither_on(2 + i, 94, op)) kso_px(c, 2 + i, 94, true);
+                if (dither_on(2 + i, 111, op)) kso_px(c, 2 + i, 111, true);
+            }
+        }
     }
 }
 

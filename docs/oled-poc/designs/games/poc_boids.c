@@ -17,8 +17,35 @@
  * Inspired by physics/interactions.py (attraction between agents) and
  * physics/galaxy.py (N-body orbital particles) from the TurtleAnimations
  * reference repo.
+ *
+ * Motion: ease-out pulses; hero = the 2000 ms flock breath (boids staggered
+ *   100 ms apart, 500 ms cap, ease-out out-and-back), support = heading
+ *   ticks + cohesion meter, texture = orbital drift + Bayer-dithered trail
+ *   dots that fade with age (follow-through). Orbits ride kso_sin32 arcs;
+ *   all rates quantized to 100 ms.
  */
 #include "oled_canvas.h"
+
+/* --- Motion kit (docs/oled-poc/MOTION_SPEC.md): easing + Bayer dither --- */
+static const uint8_t BAYER4[16] = {
+     0,  8,  2, 10,
+    12,  4, 14,  6,
+     3, 11,  1,  9,
+    15,  7, 13,  5
+};
+
+/* t in [0,256] -> [0,256]; decelerate into rest (enters, landings, pulses). */
+static int ease_out(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    return (kso_sin32((uint32_t)((t * 8) / 256)) * 256) / 127;
+}
+
+/* Ordered-dither pixel: lit when the Bayer threshold is below `level` (0..16). */
+static void dither_px(kso_canvas_t *c, int x, int y, int level) {
+    if (level <= 0) return;
+    if (level >= 16 || BAYER4[(y & 3) * 4 + (x & 3)] < level) kso_px(c, x, y, true);
+}
 
 #define N_BOIDS 6
 
@@ -70,24 +97,39 @@ static uint32_t boid_h(int i) {
     return hash32(0xB01Du + (uint32_t)i * 0x9E3779B1u);
 }
 
+/* Orbit radius plus the hero pulse: every 2000 ms the flock breathes out
+   and back; each boid is staggered 100 ms (6 boids = 500 ms cap) and the
+   bump is shaped with ease_out both ways. */
+static int boid_rad(uint32_t h, int i, uint32_t t) {
+    int rad = 16 + (int)((h >> 14u) % 18u);
+    uint32_t pc = t % 2000u;
+    uint32_t local = pc > (uint32_t)i * 100u ? pc - (uint32_t)i * 100u : 0u;
+    if (local < 400u) {
+        int e = local < 200u ? ease_out((int)(local * 256u / 200u))
+                             : ease_out((int)((400u - local) * 256u / 200u));
+        rad += 6 * e / 256;
+    }
+    return rad;
+}
+
 static void boid_pos(uint32_t h, int i, uint32_t t, int *x, int *y) {
     int cx = (int)(h % 64u);
     int cy = (int)((h >> 7u) % 128u);
-    int rad = 16 + (int)((h >> 14u) % 18u);
-    uint32_t div = 24u + (uint32_t)i * 7u;
+    int rad = boid_rad(h, i, t);
+    uint32_t div = 100u + (uint32_t)i * 100u;   /* quantized orbit rate */
     uint32_t ph = t / div + (h >> 20u);
     int ox = kso_sin32(ph) * rad / 127;
     int oy = kso_sin32(ph + 8u) * rad / 127;
-    *x = (int)((uint32_t)(cx + (int)(t / 40u) + ox) % 64u);
-    *y = (int)((uint32_t)(cy + (int)(t / 55u) + oy) % 128u);
+    *x = (int)((uint32_t)(cx + (int)((t / 100u) * 2u) + ox) % 64u);
+    *y = (int)((uint32_t)(cy + (int)((t / 100u) * 2u) + oy) % 128u);
 }
 
-/* Approximate velocity over a 60 ms horizon, for the heading tick. */
+/* Approximate velocity over a 100 ms horizon, for the heading tick. */
 static void boid_vel(uint32_t h, int i, uint32_t t, int *dx, int *dy) {
-    int rad = 16 + (int)((h >> 14u) % 18u);
-    uint32_t div = 24u + (uint32_t)i * 7u;
+    int rad = boid_rad(h, i, t);
+    uint32_t div = 100u + (uint32_t)i * 100u;
     uint32_t ph = t / div + (h >> 20u);
-    uint32_t ph2 = (t + 60u) / div + (h >> 20u);
+    uint32_t ph2 = (t + 100u) / div + (h >> 20u);
     *dx = 1 + (kso_sin32(ph2) - kso_sin32(ph)) * rad / 127;
     *dy = 1 + (kso_sin32(ph2 + 8u) - kso_sin32(ph + 8u)) * rad / 127;
 }
@@ -121,8 +163,8 @@ static void render_left(kso_canvas_t *c, const kso_state_t *s) {
         uint32_t h = boid_h(i);
         for (int k = 3; k >= 1; k--) {
             int tx, ty;
-            boid_pos(h, i, now - (uint32_t)k * 110u, &tx, &ty);
-            kso_px(c, tx, ty, true);
+            boid_pos(h, i, now - (uint32_t)k * 100u, &tx, &ty);
+            dither_px(c, tx, ty, 16 - k * 4);   /* follow-through: fades with age */
         }
         int x, y, dx, dy;
         boid_pos(h, i, now, &x, &y);

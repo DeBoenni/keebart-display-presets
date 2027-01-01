@@ -1,8 +1,8 @@
-// Animation: events
+// Animation: balanced
 /*
  * PoC 930 — "Caps Word Train" (OLED 64x128, Sofle Choc Pro).
  *
- * Event-driven: a bounded consist records key labels only while Caps Word is
+ * Balanced mode: a bounded consist records key labels only while Caps Word is
  * active. A changed press counter or last_press_ms adds one car; repeated
  * renders of the same event add nothing. Releasing the lock clears the train,
  * and a full eight-car consist drops its oldest car. No heap or device access.
@@ -12,6 +12,20 @@
  *        lock lamp. Right: up to eight coupled key-label cars, the latest
  *        last_key on an inverted caboose, an empty siding when disarmed, and
  *        a small WPM readout.
+ *
+ * Motion: ease-out family for every entrance; no linear motion (no continuous
+ *         loops in this design).
+ *         Hero:    the newest car — it slides in from 6 px right on an
+ *                  ease-out curve over 300 ms when a press adds it.
+ *         Support: the steam puff rises 3 px while Bayer-fading over 400 ms
+ *                  (a chuff that trails the car); the lock lamp dips 1 px for
+ *                  100 ms (anticipation) before its four rays pop in on a
+ *                  100 ms stagger when the lock arms.
+ *         Texture: none — the train holds still between presses (restraint).
+ *         Follow-through: the coupling link under a new car appears 100 ms
+ *                  after the car lands, and the LOCK ON/OFF label settles
+ *                  100 ms after the last ray pops, Bayer-fading in.
+ *         All durations are multiples of 100 ms.
  */
 #include "oled_canvas.h"
 
@@ -24,11 +38,80 @@
 #define CW_CAR_Y0 15
 #define CW_CAR_PITCH 13
 
-/* Only 84 bytes of writable state: eight short labels and event edge data. */
+#define CW_SLIDE_MS   300u   /* newest car entrance */
+#define CW_CHUFF_MS   400u   /* steam puff rise + fade */
+#define CW_LINK_DELAY 400u   /* coupling appears 100 ms after the 300 ms slide */
+#define CW_LAMP_MS    500u   /* label settles after the last staggered ray */
+
+/* 4x4 Bayer matrix for 1-bit fades (MOTION_SPEC.md). */
+static const uint8_t BAYER4[16] = {
+     0,  8,  2, 10,
+    12,  4, 14,  6,
+     3, 11,  1,  9,
+    15,  7, 13,  5
+};
+
+/* Bayer-dithered pixel test for fade level 0..16 (16 = fully solid). */
+static bool fade_hit(int x, int y, int level) {
+    if (level <= 0) return false;
+    if (level >= 16) return true;
+    return BAYER4[((y & 3) << 2) + (x & 3)] < level;
+}
+
+/* t in [0,256] -> eased [0,256]: fast start, gentle settle (spec ease-out). */
+static int ease_out(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    int phase = (t * 8) / 256;
+    return (kso_sin32((uint32_t)phase) * 256) / 127;
+}
+
+/* 5x7 text drawn through a Bayer fade level (0..16). */
+static void draw_text_fade(kso_canvas_t *c, int x, int y, const char *text, int level) {
+    for (; *text; text++, x += 6) {
+        unsigned char u = (unsigned char)*text;
+        if (u < 32u || u > 126u) u = '?';
+        const uint8_t *cols = KSO_FONT_5X7[u - 32u];
+        for (int col = 0; col < 5; col++) {
+            uint8_t bits = cols[col];
+            for (int row = 0; row < 7; row++) {
+                if ((bits & (uint8_t)(1u << row)) != 0u) {
+                    int px = x + col;
+                    int py = y + row;
+                    if (fade_hit(px, py, level)) kso_px(c, px, py, true);
+                }
+            }
+        }
+    }
+}
+
+static void draw_text_fade_centered(kso_canvas_t *c, int cx, int y,
+                                    const char *text, int level) {
+    draw_text_fade(c, cx - kso_text_width(text) / 2, y, text, level);
+}
+
+/* Sprite blit gated through a Bayer fade level (0..16). */
+static void blit_mask_fade(kso_canvas_t *c, int x, int y, int w, int h,
+                           const uint8_t *rows, int level) {
+    int stride = (w + 7) / 8;
+    for (int j = 0; j < h; j++) {
+        for (int i = 0; i < w; i++) {
+            if (rows[j * stride + (i >> 3)] & (uint8_t)(0x80u >> (i & 7))) {
+                int px = x + i;
+                int py = y + j;
+                if (fade_hit(px, py, level)) kso_px(c, px, py, true);
+            }
+        }
+    }
+}
+
+/* Only ~100 bytes of writable state: eight short labels, their landing
+ * times, and event edge data. */
 static struct {
     uint32_t seen_presses;
     uint32_t seen_press_ms;
     char labels[CW_MAX_CARS][CW_LABEL_CAP];
+    uint32_t car_ms[CW_MAX_CARS];
     uint8_t count;
     uint8_t armed;
     uint8_t primed;
@@ -47,14 +130,16 @@ static void copy_label(char *dst, const char *src) {
     dst[i] = '\0';
 }
 
-static void add_car(const char *key) {
+static void add_car(const char *key, uint32_t now_ms) {
     if (cw.count == CW_MAX_CARS) {
         for (int i = 1; i < CW_MAX_CARS; i++) {
             copy_label(cw.labels[i - 1], cw.labels[i]);
+            cw.car_ms[i - 1] = cw.car_ms[i];
         }
         cw.count--;
     }
     copy_label(cw.labels[cw.count], key);
+    cw.car_ms[cw.count] = now_ms;
     cw.count++;
 }
 
@@ -71,19 +156,27 @@ static void consist_update(const kso_state_t *s) {
         cw.armed = (uint8_t)armed;
         /* A cold boot already in Caps Word adopts its current key as car one. */
         if (armed && s->last_press_ms != 0u && s->last_key[0] != '\0') {
-            add_car(s->last_key);
+            add_car(s->last_key, s->now_ms);
         }
     } else if (!armed) {
         cw.count = 0u;
         cw.armed = 0u;
     } else {
         if (cw.armed == 0u) cw.count = 0u;
-        if (new_press) add_car(s->last_key[0] != '\0' ? s->last_key : "?");
+        if (new_press) add_car(s->last_key[0] != '\0' ? s->last_key : "?", s->now_ms);
         cw.armed = 1u;
     }
 
     cw.seen_presses = presses;
     cw.seen_press_ms = s->last_press_ms;
+}
+
+/* Wrap-safe press age; false when the timestamp is unknown or in the future. */
+static bool press_age(const kso_state_t *s, uint32_t *age) {
+    uint32_t elapsed = s->now_ms - s->last_press_ms;
+    if (s->last_press_ms == 0u || elapsed > 0x7fffffffu) return false;
+    *age = elapsed;
+    return true;
 }
 
 /* One 5x7 glyph at 3x scale; every set font pixel becomes a 3x3 block. */
@@ -112,30 +205,70 @@ static void draw_track_left(kso_canvas_t *c) {
     kso_hline(c, 0, 96, 64, true);
 }
 
-static void draw_lock_lamp(kso_canvas_t *c, bool armed) {
-    kso_fill_circle(c, 32, 106, 5, true);
+/* Lock lamp clock: tracks arming edges for the anticipation dip, the
+ * staggered ray pop-in, and the follow-through label settle. */
+static struct {
+    uint8_t armed;
+    uint8_t prev;
+    uint32_t ms;
+    uint8_t primed;
+} lamp;
+
+static void draw_lock_lamp(kso_canvas_t *c, const kso_state_t *s, bool armed) {
+    if (lamp.primed == 0u) {
+        lamp.armed = (uint8_t)armed;
+        lamp.prev = (uint8_t)armed;
+        lamp.ms = s->now_ms;
+        lamp.primed = 1u;
+    } else if (lamp.armed != (uint8_t)armed) {
+        lamp.prev = lamp.armed;
+        lamp.armed = (uint8_t)armed;
+        lamp.ms = s->now_ms;
+    }
+    uint32_t age = s->now_ms - lamp.ms;
+    bool label_armed = age >= CW_LAMP_MS ? armed : (lamp.prev != 0u);
+
+    /* Anticipation: the lamp dips to r=4 for 100 ms before the rays pop. */
+    int r = (armed && age < 100u) ? 4 : 5;
+    kso_fill_circle(c, 32, 106, r, true);
     if (armed) {
-        /* Solid lamp plus four static rays. */
-        kso_hline(c, 32, 98, 1, true);
-        kso_hline(c, 32, 114, 1, true);
-        kso_vline(c, 24, 106, 1, true);
-        kso_vline(c, 40, 106, 1, true);
+        /* Four rays pop in on a 100 ms stagger (400 ms total, under cap). */
+        if (age >= 100u) kso_hline(c, 32, 98, 1, true);
+        if (age >= 200u) kso_hline(c, 32, 114, 1, true);
+        if (age >= 300u) kso_vline(c, 24, 106, 1, true);
+        if (age >= 400u) kso_vline(c, 40, 106, 1, true);
     } else {
         kso_fill_circle(c, 32, 106, 3, false); /* empty center */
     }
-    kso_draw_text_centered(c, 32, 115, armed ? "LOCK ON" : "LOCK OFF", true);
+    /* Follow-through: the label settles 100 ms after the last ray, fading. */
+    const char *text = label_armed ? "LOCK ON" : "LOCK OFF";
+    if (age >= CW_LAMP_MS) {
+        uint32_t t = age - CW_LAMP_MS;
+        if (t > 200u) t = 200u;
+        int p = ease_out((int)(t * 256u / 200u));
+        draw_text_fade_centered(c, 32, 115, text, (p * 16) / 256);
+    } else {
+        kso_draw_text_centered(c, 32, 115, text, true);
+    }
 }
 
 static void render_left(kso_canvas_t *c, const kso_state_t *s) {
     bool armed = (s->locks & KSO_LOCK_CAPS_WORD) != 0u;
     kso_draw_text_centered(c, 32, 1, "CAPS WORD", true);
 
-    if (armed) {
+    /* Steam chuff: the puff rises 3 px on an ease-out while Bayer-fading
+     * over 400 ms — support motion that trails the newest car (hero). */
+    uint32_t age = 0u;
+    if (armed && press_age(s, &age) && age < CW_CHUFF_MS) {
         uint32_t h = (cw.seen_presses * 2654435761u + 97u) >> 24;
         int px = 11 + (int)(h % 4u) * 3;
-        int py = 10 + (int)(h & 1u);
+        int rise = (ease_out((int)(age * 256u / CW_CHUFF_MS)) * 3) / 256;
+        int py = 10 + (int)(h & 1u) - rise;
+        int level;
+        if (age < 100u) level = (int)(age * 16u / 100u);
+        else level = 16 - (int)((age - 100u) * 16u / (CW_CHUFF_MS - 100u));
         const uint8_t *puff = (cw.seen_presses & 1u) != 0u ? STEAM_B : STEAM_A;
-        kso_blit_mask(c, px, py, 8, 6, puff, true);
+        blit_mask_fade(c, px, py, 8, 6, puff, level);
     }
 
     /* Chimney, dome, boiler, and an original geometric cowcatcher. */
@@ -158,7 +291,7 @@ static void render_left(kso_canvas_t *c, const kso_state_t *s) {
         kso_fill_circle(c, x, 81, 1, true);
     }
     draw_track_left(c);
-    draw_lock_lamp(c, armed);
+    draw_lock_lamp(c, s, armed);
 }
 
 static const char *fmt_u32(char *buf, uint32_t v) {
@@ -198,18 +331,20 @@ static void draw_empty_siding(kso_canvas_t *c, bool armed) {
     kso_draw_text_centered(c, 32, 72, armed ? "ADDS A CAR" : "CLEARED", true);
 }
 
-static void draw_car(kso_canvas_t *c, int i, bool caboose) {
+/* One car, shifted right by dx px during its eased entrance. The coupling
+ * below only draws once the newer car below has landed (follow-through). */
+static void draw_car(kso_canvas_t *c, int i, bool caboose, int dx, bool coupled) {
     int y = CW_CAR_Y0 + i * CW_CAR_PITCH;
     if (caboose) {
-        kso_fill_rect(c, 25, y - 3, 14, 3, true); /* cupola */
-        kso_fill_round_rect(c, CW_CAR_X, y, CW_CAR_W, CW_CAR_H, 2, true);
+        kso_fill_rect(c, 25 + dx, y - 3, 14, 3, true); /* cupola */
+        kso_fill_round_rect(c, CW_CAR_X + dx, y, CW_CAR_W, CW_CAR_H, 2, true);
     } else {
-        kso_round_rect(c, CW_CAR_X, y, CW_CAR_W, CW_CAR_H, 2, true);
+        kso_round_rect(c, CW_CAR_X + dx, y, CW_CAR_W, CW_CAR_H, 2, true);
     }
-    kso_draw_text_centered(c, 32, y + 2, cw.labels[i], !caboose);
-    kso_fill_circle(c, 10, y + 11, 1, true);
-    kso_fill_circle(c, 53, y + 11, 1, true);
-    if (i + 1 < (int)cw.count) kso_vline(c, 32, y + 10, 3, true);
+    kso_draw_text_centered(c, 32 + dx, y + 2, cw.labels[i], !caboose);
+    kso_fill_circle(c, 10 + dx, y + 11, 1, true);
+    kso_fill_circle(c, 53 + dx, y + 11, 1, true);
+    if (coupled) kso_vline(c, 32 + dx, y + 10, 3, true);
 }
 
 static void render_right(kso_canvas_t *c, const kso_state_t *s) {
@@ -224,7 +359,24 @@ static void render_right(kso_canvas_t *c, const kso_state_t *s) {
         draw_empty_siding(c, armed);
     } else {
         for (int i = 0; i < (int)cw.count; i++) {
-            draw_car(c, i, i + 1 == (int)cw.count);
+            bool caboose = i + 1 == (int)cw.count;
+            /* Hero: the newest car slides in from 6 px right, ease-out. */
+            int dx = 0;
+            if (caboose) {
+                uint32_t age = s->now_ms - cw.car_ms[i];
+                if (age < CW_SLIDE_MS) {
+                    int p = ease_out((int)(age * 256u / CW_SLIDE_MS));
+                    dx = ((256 - p) * 6) / 256;
+                }
+            }
+            /* Follow-through: the coupling appears 100 ms after the car
+             * below has landed (300 ms slide + 100 ms). */
+            bool coupled = false;
+            if (i + 1 < (int)cw.count) {
+                uint32_t below_age = s->now_ms - cw.car_ms[i + 1];
+                coupled = below_age >= CW_LINK_DELAY;
+            }
+            draw_car(c, i, caboose, dx, coupled);
         }
     }
 

@@ -3,22 +3,31 @@
  * PoC — "Conway's Life" (OLED 64x128, Sofle Choc Pro).
  *
  * Conway's Game of Life on a 32x64 torus, one cell = 2x2 px, so the colony
- * covers the whole canvas. Balanced cadence: one generation every 250 ms,
- * or every 125 ms while typing above 60 WPM. The world lives in two
- * bit-packed 256-byte static buffers and is a pure function of
- * (state, now_ms): it is reseeded from a hash of now_ms at every 30 s
- * window, on a now_ms back-jump, after a > 5 s gap (sleep / wake) and after
- * 8 stagnant generations, then evolved to the generation implied by now_ms.
- * A reseed never simulates more than one window (<= 239 generations), and
- * warm and cold renders of the same instant always agree.
+ * covers the whole canvas. Balanced cadence: one generation every 200 ms,
+ * or every 100 ms while typing above 60 WPM (both quantized to 100 ms).
+ * The world lives in three bit-packed 256-byte static buffers and is a pure
+ * function of (state, now_ms): it is reseeded from a hash of now_ms at every
+ * 30 s window, on a now_ms back-jump, after a > 5 s gap (sleep / wake) and
+ * after 8 stagnant generations, then evolved to the generation implied by
+ * now_ms. A reseed never simulates more than one window (<= 299 generations),
+ * and warm and cold renders of the same instant always agree.
  *
  * Left:  grid + LIFE banner + generation counter.
  *         Seed: R-pentomino, two gliders, plus a few cells hashed from the
  *         press counters and now_ms.
  * Right: grid + population bar (live cells vs 200) + WPM readout.
  *         Seed: an acorn plus a different hashed scatter.
+ *
+ * Motion: the generation step is the beat. Hero: the colony itself.
+ * Support: generation counter, population bar. Texture: none (restraint —
+ * the grid is the show). Births fade in over one generation interval via
+ * Bayer dither (eased entrance — the reseed "clear" is the counter-move
+ * before new life appears), deaths leave a dithered ghost that lingers one
+ * generation and fades (follow-through), and the population bar eases from
+ * the previous value with ease-out over the interval instead of jumping.
  */
 #include "oled_canvas.h"
+#include "kso_motion.h"
 
 #define LIFE_COLS        32
 #define LIFE_ROWS        64
@@ -28,10 +37,12 @@
 
 static uint8_t life_cur[LIFE_BYTES];      /* current generation */
 static uint8_t life_next[LIFE_BYTES];     /* scratch while stepping */
+static uint8_t life_prev[LIFE_BYTES];     /* previous generation (ghosts) */
 static uint32_t life_window = 0xFFFFFFFFu; /* window start of the lineage */
 static uint32_t life_last_step;           /* now_ms when a generation last applied */
 static uint16_t life_steps;               /* generations since the window seed */
 static uint16_t life_pop;                 /* live cells in life_cur */
+static uint16_t life_prev_pop;            /* live cells one generation ago */
 static uint8_t life_stagnant;             /* consecutive same-population steps */
 static uint8_t life_attempt;             /* reseed variant inside the window */
 
@@ -64,9 +75,13 @@ static uint16_t life_population(void) {
     return n;
 }
 
-/* Clear the world, plant this half's seed, scatter hashed extra cells. */
+/* Clear the world, plant this half's seed, scatter hashed extra cells.
+ * The previous-generation buffer is cleared too, so a reseed reads as an
+ * eased entrance: every cell is "born" and fades in over one interval. */
 static uint16_t life_seed(uint32_t win, uint8_t attempt, const kso_state_t *s) {
     memset(life_cur, 0, (size_t)LIFE_BYTES);
+    memset(life_prev, 0, (size_t)LIFE_BYTES);
+    life_prev_pop = 0;
     if (s->is_left) {
         life_set(10, 5); life_set(10, 6);                       /* R-pentomino */
         life_set(11, 4); life_set(11, 5); life_set(12, 5);
@@ -107,6 +122,8 @@ static void life_generation(uint32_t win, const kso_state_t *s) {
             else { life_next[idx] &= (uint8_t)~mask; }
         }
     }
+    memcpy(life_prev, life_cur, (size_t)LIFE_BYTES);   /* keep for ghosts */
+    life_prev_pop = life_pop;
     memcpy(life_cur, life_next, (size_t)LIFE_BYTES);
     if (pop == life_pop) life_stagnant = (uint8_t)(life_stagnant + 1u);
     else life_stagnant = 0;
@@ -118,12 +135,17 @@ static void life_generation(uint32_t win, const kso_state_t *s) {
     }
 }
 
+/* Generation cadence, quantized to 100 ms. */
+static uint32_t life_interval(const kso_state_t *s) {
+    return s->wpm > 60u ? 100u : 200u;
+}
+
 /* Bring the world to the generation implied by now_ms. */
 static void life_advance(const kso_state_t *s) {
     uint32_t now = s->now_ms;
     uint32_t win = now - now % LIFE_WINDOW_MS;
-    uint32_t interval = s->wpm > 60u ? 125u : 250u;
-    uint32_t target = (now - win) / interval;  /* <= 239 generations */
+    uint32_t interval = life_interval(s);
+    uint32_t target = (now - win) / interval;  /* <= 299 generations */
     if (life_window != win ||              /* cold start, window roll, far jump */
         now < life_last_step ||            /* clock jumped back */
         now - life_last_step > 5000u ||    /* woke up: reseed, do not catch up */
@@ -142,17 +164,40 @@ static void life_advance(const kso_state_t *s) {
     }
 }
 
-/* Lit cells as 2x2 blocks; the grid spans the full 64x128 canvas. */
-static void life_draw_grid(kso_canvas_t *c) {
-    for (int r = 0; r < LIFE_ROWS; r++)
-        for (int col = 0; col < LIFE_COLS; col++)
-            if (life_get(life_cur, r, col))
+/* Dithered 2x2 cell block at Bayer density `level`. */
+static void life_block_d(kso_canvas_t *c, int col, int r, int level) {
+    for (int dy = 0; dy < 2; dy++)
+        for (int dx = 0; dx < 2; dx++)
+            kmo_plot(c, col * 2 + dx, r * 2 + dy, level);
+}
+
+/* Lit cells as 2x2 blocks; the grid spans the full 64x128 canvas.
+ * Births fade in via Bayer over the generation interval; deaths leave a
+ * dithered ghost that lingers one generation (follow-through). */
+static void life_draw_grid(kso_canvas_t *c, uint32_t gen_phase, uint32_t interval) {
+    for (int r = 0; r < LIFE_ROWS; r++) {
+        for (int col = 0; col < LIFE_COLS; col++) {
+            bool cur = life_get(life_cur, r, col);
+            bool prev = life_get(life_prev, r, col);
+            if (cur && prev) {
                 kso_fill_rect(c, col * 2, r * 2, 2, 2, true);
+            } else if (cur) {
+                int level = 4 + (int)(gen_phase * 12u / interval);
+                life_block_d(c, col, r, level);
+            } else if (prev) {
+                int level = 12 - (int)(gen_phase * 8u / interval);
+                life_block_d(c, col, r, level);
+            }
+        }
+    }
 }
 
 static void render_left(kso_canvas_t *c, const kso_state_t *s) {
     life_advance(s);
-    life_draw_grid(c);
+    uint32_t now = s->now_ms;
+    uint32_t win = now - now % LIFE_WINDOW_MS;
+    uint32_t interval = life_interval(s);
+    life_draw_grid(c, (now - win) % interval, interval);
     kso_fill_rect(c, 0, 0, 64, 12, false);
     kso_hline(c, 0, 12, 64, true);
     kso_draw_text_centered(c, 32, 2, "LIFE", true);
@@ -170,11 +215,22 @@ static void render_left(kso_canvas_t *c, const kso_state_t *s) {
 
 static void render_right(kso_canvas_t *c, const kso_state_t *s) {
     life_advance(s);
-    life_draw_grid(c);
+    uint32_t now = s->now_ms;
+    uint32_t win = now - now % LIFE_WINDOW_MS;
+    uint32_t interval = life_interval(s);
+    uint32_t gen_phase = (now - win) % interval;
+    life_draw_grid(c, gen_phase, interval);
     kso_fill_rect(c, 0, 114, 64, 14, false);
     kso_hline(c, 0, 113, 64, true);
     kso_rect(c, 1, 117, 24, 9, true);          /* population vs 200 */
-    int fill = (int)life_pop * 11 / 100;       /* 200 cells -> 22 px */
+    /* Ease the bar from the previous population with ease-out over the
+     * generation interval instead of jumping between values. */
+    int fill_cur = (int)life_pop * 11 / 100;
+    int fill_prev = (int)life_prev_pop * 11 / 100;
+    if (fill_cur > 22) fill_cur = 22;
+    if (fill_prev > 22) fill_prev = 22;
+    int fill = fill_prev + (fill_cur - fill_prev) * kmo_ease_out(gen_phase, interval) / 1000;
+    if (fill < 0) fill = 0;
     if (fill > 22) fill = 22;
     if (fill == 0 && life_pop > 0) fill = 1;
     if (fill > 0) kso_fill_rect(c, 2, 118, fill, 7, true);

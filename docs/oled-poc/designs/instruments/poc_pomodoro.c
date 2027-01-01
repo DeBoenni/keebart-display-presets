@@ -9,8 +9,43 @@
  *
  * Left:  phase ring with sweep hand, blinking mm:ss remaining, session rows.
  * Right: WORK/BREAK at 2x, remaining time, phase progress bar, cycle info.
+ *
+ * Motion: easing family = ease-out for the phase-transition crossfade; the
+ *         sweep hand, comet and hatch slide are continuous loops and stay
+ *         linear per spec. HERO = phase ring + headline crossfade;
+ *         SUPPORT = head bead; TEXTURE = sweep hand and comet. Anticipation:
+ *         the head bead pulls inward 1 px during the 100 ms before each
+ *         phase boundary. Follow-through: the WORK/BREAK headline crossfades
+ *         through 4x4 Bayer dither over 400 ms (ease-out ramp) instead of
+ *         snapping. All durations are multiples of 100 ms.
  */
 #include "oled_canvas.h"
+
+/* --- Motion language (docs/oled-poc/MOTION_SPEC.md) -----------------------
+ * Ease-out drives the phase-transition crossfade; headlines fade via 4x4
+ * Bayer ordered dithering. Continuous loops (sweep hand, comet) stay linear
+ * per spec. All durations are multiples of 100 ms.
+ */
+static int ease_out(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    return (kso_sin32((uint32_t)((t * 8) / 256)) * 256) / 127;
+}
+
+static const uint8_t BAYER4[16] = {
+     0,  8,  2, 10,
+    12,  4, 14,  6,
+     3, 11,  1,  9,
+    15,  7, 13,  5
+};
+
+static bool dither_on(int x, int y, int opacity) {
+    return BAYER4[(y & 3) * 4 + (x & 3)] < opacity;
+}
+
+static bool g_prev_brk;        /* phase at the previous frame */
+static uint32_t g_trans_ms;    /* when the WORK/BREAK transition last happened */
+static bool g_trans_primed;
 
 #define WORK_S 1500u                 /* 25:00 focus */
 #define BREAK_S 300u                 /* 5:00 break */
@@ -82,6 +117,56 @@ static void big_text(kso_canvas_t *c, int cx, int y, const char *text) {
     for (int i = 0; text[i] != '\0'; i++) big_glyph(c, x + i * 12, y, text[i]);
 }
 
+/* 5x7 text centered on cx, drawn through Bayer dither at the given opacity
+ * (0..16): used for the phase-title crossfade at WORK/BREAK transitions. */
+static void text_d(kso_canvas_t *c, int cx, int y, const char *text, int opacity) {
+    int x = cx - kso_text_width(text) / 2;
+    for (int i = 0; text[i] != '\0'; i++) {
+        unsigned u = (unsigned char)text[i];
+        if (u < 32u || u > 126u) u = '?';
+        const uint8_t *cols = KSO_FONT_5X7[u - 32u];
+        for (int col = 0; col < 5; col++) {
+            for (int row = 0; row < 7; row++) {
+                if ((cols[col] & (uint8_t)(1u << row)) &&
+                    dither_on(x + i * 6 + col, y + row, opacity)) {
+                    kso_px(c, x + i * 6 + col, y + row, true);
+                }
+            }
+        }
+    }
+}
+
+/* 2x text centered on cx through Bayer dither (see text_d). */
+static void big_text_d(kso_canvas_t *c, int cx, int y, const char *text, int opacity) {
+    int x = cx - kso_text_width(text);
+    for (int i = 0; text[i] != '\0'; i++) {
+        unsigned u = (unsigned char)text[i];
+        if (u < 32u || u > 126u) u = '?';
+        const uint8_t *cols = KSO_FONT_5X7[u - 32u];
+        for (int col = 0; col < 5; col++) {
+            for (int row = 0; row < 7; row++) {
+                if (cols[col] & (uint8_t)(1u << row)) {
+                    for (int sy = 0; sy < 2; sy++) {
+                        for (int sx = 0; sx < 2; sx++) {
+                            int px = x + i * 12 + col * 2 + sx;
+                            int py = y + row * 2 + sy;
+                            if (dither_on(px, py, opacity)) kso_px(c, px, py, true);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/* Opacity 0..16 for the incoming phase headline during the 400 ms crossfade
+ * after a WORK/BREAK transition; ease-out ramp, settling at full density. */
+static int trans_opacity(const kso_state_t *s) {
+    uint32_t el = s->now_ms - g_trans_ms;
+    if (el >= 400u) return 16;
+    return 4 + ease_out((int)(el * 256u / 400u)) * 12 / 256;
+}
+
 static void render_left(kso_canvas_t *c, const kso_state_t *s) {
     uint32_t t = s->now_ms / 1000u;
     uint32_t phase = t % CYCLE_S;
@@ -90,7 +175,9 @@ static void render_left(kso_canvas_t *c, const kso_state_t *s) {
     uint32_t plen = brk ? BREAK_S : WORK_S;      /* constant, never zero */
     uint32_t remaining = plen - elapsed;
 
-    kso_draw_text_centered(c, 32, 2, brk ? "BREAK" : "FOCUS", true);
+    int title_op = trans_opacity(s);
+    if (title_op >= 16) kso_draw_text_centered(c, 32, 2, brk ? "BREAK" : "FOCUS", true);
+    else text_d(c, 32, 2, brk ? "BREAK" : "FOCUS", title_op);
     kso_hline(c, 2, 11, 60, true);
 
     /* ring arc: filled beads for the elapsed part, dotted rim + comet for the rest */
@@ -114,7 +201,15 @@ static void render_left(kso_canvas_t *c, const kso_state_t *s) {
     }
     if (filled > 0) {
         int x, y;
-        ring_point(filled - 1, R_OUT, &x, &y);
+        /* Anticipation: in the 100 ms before the phase boundary the head
+         * bead pulls inward, telegraphing the WORK/BREAK transition. */
+        uint32_t cyc_ms = s->now_ms % (CYCLE_S * 1000u);
+        uint32_t b1 = WORK_S * 1000u;
+        uint32_t d1 = cyc_ms > b1 ? cyc_ms - b1 : b1 - cyc_ms;
+        uint32_t d2 = cyc_ms < CYCLE_S * 1000u - cyc_ms
+                    ? cyc_ms : CYCLE_S * 1000u - cyc_ms;
+        uint32_t dmin = d1 < d2 ? d1 : d2;
+        ring_point(filled - 1, dmin < 100u ? R_OUT - 2 : R_OUT, &x, &y);
         kso_fill_circle(c, x, y, 2, true);
     }
 
@@ -156,7 +251,11 @@ static void render_right(kso_canvas_t *c, const kso_state_t *s) {
     uint32_t remaining = plen - elapsed;
 
     kso_draw_text_centered(c, 32, 2, "TIMER", true);
-    big_text(c, 32, 14, brk ? "BREAK" : "WORK");
+    /* Headline crossfades through Bayer dither over 400 ms after each
+     * WORK/BREAK transition instead of snapping. */
+    int head_op = trans_opacity(s);
+    if (head_op >= 16) big_text(c, 32, 14, brk ? "BREAK" : "WORK");
+    else big_text_d(c, 32, 14, brk ? "BREAK" : "WORK", head_op);
     kso_hline(c, 2, 32, 60, true);
 
     char tbuf[6];
@@ -198,6 +297,18 @@ static void render_right(kso_canvas_t *c, const kso_state_t *s) {
 }
 
 void kso_preset_render(kso_canvas_t *c, const kso_state_t *s) {
+    /* Track WORK->BREAK phase changes so the headlines can crossfade through
+     * Bayer dither over 400 ms instead of snapping. */
+    uint32_t t = s->now_ms / 1000u;
+    bool brk = (t % CYCLE_S) >= WORK_S;
+    if (!g_trans_primed) {
+        g_trans_primed = true;
+        g_prev_brk = brk;
+        g_trans_ms = s->now_ms;
+    } else if (brk != g_prev_brk) {
+        g_prev_brk = brk;
+        g_trans_ms = s->now_ms;
+    }
     kso_clear(c);
     if (s->is_left) render_left(c, s);
     else render_right(c, s);

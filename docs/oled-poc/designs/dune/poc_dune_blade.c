@@ -1,11 +1,12 @@
-// Animation: events
+// Animation: balanced
 /*
  * PoC 225 — "Blade Temper" (OLED 64x128, Sofle Choc Pro).
  *
- * Events mode: a key or status change repaints the panel; no frame reads
- * now_ms and no animation state is retained. The press total chooses the
- * latest bright temper mark, so every press advances it along the edge.
- * All artwork is original geometric pixel art inspired by desert blades.
+ * Balanced mode: ~10 fps while active, 2 fps idle. All motion is procedural
+ * in now_ms plus the state snapshot; no animation state is retained. The
+ * press total chooses the latest bright temper mark, so every press advances
+ * it along the edge. All artwork is original geometric pixel art inspired by
+ * desert blades.
  *
  * Left:  a long, bowed diagonal blade with a cleared fuller, hashed edge
  *        glints, a small angular guard, and the latest temper spark. Low
@@ -14,6 +15,24 @@
  * Right: a twelve-slot temper ledger beside a small hilt schematic. The
  *        hilt repeats the modifier and layer notches; lock pins, WPM heat
  *        pips, and bounded layer/last-key captions complete the status panel.
+ *
+ * Motion: (docs/oled-poc/MOTION_SPEC.md, "Premium Minimal")
+ * - Easing family: decelerate. Hero spark travel and all fade-ins use
+ *   ease_out; dims/fade-outs (anticipation dip, settle ring, wrap
+ *   crossfade-out) use ease_in; the wrap crossfade blend is symmetric
+ *   ease_in_out. No linear motion outside the ambient glint loop.
+ * - Layers: HERO = the temper spark: 100ms anticipation counter-move, then
+ *   a 400ms ease_out travel along the bowed edge with a 2px sine arc, then
+ *   a 200ms follow-through settle ring. SUPPORT = the temper ledger: the
+ *   five newest cells re-temper in a 100ms-staggered Bayer wave (500ms cap)
+ *   and the newest cell's rim fades in 1 frame after the hero lands.
+ *   TEXTURE = edge glints twinkling on a slow 3200ms sine at Bayer density.
+ * - Timing: every duration is a multiple of 100ms (100/200/400/500/600ms);
+ *   the panel holds still from 700ms after a press until the next one.
+ * - Anticipation: 1-frame (100ms) counter-move opposite the travel plus a
+ *   Bayer dim before the spark moves. Follow-through: settle ring and
+ *   ledger rim trail the hero by 1 frame (100ms).
+ * - Mode changed events -> balanced so motion can be procedural in now_ms.
  */
 #include "oled_canvas.h"
 
@@ -27,6 +46,83 @@
 #define TEMPER_SLOTS      12u
 #define LAYER_NOTCHES     4u
 #define HEAT_PIPS         6u
+
+/* Motion timing — all multiples of 100ms (1 frame at 10fps). */
+#define BD_ANTIC_MS       100u  /* 1-frame counter-move before the hero moves */
+#define BD_TRAVEL_MS      400u  /* hero spark eased travel between slots */
+#define BD_SETTLE_MS      200u  /* follow-through ring after the hero lands */
+#define BD_STAGGER_MS     100u  /* per-cell ledger stagger (1 frame) */
+#define BD_WAVE_CELLS     5u    /* stagger cap: 5 cells x 100ms = 500ms */
+
+/* --- Motion toolkit (see docs/oled-poc/MOTION_SPEC.md) --- */
+
+/* 4x4 Bayer matrix: a pixel is on when BAYER4[(y&3)*4+(x&3)] < level. */
+static const uint8_t BAYER4[16] = {
+     0,  8,  2, 10,
+    12,  4, 14,  6,
+     3, 11,  1,  9,
+    15,  7, 13,  5
+};
+
+/* Ordered-dither "opacity" test, level 0..16 (16 = fully on). */
+static bool dither_hit(int x, int y, int level) {
+    if (level <= 0) return false;
+    if (level >= 16) return true;
+    return BAYER4[(y & 3) * 4 + (x & 3)] < (uint8_t)level;
+}
+
+static void dither_px(kso_canvas_t *c, int x, int y, int level) {
+    kso_px(c, x, y, dither_hit(x, y, level));
+}
+
+/* Dithered variant of kso_blit_mask: set bits paint only where the Bayer
+ * threshold passes, simulating opacity `level` (0..16) on a 1-bit panel. */
+static void blit_mask_dither(kso_canvas_t *c, int x, int y, int w, int h,
+                             const uint8_t *rows, int level) {
+    int stride = (w + 7) / 8;
+    for (int j = 0; j < h; j++) {
+        for (int i = 0; i < w; i++) {
+            if (rows[j * stride + (i >> 3)] & (uint8_t)(0x80u >> (i & 7))) {
+                dither_px(c, x + i, y + j, level);
+            }
+        }
+    }
+}
+
+/* Ease-out (decelerate into rest): t in [0,256] -> [0,256]. */
+static int ease_out(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    int phase = (t * 8) / 256;  /* first quarter of the sine table */
+    return (kso_sin32((uint32_t)phase) * 256) / 127;
+}
+
+/* Ease-in (accelerate away): mirror of ease_out. */
+static int ease_in(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    return 256 - ease_out(256 - t);
+}
+
+/* Ease-in-out (symmetric): t in [0,256] -> [0,256]. */
+static int ease_in_out(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    if (t < 128) return ease_in(t * 2) / 2;
+    return 128 + ease_out((t - 128) * 2) / 2;
+}
+
+/* Elapsed ms -> fixed-point progress [0,256] over duration_ms. */
+static int progress256(uint32_t elapsed_ms, uint32_t duration_ms) {
+    if (elapsed_ms >= duration_ms) return 256;
+    return (int)(elapsed_ms * 256u / duration_ms);
+}
+
+/* Ms since the last press; "no press yet" reads as a very large age. */
+static uint32_t press_age_ms(const kso_state_t *s) {
+    if (s->last_press_ms == 0u) return 0xFFFFFFFFu;
+    return s->now_ms - s->last_press_ms;
+}
 
 static const uint8_t MOD_BITS[4] = {
     KSO_MOD_CTRL, KSO_MOD_SHIFT, KSO_MOD_ALT, KSO_MOD_GUI
@@ -111,32 +207,91 @@ static void draw_blade(kso_canvas_t *c) {
     }
 }
 
-/* A few deterministic points sit just outside the cutting edge. */
-static void draw_edge_glints(kso_canvas_t *c, uint32_t total) {
+/* TEXTURE layer: deterministic glints just outside the cutting edge
+ * twinkle on a slow 3200ms sine (100ms-quantized) at Bayer density
+ * instead of binary on/off. */
+static void draw_edge_glints(kso_canvas_t *c, uint32_t total, uint32_t now_ms) {
     for (unsigned i = 0u; i < 8u; i++) {
         int y = 34 + (int)i * 7;
         int x = blade_center(y) + blade_half_width(y);
         uint8_t h = hash8((uint32_t)i * 37u + total * 11u + 5u);
         if ((h & 3u) == 0u) {
-            kso_px(c, x + 1, y, true);
-            if ((h & 4u) != 0u) kso_px(c, x + 2, y - 1, true);
+            int level = 8 + (kso_sin32(now_ms / 100u + i * 5u) * 8) / 127;
+            dither_px(c, x + 1, y, level);
+            if ((h & 4u) != 0u) dither_px(c, x + 2, y - 1, level);
         }
     }
 }
 
-/* Clear a small socket, then lay a bright original spark over the edge. */
-static void draw_latest_temper(kso_canvas_t *c, uint32_t total) {
-    unsigned slot = latest_slot(total);
-    int y = 82 - (int)slot * 4;
-    int x = blade_center(y) + blade_half_width(y) + 1;
+static void slot_pos(unsigned slot, int *x, int *y) {
+    *y = 82 - (int)slot * 4;
+    *x = blade_center(*y) + blade_half_width(*y) + 1;
+}
+
+/* Spark artwork at (x,y) with Bayer "opacity" level (0..16). */
+static void draw_spark_at(kso_canvas_t *c, int x, int y, int level) {
+    kso_fill_rect(c, x - 2, y - 2, 5, 5, false);
+    blit_mask_dither(c, x - 2, y - 2, 5, 5, TEMPER_SPARK, level);
+    dither_px(c, x + 3, y, level);
+    dither_px(c, x, y - 3, level);
+}
+
+/* HERO layer: the temper spark. On each press it dips 1px opposite the
+ * travel for 100ms (anticipation), rides a 400ms ease_out arc along the
+ * bowed edge to the newest slot, then a settle ring trails it for 200ms
+ * (follow-through). A slot wrap crossfades with Bayer instead of jumping. */
+static void draw_temper_hero(kso_canvas_t *c, const kso_state_t *s,
+                             uint32_t total) {
+    unsigned slot_new = latest_slot(total);
+    int xn, yn;
+    slot_pos(slot_new, &xn, &yn);
+    uint32_t age = press_age_ms(s);
+
     if (total == 0u) {
-        kso_rect(c, x - 1, y - 1, 3, 3, true);
+        kso_rect(c, xn - 1, yn - 1, 3, 3, true);
         return;
     }
-    kso_fill_rect(c, x - 2, y - 2, 5, 5, false);
-    kso_blit_mask(c, x - 2, y - 2, 5, 5, TEMPER_SPARK, true);
-    kso_px(c, x + 3, y, true);
-    kso_px(c, x, y - 3, true);
+    if (age >= BD_ANTIC_MS + BD_TRAVEL_MS + BD_SETTLE_MS) {
+        draw_spark_at(c, xn, yn, 16);  /* at rest: the static spark */
+        return;
+    }
+
+    unsigned slot_old = total >= 2u ? (unsigned)((total - 2u) % TEMPER_SLOTS)
+                                    : slot_new;
+    int xo, yo;
+    slot_pos(slot_old, &xo, &yo);
+
+    if (age < BD_ANTIC_MS) {
+        /* Anticipation: 1-frame counter-move opposite the travel + dim. */
+        int dir = yn <= yo ? 1 : -1;
+        int level = 16 - (ease_in(progress256(age, BD_ANTIC_MS)) * 8) / 256;
+        draw_spark_at(c, xo, yo + dir, level);
+    } else if (age < BD_ANTIC_MS + BD_TRAVEL_MS) {
+        uint32_t t = age - BD_ANTIC_MS;
+        int p = progress256(t, BD_TRAVEL_MS);
+        if (slot_new >= slot_old) {
+            /* Eased travel along the bowed edge plus a 2px sine arc. */
+            int e = ease_out(p);
+            int arc = (kso_sin32((uint32_t)(p / 16)) * 2) / 127;
+            int x = xo + (xn - xo) * e / 256 + arc;
+            int y = yo + (yn - yo) * e / 256;
+            draw_spark_at(c, x, y, 16);
+        } else {
+            /* Slot wrap: symmetric Bayer crossfade, no full-blade jump. */
+            int blend = ease_in_out(p);
+            draw_spark_at(c, xo, yo, 16 - (blend * 16) / 256);
+            draw_spark_at(c, xn, yn, (blend * 16) / 256);
+        }
+    } else {
+        /* Follow-through: settle ring trails the landed hero by 1 frame. */
+        uint32_t t = age - BD_ANTIC_MS - BD_TRAVEL_MS;
+        int level = 16 - (ease_in(progress256(t, BD_SETTLE_MS)) * 16) / 256;
+        draw_spark_at(c, xn, yn, 16);
+        dither_px(c, xn + 3, yn, level);
+        dither_px(c, xn - 3, yn, level);
+        dither_px(c, xn, yn - 3, level);
+        dither_px(c, xn, yn + 3, level);
+    }
 }
 
 static int handle_x(int y) {
@@ -189,16 +344,28 @@ static void render_left(kso_canvas_t *c, const kso_state_t *s) {
     kso_hline(c, 4, 20, 56, true);
 
     draw_blade(c);
-    draw_edge_glints(c, total);
-    draw_latest_temper(c, total);
+    draw_edge_glints(c, total, s->now_ms);
+    draw_temper_hero(c, s, total);
     draw_left_handle(c, s);
 
     kso_draw_text(c, 2, 121, "SAND", true);
     draw_u32_right(c, 62, 121, (uint32_t)latest_slot(total) + 1u);
 }
 
-/* Two columns of six ledger cells; the newest earned cell gets a bright rim. */
-static void draw_ledger(kso_canvas_t *c, uint32_t total) {
+/* Bayer fade-in level for the newest ledger cell's rim: starts 1 frame
+ * (100ms) after the hero spark lands, then resolves over 100ms. */
+static int rim_level(uint32_t age) {
+    uint32_t land = BD_ANTIC_MS + BD_TRAVEL_MS;  /* hero lands at 500ms */
+    if (age < land) return 0;
+    if (age >= land + BD_STAGGER_MS) return 16;
+    return (ease_out(progress256(age - land, BD_STAGGER_MS)) * 16) / 256;
+}
+
+/* SUPPORT layer: two columns of six ledger cells. On each press the five
+ * newest filled cells re-temper in a 100ms-staggered Bayer wave capped at
+ * 500ms; the newest cell's bright rim fades in one frame after the hero
+ * lands (follow-through). Older cells and the idle panel stay static. */
+static void draw_ledger(kso_canvas_t *c, uint32_t total, uint32_t age) {
     unsigned filled = total >= TEMPER_SLOTS ? TEMPER_SLOTS : (unsigned)total;
     unsigned latest = latest_slot(total);
     kso_rect(c, 2, 24, 34, 50, true);
@@ -206,10 +373,34 @@ static void draw_ledger(kso_canvas_t *c, uint32_t total) {
     for (unsigned i = 0u; i < TEMPER_SLOTS; i++) {
         int x = 5 + (int)(i % 2u) * 15;
         int y = 36 + (int)(i / 2u) * 6;
-        if (i < filled) kso_fill_rect(c, x, y, 5, 3, true);
-        else kso_rect(c, x, y, 5, 3, true);
+        if (i < filled) {
+            int level = 16;
+            if (total > 0u && i <= latest && latest - i < BD_WAVE_CELLS) {
+                uint32_t done = (latest - i + 1u) * BD_STAGGER_MS;
+                if (age < done) {
+                    level = (ease_out(progress256(age, done)) * 16) / 256;
+                }
+            }
+            for (int yy = 0; yy < 3; yy++) {
+                for (int xx = 0; xx < 5; xx++) {
+                    dither_px(c, x + xx, y + yy, level);
+                }
+            }
+        } else {
+            kso_rect(c, x, y, 5, 3, true);
+        }
         kso_hline(c, x + 7, y + 1, 5, true);
-        if (total > 0u && i == latest) kso_rect(c, x - 1, y - 1, 7, 5, true);
+        if (total > 0u && i == latest) {
+            int level = rim_level(age);
+            for (int xx = -1; xx <= 5; xx++) {
+                dither_px(c, x + xx, y - 1, level);
+                dither_px(c, x + xx, y + 3, level);
+            }
+            for (int yy = 0; yy < 3; yy++) {
+                dither_px(c, x - 1, y + yy, level);
+                dither_px(c, x + 5, y + yy, level);
+            }
+        }
     }
 }
 
@@ -311,13 +502,14 @@ static void draw_total(kso_canvas_t *c, uint32_t total) {
 
 static void render_right(kso_canvas_t *c, const kso_state_t *s) {
     uint32_t total = press_total(s);
+    uint32_t age = press_age_ms(s);
     char key_caption[11];
 
     kso_draw_text_centered(c, 32, 2, "TEMPER", true);
     kso_draw_text_centered(c, 32, 11, "LEDGER", true);
     kso_hline(c, 2, 20, 60, true);
 
-    draw_ledger(c, total);
+    draw_ledger(c, total, age);
     draw_hilt_schematic(c, s);
     draw_total(c, total);
     draw_locks(c, s->locks);

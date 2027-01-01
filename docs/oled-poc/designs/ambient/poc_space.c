@@ -12,29 +12,75 @@
  * Right: an original helmet/body/backpack astronaut, a gridded solar-panel
  *        satellite, a curved sine tether, live CSAG modifier keys, a WPM
  *        mission badge, and the right-half press counter.
+ *
+ * Motion: (docs/oled-poc/MOTION_SPEC.md, "Premium Minimal")
+ *   Easing: the press stir decays on an ease_out curve — tether amplitude
+ *     and wave rate ease from "typing" back to "idle" over 1600ms instead
+ *     of snapping (follow-through). The satellite beacon (HERO beat on the
+ *     right) runs a 2000ms phrase: 100ms anticipation dim, 200ms Bayer
+ *     flash, then a soft sine glow.
+ *   Layers: HERO = the press-reactive tether (right) / the orbiting moon
+ *     (left, continuous sine path — naturally eased); SUPPORT = astronaut
+ *     and satellite drift plus the beacon phrase; TEXTURE = stars, now
+ *     Bayer-dithered twinkles (density fade, was a binary threshold), the
+ *     planet and the dotted orbit path.
+ *   Restraint: orbital drift stays sinusoidal/linear-continuous (spec-exempt
+ *     loops); counters and modifier pills are status and stay static.
+ *   Timing: star twinkle 200..500ms quantized, moon orbit 120->100ms,
+ *     tether rate 100..400ms eased, beacon 2000ms, drifts 560/610->600ms,
+ *     700/790->700/800ms — all multiples of 100ms.
  */
 #include "oled_canvas.h"
 
 #define SPACE_TYPING_MS 1600u
 #define SPACE_TETHER_STEPS 16
 
-/* Sparse deterministic stars; each has its own sine twinkle phase and rate. */
+/* --- Motion helpers (docs/oled-poc/MOTION_SPEC.md) ---------------------- */
+
+/* 4x4 Bayer ordered-dither matrix: simulates opacity levels 0..16 on 1-bit. */
+static const uint8_t BAYER4[16] = {
+     0,  8,  2, 10,
+    12,  4, 14,  6,
+     3, 11,  1,  9,
+    15,  7, 13,  5
+};
+
+/* Ordered-dither test: pixel (x,y) lights when its Bayer threshold < level. */
+static inline bool bayer_on(int x, int y, int level) {
+    if (level <= 0) return false;
+    if (level >= 16) return true;
+    return BAYER4[((y & 3) << 2) + (x & 3)] < (uint8_t)level;
+}
+
+/* Ease-out (decelerate into rest): t in [0,256] -> [0,256]. */
+static inline int ease_out(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    return (kso_sin32((uint32_t)((t * 8) / 256)) * 256) / 127;
+}
+
+/* Ease-in (accelerate away): t in [0,256] -> [0,256]. */
+
+/* Ease-in-out (symmetric): t in [0,256] -> [0,256]. */
+
+/* Sparse deterministic stars; each has its own sine twinkle phase and rate
+ * (quantized to 100ms steps). TEXTURE: Bayer-dithered twinkle — brightness
+ * is a density fade instead of a binary threshold. */
 static void space_stars(kso_canvas_t *c, uint32_t now_ms, uint32_t seed, int count) {
     for (int i = 0; i < count; i++) {
         uint32_t h = (uint32_t)i * 2654435761u + 97u + seed;
         int x = 1 + (int)((h >> 24) % 62u);
         int y = 14 + (int)((h >> 16) % 88u);
-        uint32_t phase = now_ms / (150u + (uint32_t)(i & 3) * 60u)
+        uint32_t phase = now_ms / (200u + (uint32_t)(i & 3) * 100u)
                        + (uint32_t)i * 5u + seed;
         int glow = kso_sin32(phase);
-        if (glow > -35) {
-            kso_px(c, x, y, true);
-            if (glow > 115 && (i & 3) == 0) {
-                kso_px(c, x - 1, y, true);
-                kso_px(c, x + 1, y, true);
-                kso_px(c, x, y - 1, true);
-                kso_px(c, x, y + 1, true);
-            }
+        int level = (glow + 127) * 8 / 127;          /* 0..16 */
+        if (bayer_on(x, y, level < 3 ? 3 : level)) kso_px(c, x, y, true);
+        if (level >= 14 && (i & 3) == 0) {
+            if (bayer_on(x - 1, y, level)) kso_px(c, x - 1, y, true);
+            if (bayer_on(x + 1, y, level)) kso_px(c, x + 1, y, true);
+            if (bayer_on(x, y - 1, level)) kso_px(c, x, y - 1, true);
+            if (bayer_on(x, y + 1, level)) kso_px(c, x, y + 1, true);
         }
     }
 }
@@ -112,13 +158,22 @@ static void space_planet(kso_canvas_t *c) {
     kso_vline(c, 62, 42, 6, true);
 }
 
-/* A connected polyline whose sine displacement vanishes at both endpoints. */
+/* A connected polyline whose sine displacement vanishes at both endpoints.
+ * HERO on the right: a press stirs the tether, and the stir decays on an
+ * ease_out curve over 1600ms (amplitude 5->2, rate 100->400ms) instead of
+ * snapping back — the follow-through of each keypress. */
 static void space_tether(kso_canvas_t *c, const kso_state_t *s,
                          int x0, int y0, int x1, int y1) {
-    uint32_t age = s->now_ms - s->last_press_ms;
-    bool typing = age < SPACE_TYPING_MS;
-    uint32_t rate = typing ? 55u : 220u;
-    int amplitude = typing ? 5 : 2;
+    uint32_t age = 60000u;
+    if (s->last_press_ms != 0u && s->now_ms >= s->last_press_ms) {
+        age = s->now_ms - s->last_press_ms;
+    }
+    int stir = 0;                                   /* 256..0 eased */
+    if (age < SPACE_TYPING_MS) {
+        stir = 256 - ease_out((int)(age * 256u / SPACE_TYPING_MS));
+    }
+    uint32_t rate = 400u - 300u * (uint32_t)stir / 256u;   /* 100..400ms */
+    int amplitude = 2 + 3 * stir / 256;                   /* 2..5 */
     int old_x = x0;
     int old_y = y0;
 
@@ -156,7 +211,9 @@ static void space_astronaut(kso_canvas_t *c, int cx, int cy) {
     kso_px(c, cx - 3, cy - 2, true);
 }
 
-/* Satellite with a rect body, two gridded panel rects, and a sine beacon. */
+/* Satellite with a rect body, two gridded panel rects, and a beacon that
+ * runs a 2000ms phrase: 100ms anticipation dim, 200ms Bayer flash, then a
+ * soft sine glow (HERO beat on the right). */
 static void space_satellite(kso_canvas_t *c, int cx, int cy, uint32_t now_ms) {
     kso_fill_rect(c, cx - 19, cy - 4, 12, 9, true);
     kso_fill_rect(c, cx + 8, cy - 4, 9, 9, true);
@@ -174,15 +231,21 @@ static void space_satellite(kso_canvas_t *c, int cx, int cy, uint32_t now_ms) {
     kso_px(c, cx, cy, false);
     kso_line(c, cx, cy - 6, cx, cy - 13, true);
     kso_px(c, cx, cy - 13, true);
-    if (kso_sin32(now_ms / 100u) > 0) {
-        kso_px(c, cx - 1, cy - 13, true);
-        kso_px(c, cx + 1, cy - 13, true);
-        kso_px(c, cx, cy - 14, true);
+
+    uint32_t bp = now_ms % 2000u;
+    int level;
+    if (bp < 100u) level = 4;                        /* anticipation dim */
+    else if (bp < 300u) level = 16;                  /* flash */
+    else level = 8 + kso_sin32(now_ms / 200u) * 8 / 127;  /* soft glow */
+    if (bayer_on(cx, cy - 14, level)) kso_px(c, cx, cy - 14, true);
+    if (level >= 12) {
+        if (bayer_on(cx - 1, cy - 13, level)) kso_px(c, cx - 1, cy - 13, true);
+        if (bayer_on(cx + 1, cy - 13, level)) kso_px(c, cx + 1, cy - 13, true);
     }
 }
 
 static void render_left(kso_canvas_t *c, const kso_state_t *s) {
-    uint32_t phase = s->now_ms / 120u;
+    uint32_t phase = s->now_ms / 100u;               /* quantized */
     int moon_x = 32 + (kso_sin32(phase) * 29) / 127;
     int moon_y = 58 + (kso_sin32(phase + 8u) * 36) / 127;
     bool behind = kso_sin32(phase + 8u) < 0;
@@ -200,9 +263,9 @@ static void render_left(kso_canvas_t *c, const kso_state_t *s) {
 
 static void render_right(kso_canvas_t *c, const kso_state_t *s) {
     int astro_x = 17 + kso_sin32(s->now_ms / 700u + 4u) / 127;
-    int astro_y = 38 + (kso_sin32(s->now_ms / 560u + 8u) * 2) / 127;
-    int sat_x = 46 + kso_sin32(s->now_ms / 790u + 12u) / 127;
-    int sat_y = 90 + (kso_sin32(s->now_ms / 610u + 2u) * 2) / 127;
+    int astro_y = 38 + (kso_sin32(s->now_ms / 600u + 8u) * 2) / 127;
+    int sat_x = 46 + kso_sin32(s->now_ms / 800u + 12u) / 127;
+    int sat_y = 90 + (kso_sin32(s->now_ms / 600u + 2u) * 2) / 127;
 
     space_stars(c, s->now_ms, 41u, 11);
     space_tether(c, s, astro_x + 11, astro_y + 22, sat_x - 4, sat_y - 6);

@@ -11,14 +11,25 @@
  * Left:  the star tunnel — depth-sized dots flying past the viewer.
  * Right: the same stars drawn as radial warp streaks, over warp-speed bars
  *        driven by WPM, with the star count labelled at the top.
+ *
+ * Motion: z advances 2 units per 100 ms frame (quantized). Hero: the
+ * flying stars. Support: warp streaks, speed bars, readouts. Texture:
+ * the view crosshair. Every 5000 ms there is one "wow" beat — a warp
+ * pulse: 100 ms of eased anticipation (stars drift back), a 500 ms
+ * ease-in-out surge forward, then a 500 ms ease-out settle. Follow-
+ * through: each star drags a Bayer-dithered ghost at its position 100 ms
+ * ago (left) and the warp streaks extend with a dithered tail segment
+ * (right). Restraint: the speed bars encode WPM telemetry and keep exact
+ * heights — no overshoot on data.
  */
 #include "oled_canvas.h"
+#include "kso_motion.h"
 
 #define STAR_N  60u
 #define Z_MIN   120u
 #define Z_RANGE 780u               /* z lives in [120, 900) */
-#define Z_SPEED 40u                /* one z unit per 40 ms */
 #define FOCAL   48
+#define WARP_BEAT_MS 5000u
 
 static uint32_t hash32(uint32_t x) {
     x ^= x >> 16; x *= 0x7feb352dU;
@@ -34,10 +45,24 @@ static void star_coords(uint32_t i, int *x, int *y, uint32_t *z0) {
     *z0 = Z_MIN + hash32(i * 0xc2b2ae35u + 47u) % Z_RANGE;
 }
 
-/* z at time now: decreases with now_ms, wraps inside [Z_MIN, Z_MIN+Z_RANGE). */
+/* Warp-pulse offset (in z units) for the 5000 ms beat: eased anticipation
+ * drift-back, ease-in-out surge, ease-out settle, then rest. Positive
+ * offset pulls the stars back (further away). */
+static int warp_offset(uint32_t now) {
+    uint32_t b = now % WARP_BEAT_MS;
+    if (b < 100u) return 6 * kmo_ease_out(b, 100u) / 1000;                 /* 0..6 */
+    if (b < 600u) return 6 - 12 * kmo_ease_in_out(b - 100u, 500u) / 1000;  /* 6..-6 */
+    if (b < 1100u) return -6 + 6 * kmo_ease_out(b - 600u, 500u) / 1000;    /* -6..0 */
+    return 0;
+}
+
+/* z at time now: decreases 2 units per 100 ms frame, wraps inside
+ * [Z_MIN, Z_MIN+Z_RANGE), plus the eased warp-pulse offset. */
 static uint32_t star_z(uint32_t z0, uint32_t now) {
-    uint32_t k = (now / Z_SPEED) % Z_RANGE;
-    return Z_MIN + (z0 - Z_MIN + Z_RANGE - k) % Z_RANGE;
+    int k = (int)((now / 100u) * 2u % Z_RANGE) - warp_offset(now);
+    k %= (int)Z_RANGE;
+    if (k < 0) k += (int)Z_RANGE;
+    return Z_MIN + (uint32_t)((int)(z0 - Z_MIN) + (int)Z_RANGE - k) % Z_RANGE;
 }
 
 static void draw_u32(kso_canvas_t *c, int x, int y, uint32_t v) {
@@ -63,6 +88,11 @@ static void render_left(kso_canvas_t *c, const kso_state_t *s) {
         int r = (int)(1800u / z);          /* near stars are bigger */
         if (r > 4) r = 4;
         kso_fill_circle(c, px, py, r, true);
+        /* Follow-through: dithered ghost where the star was 100 ms ago. */
+        uint32_t zp = star_z(z0, s->now_ms - 100u);
+        int gx = 32 + (x * FOCAL) / (int)zp;
+        int gy = 64 - (y * FOCAL) / (int)zp;
+        kmo_dither_px(c, gx, gy, 5);
     }
     /* view centre crosshair */
     kso_px(c, 32, 64, true);
@@ -79,13 +109,18 @@ static void render_right(kso_canvas_t *c, const kso_state_t *s) {
         star_coords(i, &x, &y, &z0);
         uint32_t z = star_z(z0, s->now_ms);
         uint32_t z2 = z + z / 6u + 8u;     /* where the star was: further out */
+        uint32_t z3 = z2 + z2 / 6u + 8u;   /* one more tail step back */
         int px1 = 32 + (x * FOCAL) / (int)z;
         int py1 = 64 - (y * FOCAL) / (int)z;
         int px2 = 32 + (x * FOCAL) / (int)z2;
         int py2 = 64 - (y * FOCAL) / (int)z2;
+        int px3 = 32 + (x * FOCAL) / (int)z3;
+        int py3 = 64 - (y * FOCAL) / (int)z3;
         kso_line(c, px2, py2, px1, py1, true);
+        /* Follow-through: dithered tail continuing past the streak. */
+        kmo_line_d(c, px3, py3, px2, py2, 5);
     }
-    /* warp speed bars driven by WPM */
+    /* warp speed bars driven by WPM (telemetry: exact heights, no overshoot) */
     uint32_t speed = 10u + (uint32_t)s->wpm;
     if (speed > 60u) speed = 60u;
     for (int b = 0; b < 4; b++) {

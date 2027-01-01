@@ -13,11 +13,65 @@
  * Right: rotating, twinkling concentric-dot rangoli above five diya bowls.
  *        Teardrop flames flicker with sin32 and a hash; a traveling outline
  *        and the typing pulse move through the row as presses light more lamps.
+ *
+ * Motion: decelerate family (ease_out/ease_in/ease_in_out on kso_sin32 per
+ *   MOTION_SPEC.md); every duration is a multiple of 100 ms (pulse slots are
+ *   200 ms, sway 700 ms, flicker 100 ms, rangoli rotation 500 ms).
+ *   HERO:    the typing pulse — a dot that slides from lamp to lamp on
+ *            ease_in_out within each 200 ms slot, hopping in a sine arc.
+ *            The lamp it approaches dips its flame for the slot's second
+ *            100 ms (anticipation); the lamp it reaches flares on ease_out;
+ *            the lamp it just left keeps a Bayer-dithered glow that fades
+ *            on ease_in over the slot (follow-through). The lantern's
+ *            diamond islands echo the same curve on the left half.
+ *   SUPPORT: diya flames — 100 ms flicker with a 100 ms per-lamp stagger
+ *            (0..400 ms, cap 500 ms); rangoli twinkle renders on dithered
+ *            levels instead of binary skips.
+ *   TEXTURE: lantern sway (700 ms sine), rangoli rotation (500 ms), the
+ *            traveling outline (200 ms steps).
+ *   Anchor:  chains, bowls, tassel, labels and press counts hold still.
  */
 #include "oled_canvas.h"
 
+/* --- Motion helpers (docs/oled-poc/MOTION_SPEC.md) --- */
+
+/* 4x4 Bayer threshold matrix for 1-bit dithered fades (level 0..16). */
+static const uint8_t BAYER4[16] = {
+     0,  8,  2, 10,
+    12,  4, 14,  6,
+     3, 11,  1,  9,
+    15,  7, 13,  5
+};
+
+/* Dithered pixel: lit when the Bayer threshold is below `level` (0..16). */
+static void dpx(kso_canvas_t *c, int x, int y, int level) {
+    if (level <= 0) return;
+    if (level >= 16) { kso_px(c, x, y, true); return; }
+    if (BAYER4[((y & 3) << 2) | (x & 3)] < level) kso_px(c, x, y, true);
+}
+
+/* Ease-out (decelerate into rest): t in [0,256] -> [0,256]. */
+static int ease_out(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    return (kso_sin32((uint32_t)((t * 8) / 256)) * 256) / 127;
+}
+
+/* Ease-in (accelerate away): mirror of ease_out. */
+static int ease_in(int t) {
+    return 256 - ease_out(256 - t);
+}
+
+/* Ease-in-out (symmetric, slow ends): t in [0,256] -> [0,256]. */
+static int ease_in_out(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    return 128 - (kso_sin32((uint32_t)(t / 16) + 8u) * 128) / 127;
+}
+
 #define DW_LAMP_COUNT 5
 #define DW_PULSE_MS 1600u
+#define DW_SLOT_MS  200u
 
 /* Deterministic pseudo-random bits for flicker and rangoli twinkle. */
 static uint32_t dw_hash(uint32_t n) {
@@ -119,17 +173,21 @@ static void dw_draw_u32_centered(kso_canvas_t *c, int cx, int y, uint32_t v) {
     kso_draw_text_centered(c, cx, y, buf + i, true);
 }
 
-/* Chains, lantern body, carved diamonds, caps, and tassel. */
+/* Chains, lantern body, carved diamonds, caps, and tassel. The typing pulse
+ * eases each diamond island open (ease_out) and leaves a dithered glow
+ * behind it (ease_in fade, follow-through). */
 static void dw_lantern(kso_canvas_t *c, const kso_state_t *s) {
     static const int8_t DX[4] = {0, -13, 13, 0};
     static const int8_t DY[4] = {46, 60, 60, 76};
 
-    int sway = (kso_sin32(s->now_ms / 650u) * (2 + dw_energy(s))) / 127;
+    int sway = (kso_sin32(s->now_ms / 700u) * (2 + dw_energy(s))) / 127;
     int cx = 32 + sway;
     uint32_t age = s->now_ms - s->last_press_ms;
     bool pulse = age < DW_PULSE_MS;
-    uint32_t pulse_pos = (age / 180u) % 4u;
-    uint32_t travel = (s->now_ms / 220u + (uint32_t)s->layer) % 4u;
+    uint32_t slot = age / DW_SLOT_MS;
+    uint32_t sp = age % DW_SLOT_MS;
+    uint32_t pulse_pos = pulse ? slot % 4u : 0u;
+    uint32_t travel = (s->now_ms / DW_SLOT_MS + (uint32_t)s->layer) % 4u;
 
     /* Fixed-length dotted chains and a small top bar. */
     kso_hline(c, cx - 17, 9, 35, true);
@@ -155,11 +213,26 @@ static void dw_lantern(kso_canvas_t *c, const kso_state_t *s) {
     for (int i = 0; i < 4; i++) {
         int x = cx + DX[i];
         int y = DY[i];
-        bool pulse_here = pulse && (uint32_t)i == pulse_pos;
+        bool pulse_here = pulse && pulse_pos == (uint32_t)i;
+        bool just_left = pulse && (pulse_pos + 3u) % 4u == (uint32_t)i;
         bool filled = ((travel + (uint32_t)i) & 3u) == 0u || pulse_here;
         dw_diamond_fill(c, x, y, 6, false);
-        if (filled) dw_diamond_fill(c, x, y, pulse_here ? 4 : 3, true);
-        else dw_diamond_outline(c, x, y, 4, true);
+        if (filled) {
+            int r = 3;
+            if (pulse_here)
+                r = 2 + (ease_out((int)(sp * 256u / DW_SLOT_MS)) * 2) / 256;
+            dw_diamond_fill(c, x, y, r, true);
+        } else {
+            dw_diamond_outline(c, x, y, 4, true);
+        }
+        /* follow-through: dithered glow around the diamond just left */
+        if (just_left) {
+            int halo = 16 - (ease_in((int)(sp * 256u / DW_SLOT_MS)) * 16) / 256;
+            dpx(c, x - 7, y, halo);
+            dpx(c, x + 7, y, halo);
+            dpx(c, x, y - 7, halo);
+            dpx(c, x, y + 7, halo);
+        }
     }
 
     kso_fill_round_rect(c, cx - 10, 90, 21, 4, 2, true);
@@ -171,7 +244,8 @@ static void dw_lantern(kso_canvas_t *c, const kso_state_t *s) {
     }
 }
 
-/* Concentric rings of dots; each ring has its own count and phase offset. */
+/* Concentric rings of dots; each ring has its own count and phase offset.
+ * Twinkle renders on Bayer-dithered levels instead of binary skips. */
 static void dw_rangoli(kso_canvas_t *c, const kso_state_t *s) {
     const int cy = 39;
     kso_fill_circle(c, 32, cy, 2, true);
@@ -184,20 +258,24 @@ static void dw_rangoli(kso_canvas_t *c, const kso_state_t *s) {
                              (uint32_t)j * 32u / (uint32_t)count;
             int x = 32 + (kso_sin32(phase + 8u) * radius) / 127;
             int y = cy + (kso_sin32(phase) * radius) / 127;
-            uint32_t h = dw_hash(s->now_ms / 170u + (uint32_t)ring * 31u +
+            uint32_t h = dw_hash(s->now_ms / 200u + (uint32_t)ring * 31u +
                                  (uint32_t)j * 17u);
-            if (ring != 0 && (h & 7u) == 0u) continue;
-            kso_px(c, x, y, true);
+            int level = 16 - (int)(h & 7u) * 2;       /* 2..16 dithered */
+            if (ring != 0 && level < 6) continue;     /* outer rings sparser */
+            dpx(c, x, y, level);
             if ((h & 3u) == 0u) {
-                kso_px(c, x + 1, y, true);
-                kso_px(c, x, y + 1, true);
-                kso_px(c, x + 1, y + 1, true);
+                dpx(c, x + 1, y, level);
+                dpx(c, x, y + 1, level);
+                dpx(c, x + 1, y + 1, level);
             }
         }
     }
 }
 
-/* Five lamps: press count enables them, travel and typing modulate fill. */
+/* Five lamps: press count enables them, travel and typing modulate fill.
+ * The typing pulse slides lamp to lamp on ease_in_out with a sine arc hop;
+ * the approached lamp dips (anticipation), the reached lamp flares
+ * (ease_out), and the departed lamp keeps a dithered glow (ease_in fade). */
 static void dw_diyas(kso_canvas_t *c, const kso_state_t *s) {
     uint32_t total = s->left_presses + s->right_presses;
     uint32_t lit = 1u + total / 20u;
@@ -205,32 +283,58 @@ static void dw_diyas(kso_canvas_t *c, const kso_state_t *s) {
 
     uint32_t age = s->now_ms - s->last_press_ms;
     bool pulse = age < DW_PULSE_MS;
-    uint32_t pulse_pos = (age / 180u) % (uint32_t)DW_LAMP_COUNT;
-    uint32_t travel = (s->now_ms / 220u + (uint32_t)s->layer) %
+    uint32_t slot = age / DW_SLOT_MS;
+    uint32_t sp = age % DW_SLOT_MS;
+    uint32_t pulse_pos = pulse ? slot % (uint32_t)DW_LAMP_COUNT : 0u;
+    uint32_t travel = (s->now_ms / DW_SLOT_MS + (uint32_t)s->layer) %
                       (uint32_t)DW_LAMP_COUNT;
     int energy = dw_energy(s);
 
     for (int i = 0; i < DW_LAMP_COUNT; i++) {
         int cx = 7 + i * 12;
         bool enabled = (uint32_t)i < lit;
-        bool pulse_here = pulse && (uint32_t)i == pulse_pos;
+        bool hit = pulse && pulse_pos == (uint32_t)i;
+        bool next = pulse && (pulse_pos + 1u) % (uint32_t)DW_LAMP_COUNT == (uint32_t)i;
+        bool just = pulse && (pulse_pos + (uint32_t)DW_LAMP_COUNT - 1u) %
+                            (uint32_t)DW_LAMP_COUNT == (uint32_t)i;
         bool traveling_outline = enabled &&
                                  (travel + (uint32_t)i) % (uint32_t)DW_LAMP_COUNT == 0u;
-        bool filled = (enabled && !traveling_outline) || pulse_here;
+        bool filled = (enabled && !traveling_outline) || hit;
 
-        uint32_t h = dw_hash((s->now_ms / 110u) ^
+        uint32_t h = dw_hash((s->now_ms / 100u) ^
                              ((uint32_t)i * 2654435761u + 97u));
-        int flicker = (kso_sin32(s->now_ms / 95u + (uint32_t)i * 5u) + 127) / 64;
-        int height = 4 + flicker + (int)((h >> 24) & 3u) + energy + (filled ? 2 : 0);
+        /* 100 ms flicker with a 100 ms per-lamp stagger (cap 400 ms) */
+        int flicker = (kso_sin32((s->now_ms + (uint32_t)i * 100u) / 100u +
+                                 (uint32_t)i * 5u) + 127) / 64;
+        int flare = hit ? (ease_out((int)(sp * 256u / DW_SLOT_MS)) * 2) / 256 : 0;
+        int dip = (next && sp >= 100u) ? 1 : 0;      /* anticipation */
+        int height = 4 + flicker + (int)((h >> 24) & 3u) + energy +
+                     (filled ? 2 : 0) + flare - dip;
         dw_flame(c, cx, 90, height, filled);
         dw_bowl(c, cx, 92, filled);
+
+        /* follow-through: dithered glow around the lamp just left */
+        if (just) {
+            int halo = 16 - (ease_in((int)(sp * 256u / DW_SLOT_MS)) * 16) / 256;
+            dpx(c, cx - 3, 86, halo);
+            dpx(c, cx + 3, 86, halo);
+            dpx(c, cx, 82, halo);
+            dpx(c, cx - 2, 90, halo);
+            dpx(c, cx + 2, 90, halo);
+        }
     }
 
     kso_hline(c, 2, 101, 60, true);
     if (pulse) {
-        int x = 7 + (int)pulse_pos * 12;
-        kso_px(c, x, 100, true);
-        kso_fill_circle(c, x, 102, 1, true);
+        /* the pulse dot slides from the previous lamp to the current one on
+         * ease_in_out and hops in a sine arc within its 200 ms slot */
+        int prev = (int)((pulse_pos + (uint32_t)DW_LAMP_COUNT - 1u) %
+                         (uint32_t)DW_LAMP_COUNT);
+        int e = ease_in_out((int)(sp * 256u / DW_SLOT_MS));
+        int x = 7 + prev * 12 + (e * 12) / 256;
+        int arc = (kso_sin32(sp * 16u / DW_SLOT_MS) * 4) / 127;
+        kso_px(c, x, 100 - arc, true);
+        kso_fill_circle(c, x, 102 - arc, 1, true);
     }
 }
 

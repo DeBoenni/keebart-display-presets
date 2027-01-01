@@ -13,11 +13,48 @@
  *        stars, two drifting cloud wisps, horizon hills.
  * Right: phase-name marquee (NEW .. FULL .. WANING), illuminated % in big
  *        digits, day-of-month counter, 8-pip blinking phase wheel, mini moon.
+ *
+ * Motion: (docs/oled-poc/MOTION_SPEC.md, "Premium Minimal")
+ *   Easing: the terminator itself rides the phase cosine — naturally eased,
+ *     never linear. The HERO glow is a Bayer-dithered halo around the disc
+ *     whose density follows illumination, so it swells smoothly as the moon
+ *     fills and dissolves as it wanes (one continuous "wow", no second one).
+ *   Layers: HERO = the moon disc + illumination-driven halo; SUPPORT = the
+ *     phase wheel (current pip pulses through Bayer dither instead of a
+ *     binary hash blink), marquee and counters; TEXTURE = stars
+ *     (Bayer-dithered twinkle), drifting wisps, hills.
+ *   Restraint: wisp drift and the marquee stay linear (continuous loops /
+ *     status text, spec-exempt); telemetry digits are not overshot.
+ *   Timing: cycle 60000ms, twinkle 200ms, pip pulse 200ms, wisp scroll
+ *     1000ms steps — all multiples of 100ms.
  */
 #include "oled_canvas.h"
 
 #define MOON_CYCLE_MS 60000u
 #define MOON_R 24
+
+/* --- Motion helpers (docs/oled-poc/MOTION_SPEC.md) ---------------------- */
+
+/* 4x4 Bayer ordered-dither matrix: simulates opacity levels 0..16 on 1-bit. */
+static const uint8_t BAYER4[16] = {
+     0,  8,  2, 10,
+    12,  4, 14,  6,
+     3, 11,  1,  9,
+    15,  7, 13,  5
+};
+
+/* Ordered-dither test: pixel (x,y) lights when its Bayer threshold < level. */
+static inline bool bayer_on(int x, int y, int level) {
+    if (level <= 0) return false;
+    if (level >= 16) return true;
+    return BAYER4[((y & 3) << 2) + (x & 3)] < (uint8_t)level;
+}
+
+/* Ease-out (decelerate into rest): t in [0,256] -> [0,256]. */
+
+/* Ease-in (accelerate away): t in [0,256] -> [0,256]. */
+
+/* Ease-in-out (symmetric): t in [0,256] -> [0,256]. */
 
 static const char *const PHASE_NAME[8] = {
     "NEW MOON", "WAXING CRESCENT", "FIRST QUARTER", "WAXING GIBBOUS",
@@ -86,21 +123,37 @@ static void render_left(kso_canvas_t *c, const kso_state_t *s) {
     uint32_t p32 = (now % MOON_CYCLE_MS) * 32u / MOON_CYCLE_MS;
     int cx = 32, cy = 56, r = MOON_R;
     uint32_t tw = now / 200u;
+    int cosv = kso_sin32((p32 + 8u) & 31u);
+    int illum = (127 - cosv) * 100 / 254;             /* 0..100 % */
 
-    /* stars, kept out of the moon's bounding box */
+    /* stars, kept out of the moon's bounding box; Bayer-dithered twinkle
+     * (density fade) instead of a binary hash drop */
     for (int i = 0; i < 26; i++) {
         int x = (int)(hash32((uint32_t)i * 3u + 11u) & 63u);
         int y = (int)(hash32((uint32_t)i * 5u + 7u) % 100u);
         if (x > cx - r - 2 && x < cx + r + 2 && y > cy - r - 2 && y < cy + r + 2) continue;
-        if ((hash32((uint32_t)i * 17u + tw) & 3u) == 3u) continue;
-        kso_px(c, x, y, true);
-        if ((hash32((uint32_t)i + 99u) & 7u) == 0u) {
-            kso_px(c, x + 1, y, true);
-            kso_px(c, x, y + 1, true);
+        int level = 6 + (int)(hash32((uint32_t)i * 17u + tw) & 7u) * 2;
+        if (level > 16) level = 16;
+        if (bayer_on(x, y, level)) kso_px(c, x, y, true);
+        if (level >= 14 && (hash32((uint32_t)i + 99u) & 7u) == 0u) {
+            if (bayer_on(x + 1, y, level)) kso_px(c, x + 1, y, true);
+            if (bayer_on(x, y + 1, level)) kso_px(c, x, y + 1, true);
         }
     }
 
     moon_disc(c, cx, cy, r, p32);
+
+    /* HERO glow: a Bayer-dithered halo whose density follows illumination —
+     * it swells as the moon fills (the phase cosine is the easing curve)
+     * and dissolves as it wanes. */
+    if (illum > 60) {
+        int level = (illum - 60) * 16 / 40;           /* 0..16 at full */
+        for (uint32_t a = 0u; a < 32u; a += 2u) {
+            int hx = cx + (r + 4) * kso_sin32(a + 8u) / 127;
+            int hy = cy + (r + 4) * kso_sin32(a) / 127;
+            if (bayer_on(hx, hy, level)) kso_px(c, hx, hy, true);
+        }
+    }
 
     /* craters, punched only where the disc is lit */
     static const int CR[4][2] = { {-8, -6}, {7, 2}, {-3, 10}, {10, -9} };
@@ -157,14 +210,18 @@ static void render_right(kso_canvas_t *c, const kso_state_t *s) {
     kso_draw_text(c, 26, 66, d, true);
     kso_draw_text(c, 2, 76, "/29.5D", true);
 
-    /* 8-pip phase wheel, current pip blinks */
+    /* 8-pip phase wheel; the current pip pulses through Bayer dither
+     * (a density fade) instead of a binary hash blink */
     for (int i = 0; i < 8; i++) {
         int x = 4 + i * 7;
+        kso_rect(c, x, 94, 5, 9, true);
         if (i == idx) {
-            if ((hash32(now / 200u + (uint32_t)i) & 1u) == 0u) kso_fill_rect(c, x, 94, 5, 9, true);
-            else kso_rect(c, x, 94, 5, 9, true);
-        } else {
-            kso_rect(c, x, 94, 5, 9, true);
+            int level = 8 + kso_sin32(now / 200u + (uint32_t)i * 5u) * 8 / 127;
+            for (int dy = 1; dy < 8; dy++) {
+                for (int dx = 1; dx < 4; dx++) {
+                    if (bayer_on(x + dx, 94 + dy, level)) kso_px(c, x + dx, 94 + dy, true);
+                }
+            }
         }
     }
 

@@ -11,14 +11,49 @@
  *
  * Left:  walled maze, goal box, mouse dot, ten fading trail dots, step/pass footer.
  * Right: legend, visited count, pass bar, wpm digits with a bar, lap count.
+ *
+ * Motion: the mouse hops between corridor cells with ease_in_out plus a
+ *   1 px sine arc; the ten-cell trail is now a continuous Bayer-dithered
+ *   fade (block -> dot) instead of three binary tiers. Hero = mouse,
+ *   support = goal box pulsing (Bayer) when the mouse is within 3 cells,
+ *   texture = walls. Step quantized to 100 ms.
  */
 #include "oled_canvas.h"
+
+/* --- Motion kit (docs/oled-poc/MOTION_SPEC.md): easing + Bayer dither --- */
+static const uint8_t BAYER4[16] = {
+     0,  8,  2, 10,
+    12,  4, 14,  6,
+     3, 11,  1,  9,
+    15,  7, 13,  5
+};
+
+/* t in [0,256] -> [0,256]; symmetric ease (cell-to-cell hops). */
+static int ease_in_out(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    int c = kso_sin32((uint32_t)((t * 16) / 256 + 8));   /* cos: 127 -> -127 */
+    return 128 - (c * 128) / 127;
+}
+
+/* Ordered-dither pixel: lit when the Bayer threshold is below `level` (0..16). */
+static void dither_px(kso_canvas_t *c, int x, int y, int level) {
+    if (level <= 0) return;
+    if (level >= 16 || BAYER4[(y & 3) * 4 + (x & 3)] < level) kso_px(c, x, y, true);
+}
+
+/* Ordered-dither filled rect (Bayer fade for 1-bit "opacity"). */
+static void dither_fill(kso_canvas_t *c, int x, int y, int w, int h, int level) {
+    for (int j = 0; j < h; j++)
+        for (int i = 0; i < w; i++)
+            dither_px(c, x + i, y + j, level);
+}
 
 #define CELL 7
 #define MAZE_X 3
 #define MAZE_Y 5
 #define CELLS 38
-#define STEP_MS 130u
+#define STEP_MS 100u   /* quantized to the 100 ms frame */
 
 /* Horizontal edges: bit (7 - x) of row r, the line above cell row r. */
 static const uint8_t H_WALL[9] = { 0xFF, 0x63, 0xBE, 0x71, 0x71, 0x6F, 0x77, 0x9F, 0xFF };
@@ -83,7 +118,8 @@ static void draw_goal(kso_canvas_t *c) {
     kso_fill_rect(c, gx + 2, gy + 2, 2, 2, true);
 }
 
-/* The ten cells behind the mouse: blocks while fresh, single dots once old. */
+/* The ten cells behind the mouse: a continuous Bayer-dithered fade from
+   fresh blocks to sparse dots (follow-through), not three binary tiers. */
 static void draw_trail(kso_canvas_t *c, int index) {
     for (int k = 10; k >= 1; k--) {
         int i = index - k;
@@ -91,9 +127,9 @@ static void draw_trail(kso_canvas_t *c, int index) {
         uint8_t cell = PATH[i];
         int cx = cell_cx((int)(cell & 15u));
         int cy = cell_cy((int)(cell >> 4));
-        if (k <= 3) kso_fill_rect(c, cx - 1, cy - 1, 2, 2, true);
-        else if (k <= 7) kso_px(c, cx, cy, true);
-        else kso_px(c, cx + (k & 1), cy, true);
+        int lvl = (10 - k) * 16 / 10 + 2;      /* 2..16, older = sparser */
+        if (lvl > 12) dither_fill(c, cx - 1, cy - 1, 2, 2, lvl);
+        else dither_px(c, cx, cy, lvl);
     }
 }
 
@@ -106,10 +142,35 @@ static void render_left(kso_canvas_t *c, const kso_state_t *s) {
     draw_goal(c);
     draw_trail(c, index);
 
+    /* mouse: eased hop from the previous corridor cell with a 1 px arc */
     uint8_t head = PATH[index];
-    int mx = cell_cx((int)(head & 15u));
-    int my = cell_cy((int)(head >> 4));
+    uint8_t prev = PATH[(index + CELLS - 1) % CELLS];
+    int fr = (int)((s->now_ms % STEP_MS) * 256u / STEP_MS);
+    int e = ease_in_out(fr);
+    int mx = cell_cx((int)(prev & 15u))
+           + (cell_cx((int)(head & 15u)) - cell_cx((int)(prev & 15u))) * e / 256;
+    int my = cell_cy((int)(prev >> 4))
+           + (cell_cy((int)(head >> 4)) - cell_cy((int)(prev >> 4))) * e / 256;
+    int ddx = (int)(head & 15u) - (int)(prev & 15u);
+    int ddy = (int)(head >> 4) - (int)(prev >> 4);
+    int bump = kso_sin32((uint32_t)(fr / 16)) / 127;   /* 0..1..0 px arc */
+    if (ddx != 0) my += bump;
+    else if (ddy != 0) mx += bump;
     kso_fill_circle(c, mx, my, 1, true);
+
+    /* support: goal box pulses (Bayer) when the mouse is within 3 cells */
+    int gdist = index - GOAL_INDEX;
+    if (gdist < 0) gdist = -gdist;
+    if (gdist <= 3) {
+        int lvl = 8 + kso_sin32(s->now_ms / 100u) * 8 / 127;
+        uint8_t goal = PATH[GOAL_INDEX];
+        int gx = MAZE_X + (int)(goal & 15u) * CELL + 1;
+        int gy = MAZE_Y + (int)(goal >> 4) * CELL + 1;
+        dither_px(c, gx - 1, gy + 3, lvl);
+        dither_px(c, gx + 6, gy + 3, lvl);
+        dither_px(c, gx + 3, gy - 1, lvl);
+        dither_px(c, gx + 3, gy + 6, lvl);
+    }
 
     for (int x = 3; x < 61; x += 3) kso_px(c, x, 66, true);        /* separator */
     kso_draw_text(c, 4, 72, "STEP", true);

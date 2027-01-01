@@ -10,8 +10,19 @@
  * Left:  full mandala — spokes, outer ring, 8 mirrored dot+trail images.
  * Right: a single rotating wedge with its arc, the raw dot + trail, the
  *        symmetry count and the dot's live X/Y coordinates.
+ *
+ * Motion: path clocks quantized to 100 ms (dot advances 3:2 phase steps
+ * per frame — a 3:2 Lissajous; spokes 400 ms, wedge 300 ms per step).
+ * Hero: the head dot and its 8 mirrored images. Support: spokes, wedge,
+ * readouts. Texture: outer ring. Follow-through: the trail is now a
+ * Bayer-dithered comet fade (levels 12/8/5/3 for the 4 trailing dots)
+ * instead of solid dots. Anticipation + follow-through on the hero: every
+ * 2000 ms the head dot shrinks to r=1 for 100 ms (wind-up), then pops with
+ * ease-out-back — overshooting to r=3 before settling back to r=2. One
+ * heartbeat per 2 s is the single "wow" moment (restraint).
  */
 #include "oled_canvas.h"
+#include "kso_motion.h"
 
 #define KAL_CX 32
 #define KAL_CY 60
@@ -31,6 +42,15 @@ static void circle_o(kso_canvas_t *c, int cx, int cy, int r, bool on) {
     }
 }
 
+/* Filled dot at Bayer density `level` (16 = solid) — dithered trail dots. */
+static void dot_d(kso_canvas_t *c, int cx, int cy, int r, int level) {
+    for (int dy = -r; dy <= r; dy++) {
+        for (int dx = -r; dx <= r; dx++) {
+            if (dx * dx + dy * dy <= r * r) kmo_plot(c, cx + dx, cy + dy, level);
+        }
+    }
+}
+
 /* The 8 kaleidoscope folds: 4 rotations of (x,y), then of the mirror (y,x). */
 static void fold8(int x, int y, int k, int *ox, int *oy) {
     if (k >= 4) { int t = x; x = y; y = t; k -= 4; }
@@ -42,13 +62,27 @@ static void fold8(int x, int y, int k, int *ox, int *oy) {
     }
 }
 
-/* Dot position `back` trail steps in the past (wrap-safe uint32 math). */
+/* Dot position `back` trail steps in the past (wrap-safe uint32 math).
+ * Quantized: 3 phase steps per 100 ms frame on x, 2 on y (3:2 Lissajous). */
 static void dot_pos(uint32_t now, uint32_t back, int *px, int *py) {
-    uint32_t a = now / 90u - back * 3u;
-    uint32_t b = now / 140u + 11u - back * 4u;
+    uint32_t f = now / 100u;
+    uint32_t a = f * 3u - back;
+    uint32_t b = f * 2u + 11u - back;
     *px = 22 * kso_sin32(a) / 127;
     *py = 16 * kso_sin32(b + 8u) / 127;
 }
+
+/* Hero dot heartbeat every 2000 ms: 100 ms anticipation shrink to r=1,
+ * then an ease-out-back pop that overshoots to r=3 and settles at r=2. */
+static int head_radius(uint32_t now) {
+    uint32_t beat = now % 2000u;
+    if (beat < 100u) return 1;                                    /* wind-up */
+    if (beat < 300u) return kmo_ease_out_back(beat - 100u, 200u) > 1000 ? 3 : 2;
+    return 2;
+}
+
+/* Bayer comet-fade levels for trail steps 0..4 (0 = head, solid). */
+static const int KAL_TRAIL_LEVEL[5] = {16, 12, 8, 5, 3};
 
 static void render_left(kso_canvas_t *c, const kso_state_t *s) {
     uint32_t spin = (s->now_ms / 400u) & 31u;         /* spokes drift slowly */
@@ -59,14 +93,17 @@ static void render_left(kso_canvas_t *c, const kso_state_t *s) {
         kso_line(c, KAL_CX - dx, KAL_CY - dy, KAL_CX + dx, KAL_CY + dy, true);
     }
     circle_o(c, KAL_CX, KAL_CY, 29, true);
+    int hr = head_radius(s->now_ms);
     for (int t = 4; t >= 0; t--) {                     /* trail then head */
         int px, py;
         dot_pos(s->now_ms, (uint32_t)t, &px, &py);
-        int rad = (t == 0) ? 2 : 1;
+        int rad = (t == 0) ? hr : 1;
+        int level = KAL_TRAIL_LEVEL[t];
         for (int k = 0; k < 8; k++) {
             int fx, fy;
             fold8(px, py, k, &fx, &fy);
-            kso_fill_circle(c, KAL_CX + fx, KAL_CY + fy, rad, true);
+            if (t == 0) kso_fill_circle(c, KAL_CX + fx, KAL_CY + fy, rad, true);
+            else dot_d(c, KAL_CX + fx, KAL_CY + fy, rad, level);
         }
     }
     kso_fill_circle(c, KAL_CX, KAL_CY, 2, true);
@@ -85,7 +122,7 @@ static void fmt_xy(char *buf, int v) {
 }
 
 static void render_right(kso_canvas_t *c, const kso_state_t *s) {
-    uint32_t wb = (s->now_ms / 260u) & 31u;           /* wedge slowly rotates */
+    uint32_t wb = (s->now_ms / 300u) & 31u;           /* wedge slowly rotates */
     for (int d = -2; d <= 2; d += 4) {                /* rays at +-22.5 deg */
         uint32_t ph = wb + (uint32_t)d;
         int ex = KAL_CX + 26 * kso_sin32(ph + 8u) / 127;
@@ -100,10 +137,12 @@ static void render_right(kso_canvas_t *c, const kso_state_t *s) {
         if (d > -2) kso_line(c, px, py, x, y, true);
         px = x; py = y;
     }
+    int hr = head_radius(s->now_ms);
     for (int t = 4; t >= 0; t--) {                     /* raw dot + trail */
         int dx, dy;
         dot_pos(s->now_ms, (uint32_t)t, &dx, &dy);
-        kso_fill_circle(c, KAL_CX + dx, KAL_CY + dy, (t == 0) ? 2 : 1, true);
+        if (t == 0) kso_fill_circle(c, KAL_CX + dx, KAL_CY + dy, hr, true);
+        else dot_d(c, KAL_CX + dx, KAL_CY + dy, 1, KAL_TRAIL_LEVEL[t]);
     }
     int dx, dy;
     dot_pos(s->now_ms, 0u, &dx, &dy);

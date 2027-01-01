@@ -16,6 +16,16 @@
  *
  * All artwork is original geometric pixel art; no franchise sprites, logos,
  * character designs, or emblems are reproduced.
+ *
+ * Motion: decelerate (ease-out) on the surge ring and eye flare; ease-in
+ *         decay on the press surge power. Hero = the press surge (aura
+ *         densify, eye flare, expanding surge ring); support = doom ring,
+ *         aura meter, dais jewel; texture = breathing aura checker and the
+ *         monologue marquee. Anticipation: the aura contracts 1 px and the
+ *         eyes dim for the first 100 ms of a press. Follow-through: the surge
+ *         ring's dot groups light 100 ms apart (cap 400 ms) and SURGE! lands
+ *         one frame after the press. Fades use 4x4 Bayer dithering; all
+ *         durations are multiples of 100 ms.
  */
 #include "oled_canvas.h"
 
@@ -24,22 +34,48 @@
 #define VILLAIN_RECENT_MS 1200u
 #define VILLAIN_MAX_WPM   120u
 
-/* Deterministic 8-bit hash for stable dither placement. */
-static uint32_t villain_hash(uint32_t n) {
-    return (n * 2654435761u + 97u) >> 24;
+/* --- Motion language (docs/oled-poc/MOTION_SPEC.md) ----------------------
+ * Easing on the 32-step sine table, t in [0,256] -> [0,256]; Bayer 4x4
+ * ordered dither simulates opacity on the 1-bit panel.
+ * ------------------------------------------------------------------------ */
+static const uint8_t BAYER4[16] = {
+     0,  8,  2, 10,
+    12,  4, 14,  6,
+     3, 11,  1,  9,
+    15,  7, 13,  5
+};
+
+static int ease_out(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    return (kso_sin32((uint32_t)((t * 8) / 256)) * 256) / 127;
 }
 
-static bool villain_recent_press(const kso_state_t *s) {
-    return s->last_press_ms != 0u &&
-           s->now_ms - s->last_press_ms < VILLAIN_RECENT_MS;
+static int ease_in(int t) {
+    return 256 - ease_out(256 - t);
 }
 
-/* Shared typing power, 0..10, for the aura, eyes, and right-hand meter. */
+/* Lit when the ordered Bayer threshold is below level (0..16). */
+static void dither_px(kso_canvas_t *c, int x, int y, int level) {
+    if (level <= 0) return;
+    if (level >= 16 ||
+        BAYER4[((unsigned)y & 3u) * 4u + ((unsigned)x & 3u)] < (unsigned)level) {
+        kso_px(c, x, y, true);
+    }
+}
+
+/* Shared typing power, 0..10, for the aura, eyes, and right-hand meter.
+ * The press surge decays on an ease-in curve (fast drop, gentle tail). */
 static int villain_power(const kso_state_t *s) {
     uint32_t wpm = s->wpm;
     if (wpm > VILLAIN_MAX_WPM) wpm = VILLAIN_MAX_WPM;
     int power = (int)(wpm * 8u / VILLAIN_MAX_WPM);
-    if (villain_recent_press(s)) power += 2;
+    uint32_t age = s->now_ms - s->last_press_ms;
+    if (s->last_press_ms != 0u && age < VILLAIN_RECENT_MS) {
+        int remaining = (int)((VILLAIN_RECENT_MS - age) * 256u /
+                              VILLAIN_RECENT_MS);
+        power += ease_in(remaining) * 2 / 256;
+    }
     if (s->mods != 0u) power += 1;
     if (power > 10) power = 10;
     return power;
@@ -49,14 +85,17 @@ static bool villain_inside_ellipse(int dx, int dy, int rx, int ry) {
     return dx * dx * ry * ry + dy * dy * rx * rx <= rx * rx * ry * ry;
 }
 
-/* Elliptical checker annulus: sine breath changes its radius and density. */
-static void villain_aura(kso_canvas_t *c, const kso_state_t *s, int power) {
-    int wave = kso_sin32(s->now_ms / 180u);
-    int rx = 30 + wave * 3 / 127;
-    int ry = 46 + wave * 4 / 127;
-    uint32_t threshold = 26u + (uint32_t)power * 20u +
-                         (uint32_t)((wave + 127) / 16);
-    uint32_t checker_shift = (s->now_ms / 240u) & 1u;
+/* Elliptical checker annulus: sine breath changes its radius and density.
+ * Anticipation: the aura contracts 1 px during the first 100 ms of a press.
+ * Density uses Bayer ordered dither driven by typing power. */
+static void villain_aura(kso_canvas_t *c, const kso_state_t *s, int power,
+                         uint32_t press_age) {
+    int wave = kso_sin32(s->now_ms / 200u);
+    int contract = press_age < 100u ? 1 : 0;
+    int rx = 30 + wave * 3 / 127 - contract;
+    int ry = 46 + wave * 4 / 127 - contract;
+    int level = (26 + power * 20 + (wave + 127) / 16) / 16;
+    uint32_t checker_shift = (s->now_ms / 200u) & 1u;
 
     for (int y = 15; y <= 111; y++) {
         for (int x = 0; x < 64; x++) {
@@ -65,8 +104,7 @@ static void villain_aura(kso_canvas_t *c, const kso_state_t *s, int power) {
             if (!villain_inside_ellipse(dx, dy, rx, ry)) continue;
             if (villain_inside_ellipse(dx, dy, 18, 33)) continue;
             if (((unsigned)x + (unsigned)y + checker_shift) % 2u != 0u) continue;
-            uint32_t h = villain_hash((uint32_t)y * 64u + (uint32_t)x);
-            if (h < threshold) kso_px(c, x, y, true);
+            dither_px(c, x, y, level);
         }
     }
 }
@@ -130,15 +168,19 @@ static void villain_cloak(kso_canvas_t *c) {
     kso_line(c, 37, 60, 32, 69, false);
 }
 
-/* Dark face opening, then power-dependent dither and angular eye slits. */
-static void villain_eyes(kso_canvas_t *c, const kso_state_t *s, int power) {
+/* Dark face opening, then power-dependent Bayer dither and angular eye
+ * slits. Anticipation: the glow dims for the first 100 ms of a press. */
+static void villain_eyes(kso_canvas_t *c, const kso_state_t *s, int power,
+                         uint32_t press_age) {
     kso_fill_circle(c, 32, 45, 10, false);
     kso_fill_rect(c, 23, 45, 18, 14, false);
 
-    int pulse = kso_sin32(s->now_ms / 150u + 8u);
-    uint32_t glow = (uint32_t)power * 16u;
-    if (power > 0 && pulse > 80) glow += 12u;
-    uint32_t shift = (s->now_ms / 240u) & 1u;
+    int pulse = kso_sin32(s->now_ms / 200u + 8u);
+    int glow = power * 16;
+    if (power > 0 && pulse > 80) glow += 12;
+    if (press_age < 100u) glow /= 2;
+    int level = glow / 16;
+    uint32_t shift = (s->now_ms / 200u) & 1u;
 
     for (int eye = 0; eye < 2; eye++) {
         int cx = eye == 0 ? 26 : 38;
@@ -148,8 +190,7 @@ static void villain_eyes(kso_canvas_t *c, const kso_state_t *s, int power) {
                 int x = cx + dx;
                 int y = 46 + dy;
                 if (((unsigned)x + (unsigned)y + shift) % 2u != 0u) continue;
-                uint32_t h = villain_hash((uint32_t)y * 64u + (uint32_t)x + 911u);
-                if (h < glow) kso_px(c, x, y, true);
+                dither_px(c, x, y, level);
             }
         }
     }
@@ -166,6 +207,23 @@ static void villain_eyes(kso_canvas_t *c, const kso_state_t *s, int power) {
     }
 }
 
+/* Hero surge ring: on a press a dotted elliptical ring expands from the hood
+ * and Bayer-fades over 600 ms. Dot groups light 100 ms apart (cap 400 ms) —
+ * staggered follow-through behind the initial flare. */
+static void villain_surge_ring(kso_canvas_t *c, uint32_t press_age) {
+    if (press_age >= 600u) return;
+    int grow = ease_out((int)(press_age * 256u / 600u));
+    int radius = 10 + grow * 14 / 256;
+    for (uint32_t i = 0u; i < 32u; i += 2u) {
+        uint32_t start = (i / 8u) * 100u;
+        if (press_age < start) continue;
+        int level = 16 - (int)((press_age - start) * 16u / (600u - start));
+        int x = 32 + kso_sin32(i) * radius / 127;
+        int y = 45 + kso_sin32(i + 8u) * (radius * 3 / 4) / 127;
+        dither_px(c, x, y, level);
+    }
+}
+
 static void villain_dais(kso_canvas_t *c, const kso_state_t *s, int power) {
     kso_fill_round_rect(c, 11, 99, 42, 7, 2, true);
     kso_fill_round_rect(c, 5, 106, 54, 8, 2, true);
@@ -178,17 +236,20 @@ static void villain_dais(kso_canvas_t *c, const kso_state_t *s, int power) {
     kso_line(c, 29, 102, 32, 105, false);
     kso_line(c, 32, 105, 35, 102, false);
     kso_line(c, 35, 102, 32, 99, false);
-    if (power >= 3 && kso_sin32(s->now_ms / 170u) > -40) {
+    if (power >= 3 && kso_sin32(s->now_ms / 200u) > -40) {
         kso_fill_rect(c, 31, 101, 3, 3, true);
     }
 }
 
 static void render_left(kso_canvas_t *c, const kso_state_t *s) {
     int power = villain_power(s);
-    villain_aura(c, s, power);
+    uint32_t press_age = s->last_press_ms != 0u
+                       ? s->now_ms - s->last_press_ms : UINT32_MAX;
+    villain_aura(c, s, power, press_age);
     villain_cloak(c);
     kso_blit_mask(c, 16, 26, 32, 36, VILLAIN_HOOD, true);
-    villain_eyes(c, s, power);
+    villain_eyes(c, s, power, press_age);
+    villain_surge_ring(c, press_age);
     villain_dais(c, s, power);
     kso_draw_text_centered(c, 32, 2, "VILLAIN", true);
     kso_draw_text_centered(c, 32, 120, "GLOW", true);
@@ -238,6 +299,8 @@ static void villain_doom_ring(kso_canvas_t *c, uint32_t phase) {
 static void render_right(kso_canvas_t *c, const kso_state_t *s) {
     int power = villain_power(s);
     uint32_t phase = s->now_ms % VILLAIN_DOOM_MS;
+    uint32_t press_age = s->last_press_ms != 0u
+                       ? s->now_ms - s->last_press_ms : UINT32_MAX;
     const char *monologue = ((s->now_ms / 4000u) & 1u) == 0u
                                 ? "YOUR CITY FALLS" : "KNEEL TO POWER";
 
@@ -247,8 +310,10 @@ static void render_right(kso_canvas_t *c, const kso_state_t *s) {
     kso_draw_marquee_centered(c, 2, 60, 85, monologue, s->now_ms, true);
 
     kso_hline(c, 2, 96, 60, true);
+    /* Follow-through: SURGE! lands one 100 ms frame after the press. */
     kso_draw_text_centered(c, 32, 100,
-                           villain_recent_press(s) ? "SURGE!" : "AURA FEED", true);
+                           press_age >= 100u && press_age < VILLAIN_RECENT_MS
+                               ? "SURGE!" : "AURA FEED", true);
     kso_draw_text(c, 4, 112, "WPM", true);
     villain_draw_u32(c, 44, 112, s->wpm);
 

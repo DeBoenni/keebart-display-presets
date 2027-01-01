@@ -7,8 +7,10 @@
  * motion on the selection box, item glyph, and status chips.
  *
  * Motion: selection box pops with ease-out-back overshoot on each press;
- * the 3x item glyph eases in from above; mod/lock chips blink in a staggered
- * 100ms wave when recently toggled; layer-name marquee scrolls continuously.
+ * the 3x item glyph eases in from above; mod/lock chips crossfade in a
+ * staggered 100ms wave when recently toggled (Bayer-dithered density via
+ * kmo_dither_px instead of a hard on/off toggle); layer-name marquee
+ * scrolls continuously.
  *
  * Left:  title, the selected item as a large 3x-scaled glyph with its name,
  *        layer/key counters, and the 9-slot hotbar along the bottom with a
@@ -67,20 +69,35 @@ static void hb_slot(kso_canvas_t *c, int x, int y, int item, bool selected, int 
     }
 }
 
-/* Small labelled chip, filled with an inverted letter when active.
- * flash = 0..1000 eased progress for a staggered blink wave on recent toggles. */
+/* Small labelled chip. During the staggered flash window the chip
+ * crossfades between its filled and outline states through the 4x4 Bayer
+ * matrix (was a hard on/off toggle). flash = 0..1000 eased progress. */
 static void hb_chip(kso_canvas_t *c, int x, int y, char ch, bool on, int flash) {
-    /* Staggered blink: during the flash window, toggle visibility per-chip */
-    bool visible = on;
+    int lvl = on ? 16 : 0;
     if (flash > 0 && flash < 1000) {
-        visible = ((flash / 200) & 1) == 0 ? on : !on;
+        int tri = (flash / 100) % 20; /* 0..19 */
+        if (tri > 10) tri = 20 - tri;  /* 0..10..0 triangle */
+        lvl = tri * 16 / 10;           /* 0..16..0 density */
+        if (!on) lvl = 16 - lvl;
     }
     kso_rect(c, x, y, 14, 10, true);
-    if (visible) {
-        kso_fill_rect(c, x + 1, y + 1, 12, 8, true);
-        kso_draw_char(c, x + 4, y + 2, ch, false);
-    } else {
-        kso_draw_char(c, x + 4, y + 2, ch, true);
+    for (int yy = y + 1; yy < y + 9; yy++) {
+        for (int xx = x + 1; xx < x + 13; xx++) kmo_dither_px(c, xx, yy, lvl);
+    }
+    /* Glyph crossfades oppositely: carved out of the fill in the filled
+       state, lit on the outline state. */
+    unsigned char u = (unsigned char)ch;
+    if (u < 32u || u > 126u) u = '?';
+    const uint8_t *cols = KSO_FONT_5X7[u - 32u];
+    for (int col = 0; col < 5; col++) {
+        uint8_t bits = cols[col];
+        for (int row = 0; row < 7; row++) {
+            if (bits & (uint8_t)(1u << row)) {
+                int cl = 16 - lvl;
+                if (cl <= 0) kso_px(c, x + 4 + col, y + 2 + row, false);
+                else kmo_dither_px(c, x + 4 + col, y + 2 + row, cl);
+            }
+        }
     }
 }
 

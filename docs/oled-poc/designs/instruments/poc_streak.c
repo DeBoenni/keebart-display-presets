@@ -12,8 +12,37 @@
  *        ground line, STREAK title and heat pips.
  * Right: big streak number, ON FIRE / COOLING banner (blinks while hot),
  *        heat bar with a travelling marker, WPM, taps, last key.
+ *
+ * Motion: easing family = ease-out for the flame height (300 ms into each
+ *         new heat level); the flame sway and spark rise are continuous
+ *         loops. HERO = flame; SUPPORT = heat pips (staggered 100 ms, cap
+ *         500 ms) and sparks (Bayer-dithered fade as they climb);
+ *         TEXTURE = flame sway. Anticipation: a fresh press pulls the flame
+ *         down 2 px for 100 ms before it swells. All durations are multiples
+ *         of 100 ms.
  */
 #include "oled_canvas.h"
+
+/* --- Motion language (docs/oled-poc/MOTION_SPEC.md) -----------------------
+ * Ease-out drives the flame height; sparks fade via 4x4 Bayer ordered
+ * dithering. All durations are multiples of 100 ms.
+ */
+static int ease_out(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    return (kso_sin32((uint32_t)((t * 8) / 256)) * 256) / 127;
+}
+
+static const uint8_t BAYER4[16] = {
+     0,  8,  2, 10,
+    12,  4, 14,  6,
+     3, 11,  1,  9,
+    15,  7, 13,  5
+};
+
+static bool dither_on(int x, int y, int opacity) {
+    return BAYER4[(y & 3) * 4 + (x & 3)] < opacity;
+}
 
 #define STREAK_GAP_MS 8000u /* silence that breaks the streak */
 
@@ -56,6 +85,44 @@ static int heat_of(const kso_state_t *s) {
     return e > 8 ? 8 : e;
 }
 
+/* Wrap-safe ms since the last press; huge when there has never been one. */
+static uint32_t press_age(const kso_state_t *s) {
+    if (s->last_press_ms == 0u) return 0xFFFFFFFFu;
+    uint32_t age = s->now_ms - s->last_press_ms;
+    return age < 0x80000000u ? age : 0xFFFFFFFFu;
+}
+
+static int flame_disp;      /* eased flame height, px */
+static int flame_from;
+static int flame_target;
+static uint32_t flame_start;
+static bool flame_primed;
+
+/* Flame height easing: 300 ms ease-out into each new heat level, with a
+ * 100 ms anticipation dip on a fresh press (the flame pulls down before it
+ * swells). */
+static int flame_height_eased(const kso_state_t *s, int target) {
+    if (!flame_primed) {
+        flame_primed = true;
+        flame_disp = target;
+        flame_from = target;
+        flame_target = target;
+        flame_start = s->now_ms;
+    }
+    if (target != flame_target) {
+        flame_from = flame_disp;
+        flame_target = target;
+        flame_start = s->now_ms;
+    }
+    uint32_t el = s->now_ms - flame_start;
+    if (el >= 300u) flame_disp = flame_target;
+    else flame_disp = flame_from + (flame_target - flame_from) *
+                ease_out((int)(el * 256u / 300u)) / 256;
+    int h = flame_disp;
+    if (press_age(s) < 100u) h -= 2;   /* anticipation counter-move */
+    return h > 1 ? h : 1;
+}
+
 static void draw_u32(kso_canvas_t *c, int x, int y, uint32_t v) {
     char buf[11];
     int i = 10;
@@ -92,13 +159,13 @@ static void draw_big3(kso_canvas_t *c, int y, uint16_t v) {
 
 static void render_left(kso_canvas_t *c, const kso_state_t *s) {
     int heat = heat_of(s);
-    int h = 10 + heat * 5;
-    if (streak >= 20u) h += 8;
-    else if (streak >= 8u) h += 4;
-    if (h > 60) h = 60;
+    int h_target = 10 + heat * 5;
+    if (streak >= 20u) h_target += 8;
+    else if (streak >= 8u) h_target += 4;
+    if (h_target > 60) h_target = 60;
+    int h = flame_height_eased(s, h_target);
     int hwm = 2 + heat + (streak >= 20u ? 2 : 0);
     if (hwm > 12) hwm = 12;
-    if (h <= 0) h = 1; /* guard the divisor below */
 
     kso_draw_text_centered(c, 32, 2, "STREAK", true);
 
@@ -128,22 +195,26 @@ static void render_left(kso_canvas_t *c, const kso_state_t *s) {
         }
     }
 
-    /* sparks rising above the flame */
+    /* sparks rising above the flame; each spark fades through Bayer dither
+     * as it climbs (follow-through) instead of vanishing at the top */
     int span = h + 24;
     for (int i = 0; i < 3; i++) {
-        int sy = base - h - 2 -
-                 (int)((s->now_ms / 70u + (uint32_t)i * 37u) % (uint32_t)span);
+        uint32_t rise = (s->now_ms / 100u + (uint32_t)i * 37u) % (uint32_t)span;
+        int sy = base - h - 2 - (int)rise;
         int sx = cx + (kso_sin32(s->now_ms / 200u + (uint32_t)i * 11u) * 6) / 127;
-        kso_px(c, sx, sy, true);
-        if ((i & 1) == 0) kso_px(c, sx + 1, sy + 1, true);
+        int op = 16 - (int)(rise * 16u / (uint32_t)span);
+        if (dither_on(sx, sy, op)) kso_px(c, sx, sy, true);
+        if ((i & 1) == 0 && dither_on(sx + 1, sy + 1, op)) kso_px(c, sx + 1, sy + 1, true);
     }
 
-    /* heat pips */
+    /* heat pips: staggered 100 ms per pip (cap 500 ms) after each press */
     kso_draw_text(c, 2, 120, "HEAT", true);
+    uint32_t page = press_age(s);
     for (int i = 0; i < 8; i++) {
         int x = 30 + i * 4;
         kso_rect(c, x, 120, 3, 3, true);
-        if (i < heat) kso_px(c, x + 1, 121, true);
+        uint32_t delay = (uint32_t)(i < 5 ? i : 5) * 100u;
+        if (i < heat && page >= delay) kso_px(c, x + 1, 121, true);
     }
 }
 
@@ -154,7 +225,7 @@ static void render_right(kso_canvas_t *c, const kso_state_t *s) {
 
     /* status banner: ON FIRE blinks inverted while hot, else COOLING */
     int hot = (streak >= 12u) || (heat >= 7);
-    if (hot && ((s->now_ms / 350u) & 1u) == 0u) {
+    if (hot && ((s->now_ms / 300u) & 1u) == 0u) {
         kso_fill_rect(c, 4, 42, 56, 11, true);
         kso_draw_text_centered(c, 32, 44, "ON FIRE", false);
     } else {
@@ -167,7 +238,7 @@ static void render_right(kso_canvas_t *c, const kso_state_t *s) {
     kso_rect(c, 2, 68, 60, 8, true);
     int hw = heat * 58 / 8;
     if (hw > 0) kso_fill_rect(c, 3, 69, hw, 6, true);
-    int mx = 2 + (int)((s->now_ms / 90u) % 58u);
+    int mx = 2 + (int)((s->now_ms / 100u) % 58u);
     kso_vline(c, mx, 68, 8, true);
 
     kso_draw_text(c, 2, 84, "WPM", true);

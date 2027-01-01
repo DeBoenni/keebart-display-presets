@@ -16,7 +16,11 @@
  *        100 ms anticipation dip, ease-out-back pop, ease-in-out settle —
  *        instead of linear steps; the warp streaks surge one frame behind
  *        the flare (follow-through); the ENTERING... dots pop in one per
- *        100 ms frame and hold (stagger) instead of cycling linearly.
+ *        100 ms frame and hold (stagger) instead of cycling linearly, and
+ *        the caption fades through the 4x4 Bayer matrix at the cycle edges.
+ *        The portal surface cells render as Bayer dither density driven by
+ *        the hash value (kmo_dither_px) instead of a binary threshold, so
+ *        the vortex reads as a soft swirling fade.
  */
 #include "oled_canvas.h"
 #include "kso_motion.h"
@@ -64,9 +68,11 @@ static void mp_portal(kso_canvas_t *c, uint32_t now) {
             /* radial drift term scrolls the hash field toward the core */
             uint32_t h = mp_hash((uint32_t)(rx / 2 + 128u) * 256u + (uint32_t)(ry / 2 + 128u),
                                  (uint32_t)r + now / 130u);
-            bool on = (h & 255u) > 128u;
-            if (r <= 2) on = true; /* hot core */
-            kso_px(c, x, y, on);
+            /* hash value drives Bayer dither density (0..15) instead of a
+               binary on/off threshold — a soft swirling fade */
+            int lvl = (int)(h & 15u);
+            if (r <= 2) lvl = 16; /* hot core */
+            kmo_dither_px(c, x, y, lvl);
         }
     }
 }
@@ -116,12 +122,32 @@ static void mp_beam(kso_canvas_t *c, uint32_t now) {
     }
 }
 
+/* Text drawn through the Bayer matrix so it can fade (1-bit "opacity"). */
+static void mp_dither_text_centered(kso_canvas_t *c, int cx, int y, const char *text, int level) {
+    int x = cx - kso_text_width(text) / 2;
+    for (; *text; text++, x += 6) {
+        unsigned char u = (unsigned char)*text;
+        if (u < 32u || u > 126u) u = '?';
+        const uint8_t *cols = KSO_FONT_5X7[u - 32u];
+        for (int col = 0; col < 5; col++) {
+            uint8_t bits = cols[col];
+            for (int row = 0; row < 7; row++) {
+                if (bits & (uint8_t)(1u << row)) kmo_dither_px(c, x + col, y + row, level);
+            }
+        }
+    }
+}
+
 /* Blinking ENTERING... caption: dots pop in one per 100 ms frame (stagger),
- * hold, then blink off for the rest of the 2 s cycle. Phase-offset from the
- * beam flare so the two never pulse in lockstep. */
+ * hold, then fade out through the Bayer matrix at the cycle edges (was a
+ * hard blink off). Phase-offset from the beam flare so the two never pulse
+ * in lockstep. */
 static void mp_enter_text(kso_canvas_t *c, uint32_t now) {
     uint32_t cyc = (now + 700u) % 2000u;
-    if (cyc >= 1400u) return; /* blink off */
+    if (cyc >= 1400u) return; /* off for the rest of the cycle */
+    int lvl = 16;
+    if (cyc < 200u) lvl = kmo_fade_in_level(cyc, 200u);
+    else if (cyc > 1200u) lvl = kmo_fade_out_level(cyc - 1200u, 200u);
     char buf[12];
     memcpy(buf, "ENTERING", 8);
     int i = 8;
@@ -130,7 +156,7 @@ static void mp_enter_text(kso_canvas_t *c, uint32_t now) {
     for (int d = 0; d < dots && i < 11; d++) buf[i++] = '.';
     buf[i] = '\0';
     kso_fill_rect(c, 0, 114, 64, 14, false);
-    kso_draw_text_centered(c, 32, 117, buf, true);
+    mp_dither_text_centered(c, 32, 117, buf, lvl);
 }
 
 static void mp_render_right(kso_canvas_t *c, const kso_state_t *s) {

@@ -13,7 +13,9 @@
  * retracting with ease-in at the end of the press window — a staggered
  * entrance and exit instead of everything appearing on one frame. The
  * reputation bar eases toward its new fill on each press. Scroll and mote
- * periods are quantized to 100 ms frames.
+ * periods are quantized to 100 ms frames. The result-box sparkle and the
+ * drifting motes fade through the 4x4 Bayer matrix (kmo_dither_px /
+ * kmo_fade_*_level) instead of hard on/off blinks.
  */
 #include "oled_canvas.h"
 #include "kso_motion.h"
@@ -156,12 +158,19 @@ static void vl_render_right(kso_canvas_t *c, const kso_state_t *s) {
         kso_hline(c, 51 - w, 49 + i + dy, w * 2 + 1, true);
     }
     kso_draw_text_centered(c, 51, 60, "1E", true);
-    if (((s->now_ms / 300u) & 1u) == 0u) kso_px(c, 55, 43, true);
+    /* result-box sparkle breathes through the Bayer matrix (800 ms cycle)
+       instead of a hard on/off blink */
+    uint32_t sbt = s->now_ms % 800u;
+    int slvl = sbt < 400u ? kmo_fade_in_level(sbt, 400u)
+                          : kmo_fade_out_level(sbt - 400u, 400u);
+    kmo_dither_px(c, 55, 43, slvl);
 
-    /* sparkle motes drift up along the bottom of the panel */
+    /* sparkle motes drift up along the bottom of the panel, dissolving
+       through the Bayer matrix as they rise */
     for (int i = 0; i < 6; i++) {
         uint32_t t = s->now_ms / 200u + (uint32_t)i * 11u;
-        kso_px(c, 6 + (int)(t % 50u), 84 - (int)(t % 18u), true);
+        int mlvl = (int)((18u - (t % 18u)) * 16u / 18u);
+        kmo_dither_px(c, 6 + (int)(t % 50u), 84 - (int)(t % 18u), mlvl);
     }
 
     /* reputation bar from total presses; eases to the new fill on each press */

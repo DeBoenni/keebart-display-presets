@@ -12,12 +12,64 @@
  * Right: an original emitter schematic with broken concentric rings, vane
  *        tabs selected by CTRL/SHIFT/ALT/GUI, a scanning contact, an 8-segment
  *        field column, lock alarms, and layer/last-key labels.
+ *
+ * Motion: ease-in/ease-out pair on the hero event. HERO: dart impact — the
+ * incoming dart accelerates (ease_in) into the dome, a dim anticipation pip
+ * marks the contact point 100 ms early, the flare fades through a 4x4 Bayer
+ * dither, and the deflection trail ricochets out with ease_out, lingering
+ * 100 ms past the flare (follow-through); the flare itself fades on
+ * ease_in through the dither. SUPPORT: dome rings, emitter rings and the
+ * orbit contact spin on 100 ms-quantized rates; the lock-alarm rays
+ * alternate on a 100 ms per-lock stagger. TEXTURE: sand drift and the
+ * traveler's scarf move on slow quantized sines. The three trails are
+ * offset by 700 ms so their impacts never overlap — preserving exactly one
+ * hero per frame. All durations are multiples of 100 ms.
  */
 #include "oled_canvas.h"
 
 #define DOME_CX 32
 #define DOME_CY 108
 #define DEFLECT_MS 700u
+
+/* --- Motion helpers (docs/oled-poc/MOTION_SPEC.md) --- */
+
+/* 4x4 Bayer ordered-dither matrix; pixel painted if threshold < level. */
+static const uint8_t BAYER4[16] = {
+     0,  8,  2, 10,
+    12,  4, 14,  6,
+     3, 11,  1,  9,
+    15,  7, 13,  5
+};
+
+/* Ordered-dither pixel: level 0..16 simulates opacity on the 1-bit panel. */
+static inline void dither_px(kso_canvas_t *c, int x, int y, int level, bool on) {
+    if (level <= 0) return;
+    if (level >= 16 ||
+        BAYER4[((unsigned)y & 3u) * 4u + ((unsigned)x & 3u)] < (uint8_t)level)
+        kso_px(c, x, y, on);
+}
+
+/* t in [0,256] -> [0,256]: fast start, gentle settle (enters/landings). */
+static inline int ease_out(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    return (kso_sin32((uint32_t)((t * 8) / 256)) * 256) / 127;
+}
+
+/* t in [0,256] -> [0,256]: gentle start, fast end (exits). */
+static inline int ease_in(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    return 256 - ease_out(256 - t);
+}
+
+/* t in [0,256] -> [0,256]: symmetric S-curve (moves/repositions). */
+
+/* Elapsed time as 0..256 progress over a 100 ms-quantized duration. */
+static inline int progress256(uint32_t elapsed_ms, uint32_t duration_ms) {
+    if (duration_ms == 0u || elapsed_ms >= duration_ms) return 256;
+    return (int)(elapsed_ms * 256u / duration_ms);
+}
 
 typedef struct {
     int16_t start_x, start_y;
@@ -81,14 +133,24 @@ static void deflect_point(const DuneTrail *tr, int t, int *x, int *y) {
 static void impact_star(kso_canvas_t *c, int x, int y, uint32_t age,
                         int energy, uint32_t seed) {
     int inner = 2 + energy / 4;
-    kso_fill_circle(c, x, y, 1 + energy / 5, true);
+    /* Bayer fade: the flare thins out through the dither on ease_in (exits
+     * accelerate away) as it ages. */
+    int level = 16 - (ease_in(progress256(age, 400u)) * 16) / 256;
+    if (level < 0) level = 0;
+    if (level >= 8) kso_fill_circle(c, x, y, 1 + energy / 5, true);
+    else dither_px(c, x, y, level, true);
     for (uint32_t i = 0; i < 8u; i++) {
         uint32_t dir = i * 4u + (seed & 3u);
         int dx = kso_sin32(dir);
         int dy = kso_sin32(dir + 8u);
-        int outer = inner + 2 + (int)((i + age / 60u) & 1u);
-        kso_line(c, x + dx * inner / 127, y + dy * inner / 127,
-                 x + dx * outer / 127, y + dy * outer / 127, true);
+        int outer = inner + 2 + (int)((i + age / 100u) & 1u);
+        int x0 = x + dx * inner / 127;
+        int y0 = y + dy * inner / 127;
+        int x1 = x + dx * outer / 127;
+        int y1 = y + dy * outer / 127;
+        dither_px(c, x0, y0, level, true);
+        dither_px(c, (x0 + x1) / 2, (y0 + y1) / 2, level, true);
+        dither_px(c, x1, y1, level, true);
     }
 }
 
@@ -111,9 +173,14 @@ static void draw_trail(kso_canvas_t *c, const DuneTrail *tr,
     }
 
     uint32_t phase = (now_ms + tr->offset_ms) % tr->period_ms;
-    uint32_t hit_ms = (uint32_t)tr->period_ms * 55u / 100u;
+    /* Impact time quantized to a 100 ms frame boundary. */
+    uint32_t hit_ms = ((uint32_t)tr->period_ms * 55u / 100u + 50u) / 100u * 100u;
     if (phase < hit_ms) {
-        int t = (int)(phase * 100u / hit_ms);
+        /* Anticipation: a dim pip marks the contact point 100 ms early. */
+        if (phase + 100u >= hit_ms)
+            dither_px(c, tr->hit_x, tr->hit_y, 6, true);
+        /* Ease-in approach: the dart accelerates into the dome. */
+        int t = ease_in(progress256(phase, hit_ms)) * 100 / 256;
         for (int tail = 2; tail >= 0; tail--) {
             int tt = t - tail * 8;
             if (tt < 0) continue;
@@ -129,11 +196,13 @@ static void draw_trail(kso_canvas_t *c, const DuneTrail *tr,
     }
 
     uint32_t age = phase - hit_ms;
-    if (age < 180u + (uint32_t)energy * 15u) {
+    if (age < 200u + (uint32_t)energy * 100u) {
         impact_star(c, tr->hit_x, tr->hit_y, age, energy, tr->seed);
     }
-    if (age < DEFLECT_MS) {
-        int t = (int)(age * 100u / DEFLECT_MS);
+    /* Follow-through: the deflection trail lingers 100 ms past DEFLECT_MS. */
+    if (age < DEFLECT_MS + 100u) {
+        /* Ease-out deflection: fast ricochet, gentle settle. */
+        int t = ease_out(progress256(age, DEFLECT_MS)) * 100 / 256;
         for (int tail = 5; tail >= 0; tail--) {
             int tt = t - tail * 9;
             if (tt < 0 || (tail != 0 && ((tail + (int)tr->seed) & 1) != 0)) {
@@ -151,7 +220,7 @@ static void draw_trail(kso_canvas_t *c, const DuneTrail *tr,
 static void draw_dome(kso_canvas_t *c, uint32_t now_ms, int energy) {
     int rx = 28 + energy / 4;
     int ry = 58 + energy / 2;
-    uint32_t dash_rate = (uint32_t)(170 - energy * 8);
+    uint32_t dash_rate = 300u - (uint32_t)(energy / 3) * 100u;
     for (uint32_t ring = 0; ring < 2u; ring++) {
         int ring_rx = rx - (int)ring * 5;
         int ring_ry = ry - (int)ring * 7;
@@ -179,8 +248,8 @@ static void draw_sand(kso_canvas_t *c, uint32_t now_ms, int energy) {
         int x = (int)((h >> 24) % 64u);
         int y = i < 6u ? 110 + (int)((h >> 16) % 8u)
                        : 16 + (int)((h >> 16) % 82u);
-        int drift = kso_sin32(now_ms / 170u + i * 4u) * (2 + energy / 2) / 127;
-        if ((i + now_ms / 220u) % 5u != 0u) kso_px(c, x + drift, y, true);
+        int drift = kso_sin32(now_ms / 200u + i * 4u) * (2 + energy / 2) / 127;
+        if ((i + now_ms / 200u) % 5u != 0u) kso_px(c, x + drift, y, true);
     }
 }
 
@@ -201,7 +270,7 @@ static void draw_traveler(kso_canvas_t *c, uint32_t now_ms, int energy) {
     kso_fill_rect(c, 34, 118, 4, 2, true);
 
     /* A small geometric scarf moves more vigorously with typing energy. */
-    int sway = kso_sin32(now_ms / 220u) * (1 + energy / 2) / 127;
+    int sway = kso_sin32(now_ms / 200u) * (1 + energy / 2) / 127;
     kso_line(c, 38, 96, 43 + sway, 98, true);
     kso_line(c, 43 + sway, 98, 41 + sway, 103, true);
 }
@@ -246,15 +315,15 @@ static void draw_spokes(kso_canvas_t *c) {
 
 static void emitter_ring(kso_canvas_t *c, int rx, int ry, uint32_t ring,
                          uint32_t now_ms, int energy) {
-    uint32_t rate = (uint32_t)(260 - energy * 12);
+    uint32_t rate = 300u - (uint32_t)(energy / 3) * 100u;
     uint32_t spin = now_ms / rate + ring * 3u;
-    int pulse = kso_sin32(now_ms / 160u + ring * 4u) * (energy / 2) / 127;
+    int pulse = kso_sin32(now_ms / 200u + ring * 4u) * (energy / 2) / 127;
     rx += pulse;
     ry += pulse;
     for (uint32_t p = 0; p < 32u; p++) {
         uint32_t q = p + spin;
         if ((q + ring * 3u) % 11u < 2u) continue;
-        if ((q + now_ms / 110u) % 3u == 0u) continue;
+        if ((q + now_ms / 100u) % 3u == 0u) continue;
         int x = 23 + kso_sin32(q) * rx / 127;
         int y = 41 + kso_sin32(q + 8u) * ry / 127;
         kso_px(c, x, y, true);
@@ -288,7 +357,7 @@ static void draw_emitter(kso_canvas_t *c, const kso_state_t *s, int energy) {
     kso_fill_circle(c, 23, 41, energy >= 6 ? 2 : 1, true);
 
     /* A bright contact and two tail dots orbit the outer broken ring. */
-    uint32_t orbit_rate = (uint32_t)(180 - energy * 8);
+    uint32_t orbit_rate = 300u - (uint32_t)(energy / 3) * 100u;
     uint32_t phase = s->now_ms / orbit_rate + 3u;
     for (int tail = 2; tail >= 0; tail--) {
         uint32_t q = phase - (uint32_t)tail;
@@ -320,7 +389,7 @@ static void draw_lock_alarms(kso_canvas_t *c, const kso_state_t *s) {
         else kso_rect(c, x, 85, 12, 11, true);
         kso_draw_text(c, x + 4, 87, label, !active);
         if (active) {
-            int ray = ((s->now_ms / 140u + (uint32_t)i) & 1u) != 0u ? 2 : 3;
+            int ray = ((s->now_ms / 100u + (uint32_t)i) & 1u) != 0u ? 2 : 3;
             kso_px(c, x + 2, 85 - ray, true);
             kso_px(c, x + 9, 85 - ray, true);
             kso_px(c, x + 5, 84 - ray, true);

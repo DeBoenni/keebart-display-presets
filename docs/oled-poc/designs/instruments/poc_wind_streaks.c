@@ -12,8 +12,32 @@
  *        grass at the foot of the panel.
  * Right: four scrolling dune contours, a gust marker on the top ridge, and an
  *        eight-bar speed ladder on one baseline.
+ *
+ * Motion: the wind drift, dune scroll and grass sway are continuous loops
+ *         and stay linear per spec (the sanctioned use of linear). HERO =
+ *         streaks with Bayer-dithered ghost trails; SUPPORT = gust marker
+ *         (sine glide, eased at both edges, instead of a linear wrap) and
+ *         the speed ladder (dithered crests); TEXTURE = motes (dithered
+ *         twinkle) and grass. Streaks ride a slight perpendicular sine bob
+ *         (arc layer). All durations are multiples of 100 ms.
  */
 #include "oled_canvas.h"
+
+/* --- Motion language (docs/oled-poc/MOTION_SPEC.md) -----------------------
+ * Ghost trails, twinkle and ladder crests fade via 4x4 Bayer ordered
+ * dithering; the gust marker glides on a sine. Continuous loops (drift,
+ * scroll, sway) stay linear per spec. All durations are multiples of 100 ms.
+ */
+static const uint8_t BAYER4[16] = {
+     0,  8,  2, 10,
+    12,  4, 14,  6,
+     3, 11,  1,  9,
+    15,  7, 13,  5
+};
+
+static bool dither_on(int x, int y, int opacity) {
+    return BAYER4[(y & 3) * 4 + (x & 3)] < opacity;
+}
 
 #define STREAKS 10
 #define MOTES 14
@@ -32,8 +56,10 @@ static uint32_t hash32(uint32_t v) {
    further back, so a wind line reads as a body moving, not as a dash. */
 static void streak(kso_canvas_t *c, int x, int y, int len, uint32_t seed) {
     for (int i = 0; i < len; i++) kso_px(c, x + i, y, true);
-    for (int i = 0; i < 6; i++) {
-        if (((seed + (uint32_t)i) & 1u) == 0u) kso_px(c, x - 3 - i * 2, y, true);
+    /* ghost trail: Bayer-dithered density falls off behind the body instead
+     * of binary dotted dashes */
+    for (int i = 0; i < 8; i++) {
+        if (dither_on(x - 1 - i, y, 16 - i * 2)) kso_px(c, x - 1 - i, y, true);
     }
     kso_hline(c, x - 20 - (int)(seed % 4u), y + (int)((seed >> 3) & 1u), 2, true);
 }
@@ -44,7 +70,9 @@ static void streaks(kso_canvas_t *c, uint32_t t, int count) {
     for (int i = 0; i < count; i++) {
         uint32_t h = hash32((uint32_t)i * 2654435761u + 19u);
         int len = 5 + (int)((h >> 5) % 16u);
-        int y = 8 + (int)((h >> 11) % 88u);
+        /* slight perpendicular sine bob: streaks ride an arc, not a rail */
+        int y = 8 + (int)((h >> 11) % 88u) +
+                (kso_sin32(t / 90u + (uint32_t)i * 5u) * 2) / 127;
         uint32_t per = 6u + (h >> 23) % 7u;
         int x = (int)((t / per + h % 88u) % ((uint32_t)KSO_WIDTH + 40u)) - 40;
         streak(c, x, y, len, h);
@@ -57,7 +85,9 @@ static void motes(kso_canvas_t *c, uint32_t t) {
         uint32_t h = hash32((uint32_t)i * 40503u + 71u);
         int x = (int)((t / (7u + (h >> 28) * 3u) + h % 62u) % (uint32_t)KSO_WIDTH);
         int y = 6 + (int)((h >> 9) % 100u) + kso_sin32(t / 3u + (uint32_t)i) / 32;
-        kso_px(c, x, y, true);
+        /* twinkle: dithered density breathes on a slow sine */
+        int op = 8 + (kso_sin32(t / 70u + (uint32_t)i * 3u) + 127) * 8 / 254;
+        if (dither_on(x, y, op)) kso_px(c, x, y, true);
     }
 }
 
@@ -88,7 +118,9 @@ static void dune(kso_canvas_t *c, int base_y, int amp, uint32_t phase) {
 /* Gust marker: a caret that rides the top ridge. The ridge sine is evaluated at
    the marker column, so the caret sits on the crest instead of floating. */
 static void gust_marker(kso_canvas_t *c, uint32_t t, uint32_t phase, int base_y, int amp) {
-    int x = (int)((t / 11u) % (uint32_t)KSO_WIDTH);
+    /* the caret glides on a sine (eased at both edges) instead of wrapping
+     * linearly across the panel */
+    int x = (kso_sin32(t / 90u) + 127) * ((int)KSO_WIDTH - 1) / 254;
     int y = base_y + kso_sin32(phase + (uint32_t)x * 2u) * amp / 127;
     kso_px(c, x, y - 2, true);
     kso_px(c, x - 1, y - 1, true);
@@ -106,7 +138,13 @@ static void ladder(kso_canvas_t *c, uint32_t wpm) {
         int hmax = 6 + i * 3;
         int lit = hmax * level / 120;
         kso_hline(c, x, 122, 5, true);
-        if (lit > 0) kso_fill_rect(c, x, 122 - lit, 5, lit, true);
+        if (lit > 0) {
+            kso_fill_rect(c, x, 122 - lit, 5, lit, true);
+            /* soft dithered crest so the bar melts into the air */
+            for (int i = 0; i < 5; i++) {
+                if (dither_on(x + i, 122 - lit - 1, 8)) kso_px(c, x + i, 122 - lit - 1, true);
+            }
+        }
     }
 }
 

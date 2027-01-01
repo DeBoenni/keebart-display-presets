@@ -2,10 +2,11 @@
 /*
  * PoC 75 — "Hammer Strike" (OLED 64x128, Sofle Choc Pro).
  *
- * Events mode: redraw on key/status changes. Each press starts a 140 ms
- * accelerating hammer drop; the bolt, shock ring and cracks then dither out
- * over 400 ms. Idle bob is sampled from now_ms on each redraw. All artwork
- * is original geometric pixel art and every frame is stateless/deterministic.
+ * Events mode: redraw on key/status changes. Each press runs an 800 ms eased
+ * strike: a 200 ms ease-out wind-up (anticipation), a 200 ms ease-in drop
+ * into the ground, a 100 ms impact hold, then a 400 ms Bayer-dithered effect
+ * fade. Idle bob is sampled from now_ms on each redraw. All artwork is
+ * original geometric pixel art and every frame is stateless/deterministic.
  *
  * Left:  a blocky rect-head war hammer swings down, strikes the ground and
  *        eases back to its hovering rest pose. A jagged bolt, expanding
@@ -13,13 +14,23 @@
  * Right: a geometric storm cloud bobs over a hashed city skyline. Its charge
  *        drop becomes the same bolt on the same press timeline; TOTAL HITS
  *        counts left_presses + right_presses. Drizzle uses sine motion.
+ *
+ * Motion: hero = the hammer drop (ease-in) and impact ring (ease-out);
+ *         support = bolt, cracks, charge drop; texture = cloud bob, drizzle,
+ *         skyline windows. Anticipation: 200 ms ease-out wind-up raises the
+ *         hammer before the drop. Follow-through: ground cracks trail the
+ *         shock ring by one 100 ms frame and the hammer recovery blends the
+ *         idle bob back in. Fades use 4x4 Bayer dithering; every duration is
+ *         a multiple of 100 ms.
  */
 #include "oled_canvas.h"
 
-#define STRIKE_SWING_MS 140u
-#define STRIKE_FADE_MS  400u
-#define STRIKE_HOLD_MS  100u
-#define STRIKE_TOTAL_MS (STRIKE_SWING_MS + STRIKE_FADE_MS)
+#define STRIKE_WINDUP_MS 200u
+#define STRIKE_SWING_MS  200u
+#define STRIKE_HOLD_MS   100u
+#define STRIKE_FADE_MS   400u
+#define STRIKE_IMPACT_MS (STRIKE_WINDUP_MS + STRIKE_SWING_MS)
+#define STRIKE_TOTAL_MS  (STRIKE_IMPACT_MS + STRIKE_FADE_MS)
 
 #define HAMMER_START_TOP  (-18)
 #define HAMMER_IDLE_TOP   56
@@ -28,6 +39,71 @@
 
 #define BOLT_W 16
 #define BOLT_H 28
+
+/* --- Motion language (docs/oled-poc/MOTION_SPEC.md) ----------------------
+ * Easing on the 32-step sine table, t in [0,256] -> [0,256]; Bayer 4x4
+ * ordered dither simulates opacity on the 1-bit panel.
+ * ------------------------------------------------------------------------ */
+static const uint8_t BAYER4[16] = {
+     0,  8,  2, 10,
+    12,  4, 14,  6,
+     3, 11,  1,  9,
+    15,  7, 13,  5
+};
+
+static int ease_out(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    return (kso_sin32((uint32_t)((t * 8) / 256)) * 256) / 127;
+}
+
+static int ease_in(int t) {
+    return 256 - ease_out(256 - t);
+}
+
+static int ease_in_out(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    return 128 - (kso_sin32((uint32_t)((t * 16) / 256) + 8u) * 128) / 127;
+}
+
+/* Lit when the ordered Bayer threshold is below level (0..16). */
+static void dither_px(kso_canvas_t *c, int x, int y, int level) {
+    if (level <= 0) return;
+    if (level >= 16 ||
+        BAYER4[((unsigned)y & 3u) * 4u + ((unsigned)x & 3u)] < (unsigned)level) {
+        kso_px(c, x, y, true);
+    }
+}
+
+/* Mask blit whose pixels thin out with a Bayer fade at level 0..16. */
+static void blit_mask_dithered(kso_canvas_t *c, int x, int y, int w, int h,
+                               const uint8_t *rows, int level) {
+    int stride = (w + 7) / 8;
+    for (int j = 0; j < h; j++) {
+        for (int i = 0; i < w; i++) {
+            if ((rows[j * stride + (i >> 3)] & (uint8_t)(0x80u >> (i & 7))) != 0u) {
+                dither_px(c, x + i, y + j, level);
+            }
+        }
+    }
+}
+
+/* Bayer-dithered line; pixels thin out as level drops from 16 to 0. */
+static void dither_line(kso_canvas_t *c, int x0, int y0, int x1, int y1, int level) {
+    int dx = x1 - x0;
+    int dy = y1 - y0;
+    int ax = dx < 0 ? -dx : dx;
+    int ay = dy < 0 ? -dy : dy;
+    int steps = ax > ay ? ax : ay;
+    if (steps == 0) {
+        dither_px(c, x0, y0, level);
+        return;
+    }
+    for (int i = 0; i <= steps; i++) {
+        dither_px(c, x0 + dx * i / steps, y0 + dy * i / steps, level);
+    }
+}
 
 /* Eight-bit deterministic hash, used for placement and 1-bit dither fades. */
 static uint32_t hash32(uint32_t n) {
@@ -42,34 +118,9 @@ static uint32_t press_age(const kso_state_t *s) {
 }
 
 static bool strike_effect(uint32_t age, uint32_t *effect_ms) {
-    if (age < STRIKE_SWING_MS || age >= STRIKE_TOTAL_MS) return false;
-    *effect_ms = age - STRIKE_SWING_MS;
+    if (age < STRIKE_IMPACT_MS || age >= STRIKE_TOTAL_MS) return false;
+    *effect_ms = age - STRIKE_IMPACT_MS;
     return true;
-}
-
-static int iabs(int v) {
-    return v < 0 ? -v : v;
-}
-
-/* A line whose pixels thin out deterministically as fade approaches 255. */
-static void fade_line(kso_canvas_t *c, int x0, int y0, int x1, int y1,
-                      uint32_t fade, uint32_t seed) {
-    int dx = x1 - x0;
-    int dy = y1 - y0;
-    int ax = iabs(dx);
-    int ay = iabs(dy);
-    int steps = ax > ay ? ax : ay;
-    if (steps == 0) {
-        if (hash32(seed) >= fade) kso_px(c, x0, y0, true);
-        return;
-    }
-    for (int i = 0; i <= steps; i++) {
-        int x = x0 + dx * i / steps;
-        int y = y0 + dy * i / steps;
-        if (hash32((uint32_t)i * 13u + seed * 101u) >= fade) {
-            kso_px(c, x, y, true);
-        }
-    }
 }
 
 /* Original 16x28 jagged bolt, row-major MSB-first 1bpp. */
@@ -104,34 +155,27 @@ static const uint8_t BOLT[BOLT_H * 2] = {
     0x80, 0x00  /* 27 #............... */
 };
 
-/* Full flash first, then whole pixel rows drop out on a hashed fade. */
+/* Full flash for 100 ms, then the bolt Bayer-fades out over 300 ms. */
 static void draw_bolt(kso_canvas_t *c, int x, int y, uint32_t effect_ms) {
     if (effect_ms >= STRIKE_FADE_MS) return;
-    if (effect_ms < 70u) {
-        kso_blit_mask(c, x, y, BOLT_W, BOLT_H, BOLT, true);
-        return;
-    }
-    uint32_t fade = effect_ms * 255u / STRIKE_FADE_MS;
-    for (int row = 0; row < BOLT_H; row++) {
-        if (hash32((uint32_t)row * 17u + 503u) >= fade) {
-            kso_blit_mask(c, x, y + row, BOLT_W, 1, BOLT + row * 2, true);
-        }
-    }
+    int level = effect_ms < 100u ? 16
+              : 16 - (int)((effect_ms - 100u) * 16u / (STRIKE_FADE_MS - 100u));
+    blit_mask_dithered(c, x, y, BOLT_W, BOLT_H, BOLT, level);
 }
 
-/* Expanding elliptical ground ring; 32 sine samples keep it integer-only. */
+/* Expanding elliptical ground ring; ease-out expansion, Bayer fade-out. */
 static void shock_ring(kso_canvas_t *c, int cx, int cy, uint32_t effect_ms) {
-    uint32_t fade = effect_ms * 255u / STRIKE_FADE_MS;
-    int rx = 4 + (int)(effect_ms * 26u / STRIKE_FADE_MS);
-    int ry = 1 + (int)(effect_ms * 6u / STRIKE_FADE_MS);
+    int level = 16 - (int)(effect_ms * 16u / STRIKE_FADE_MS);
+    int grow = ease_out((int)(effect_ms * 256u / STRIKE_FADE_MS));
+    int rx = 4 + grow * 26 / 256;
+    int ry = 1 + grow * 6 / 256;
     for (int i = 0; i < 32; i++) {
-        if (hash32((uint32_t)i * 19u + 7u) < fade) continue;
         int x = cx + kso_sin32((uint32_t)i) * rx / 127;
         int y = cy + kso_sin32((uint32_t)i + 8u) * ry / 127;
-        kso_px(c, x, y, true);
-        if (effect_ms < 180u) {
-            kso_px(c, x + 1, y, true);
-            kso_px(c, x, y + 1, true);
+        dither_px(c, x, y, level);
+        if (effect_ms < 200u) {
+            dither_px(c, x + 1, y, level);
+            dither_px(c, x, y + 1, level);
         }
     }
 }
@@ -149,33 +193,40 @@ static const int8_t CRACKS[8][6] = {
 };
 
 static void ground_cracks(kso_canvas_t *c, uint32_t effect_ms) {
-    uint32_t fade = effect_ms * 255u / STRIKE_FADE_MS;
+    /* Follow-through: cracks trail the shock ring by one 100 ms frame. */
+    if (effect_ms < 100u) return;
+    uint32_t fade_ms = effect_ms - 100u;
+    int level = 16 - (int)(fade_ms * 16u / STRIKE_FADE_MS);
     for (int i = 0; i < 8; i++) {
         const int8_t *k = CRACKS[i];
-        fade_line(c, 32 + k[0], GROUND_Y + k[1],
-                  32 + k[2], GROUND_Y + k[3], fade, (uint32_t)i * 2u);
-        fade_line(c, 32 + k[2], GROUND_Y + k[3],
-                  32 + k[4], GROUND_Y + k[5], fade, (uint32_t)i * 2u + 1u);
+        dither_line(c, 32 + k[0], GROUND_Y + k[1],
+                    32 + k[2], GROUND_Y + k[3], level);
+        dither_line(c, 32 + k[2], GROUND_Y + k[3],
+                    32 + k[4], GROUND_Y + k[5], level);
     }
 }
 
-/* Hammer y position: accelerate down, hold impact, then ease back to bob. */
+/* Hammer y position on an eased timeline: ease-out wind-up (anticipation),
+ * ease-in drop into the ground, 100 ms impact hold, then an ease-in-out
+ * recovery that blends the idle bob back in (follow-through). */
 static int hammer_top(const kso_state_t *s, uint32_t age) {
-    int bob = kso_sin32(s->now_ms / 420u) * 4 / 127;
+    int bob = kso_sin32(s->now_ms / 400u) * 4 / 127;
     if (age >= STRIKE_TOTAL_MS) return HAMMER_IDLE_TOP + bob;
-    if (age < STRIKE_SWING_MS) {
-        uint32_t t = age;
-        uint32_t travel = (uint32_t)(HAMMER_IMPACT_TOP - HAMMER_START_TOP);
-        return HAMMER_START_TOP +
-               (int)(travel * t * t / (STRIKE_SWING_MS * STRIKE_SWING_MS));
+    if (age < STRIKE_WINDUP_MS) {
+        int t = ease_out((int)(age * 256u / STRIKE_WINDUP_MS));
+        return HAMMER_IDLE_TOP + (HAMMER_START_TOP - HAMMER_IDLE_TOP) * t / 256;
     }
-    uint32_t effect_ms = age - STRIKE_SWING_MS;
+    if (age < STRIKE_IMPACT_MS) {
+        int t = ease_in((int)((age - STRIKE_WINDUP_MS) * 256u / STRIKE_SWING_MS));
+        return HAMMER_START_TOP + (HAMMER_IMPACT_TOP - HAMMER_START_TOP) * t / 256;
+    }
+    uint32_t effect_ms = age - STRIKE_IMPACT_MS;
     if (effect_ms < STRIKE_HOLD_MS) return HAMMER_IMPACT_TOP;
 
     uint32_t recover = effect_ms - STRIKE_HOLD_MS;
     uint32_t recover_ms = STRIKE_FADE_MS - STRIKE_HOLD_MS;
-    int lift = (int)((uint32_t)(HAMMER_IMPACT_TOP - HAMMER_IDLE_TOP) *
-                     recover / recover_ms);
+    int t = ease_in_out((int)(recover * 256u / recover_ms));
+    int lift = (HAMMER_IMPACT_TOP - HAMMER_IDLE_TOP) * t / 256;
     int blended_bob = bob * (int)recover / (int)recover_ms;
     return HAMMER_IMPACT_TOP - lift + blended_bob;
 }
@@ -244,7 +295,7 @@ static void draw_skyline(kso_canvas_t *c) {
 
 static void draw_drips(kso_canvas_t *c, uint32_t now_ms, int cloud_top) {
     for (int i = 0; i < 3; i++) {
-        uint32_t phase = now_ms / 240u + (uint32_t)i * 8u;
+        uint32_t phase = now_ms / 200u + (uint32_t)i * 8u;
         int dy = (kso_sin32(phase) + 127) * 5 / 254;
         kso_vline(c, 17 + i * 15, cloud_top + 25 + dy, 3, true);
     }
@@ -284,8 +335,10 @@ static void render_right(kso_canvas_t *c, const kso_state_t *s) {
 
     if (struck) {
         draw_bolt(c, 24, cloud_top + 24, effect_ms);
-    } else if (age < STRIKE_SWING_MS) {
-        int charge_y = cloud_top + 24 + (int)(age * 18u / STRIKE_SWING_MS);
+    } else if (age < STRIKE_IMPACT_MS) {
+        /* Charge drop accelerates (ease-in) into the bolt. */
+        int t = ease_in((int)(age * 256u / STRIKE_IMPACT_MS));
+        int charge_y = cloud_top + 24 + t * 18 / 256;
         kso_fill_rect(c, 32, charge_y, 2, 4, true);
     } else {
         draw_drips(c, s->now_ms, cloud_top);

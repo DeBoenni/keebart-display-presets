@@ -12,11 +12,61 @@
  *        and a checkerboard repulsor palm whose glow densifies with WPM.
  * Right: gauntlet close-up with a spinning palm emitter, recent-typing charge
  *        bar, modifier pips, and scrolling SYSTEMS ONLINE status.
+ *
+ * Motion: decelerate (ease-out) family on the power-trace segments and the
+ *         crest fade-in. Hero = the tracing armor outline and reactor core;
+ *         support = eye-slit under-glow, staggered gauntlet fingers, charge
+ *         bar; texture = counter-rotating dither rings and palm halo.
+ *         Anticipation: reactor rings contract 1 px during the final 100 ms
+ *         of the 5200 ms cycle before the re-trace. Follow-through: the
+ *         chevron crest Bayer-fades in over 200 ms after the helmet outline
+ *         lands, and the four fingers stagger in 100 ms apart (cap 500 ms).
+ *         All durations are multiples of 100 ms; fades use 4x4 Bayer dither.
  */
 #include "oled_canvas.h"
 
 #define ARMOR_CYCLE_MS 5200u
 #define ARMOR_DRAW_MS  1800u
+#define ARMOR_ANTIC_MS  100u
+
+/* --- Motion language (docs/oled-poc/MOTION_SPEC.md) ----------------------
+ * Ease-out: quarter-sine decelerate, t in [0,256] -> [0,256].
+ * Bayer 4x4 ordered dither simulates opacity on the 1-bit panel.
+ * ------------------------------------------------------------------------ */
+static const uint8_t BAYER4[16] = {
+     0,  8,  2, 10,
+    12,  4, 14,  6,
+     3, 11,  1,  9,
+    15,  7, 13,  5
+};
+
+static int ease_out(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    return (kso_sin32((uint32_t)((t * 8) / 256)) * 256) / 127;
+}
+
+/* Lit when the ordered Bayer threshold is below level (0..16). */
+static void dither_px(kso_canvas_t *c, int x, int y, int level) {
+    if (level <= 0) return;
+    if (level >= 16 ||
+        BAYER4[((unsigned)y & 3u) * 4u + ((unsigned)x & 3u)] < (unsigned)level) {
+        kso_px(c, x, y, true);
+    }
+}
+
+/* Mask blit whose pixels thin out with a Bayer fade at level 0..16. */
+static void blit_mask_dithered(kso_canvas_t *c, int x, int y, int w, int h,
+                               const uint8_t *rows, int level) {
+    int stride = (w + 7) / 8;
+    for (int j = 0; j < h; j++) {
+        for (int i = 0; i < w; i++) {
+            if ((rows[j * stride + (i >> 3)] & (uint8_t)(0x80u >> (i & 7))) != 0u) {
+                dither_px(c, x + i, y + j, level);
+            }
+        }
+    }
+}
 
 /* Trace each segment in order, including a partial segment while power rises. */
 static void draw_progress_path(kso_canvas_t *c, const int8_t (*segments)[4],
@@ -33,7 +83,8 @@ static void draw_progress_path(kso_canvas_t *c, const int8_t (*segments)[4],
             kso_line(c, x0, y0, x1, y1, true);
         } else if (phase > start) {
             uint32_t span = end - start;
-            int t = (int)((phase - start) * 128u / span);
+            /* Ease-out per segment: the trace lands and settles, not linear. */
+            int t = ease_out((int)((phase - start) * 256u / span)) / 2;
             int x = x0 + (x1 - x0) * t / 128;
             int y = y0 + (y1 - y0) * t / 128;
             kso_line(c, x0, y0, x, y, true);
@@ -165,8 +216,8 @@ static void draw_byte(kso_canvas_t *c, int x, int y, uint8_t value) {
 static void repulsor_palm(kso_canvas_t *c, int cx, int cy,
                           uint8_t wpm, uint32_t now_ms) {
     int density = 1 + (int)(wpm / 16u);
-    int radius = 8 + kso_sin32(now_ms / 170u) * 2 / 127;
-    uint32_t tick = now_ms / 140u;
+    int radius = 8 + kso_sin32(now_ms / 200u) * 2 / 127;
+    uint32_t tick = now_ms / 100u;
     if (density > 8) density = 8;
     for (int dy = -10; dy <= 10; dy++) {
         for (int dx = -10; dx <= 10; dx++) {
@@ -197,7 +248,10 @@ static void repulsor_palm(kso_canvas_t *c, int cx, int cy,
 
 static void render_left(kso_canvas_t *c, const kso_state_t *s) {
     uint32_t phase = power_phase(s->now_ms);
-    uint32_t chest_phase = phase > 220u ? phase - 220u : 0u;
+    uint32_t chest_phase = phase > 200u ? phase - 200u : 0u;
+    /* Anticipation: 100 ms counter-move — the reactor rings contract 1 px
+     * before the cycle re-traces, telegraphing the next power-up. */
+    int antic = phase >= ARMOR_CYCLE_MS - ARMOR_ANTIC_MS ? 1 : 0;
     int energy = armor_energy(s);
 
     kso_draw_text(c, 2, 2, "ARMOR", true);
@@ -207,17 +261,27 @@ static void render_left(kso_canvas_t *c, const kso_state_t *s) {
     draw_progress_path(c, HELMET_PATH,
                        (unsigned)(sizeof(HELMET_PATH) / sizeof(HELMET_PATH[0])),
                        phase);
-    if (phase > 700u) {
-        kso_blit_mask(c, 27, 20, 11, 5, ARMOR_CREST, true);
+    /* Follow-through: the crest Bayer-fades in over 200 ms once the helmet
+     * outline completes, settling one beat after the hero trace lands. */
+    if (phase >= ARMOR_DRAW_MS) {
+        uint32_t fade = phase - ARMOR_DRAW_MS;
+        int level = fade >= 200u ? 16 : (int)(fade * 15u / 200u) + 1;
+        blit_mask_dithered(c, 27, 20, 11, 5, ARMOR_CREST, level);
     }
     eye_slit(c, 31, false, s->mods != 0u);
     eye_slit(c, 31, true, s->mods != 0u);
+    if (s->mods != 0u) {
+        /* Support layer: dithered under-glow densifies with typing energy. */
+        for (int x = 17; x <= 46; x++) {
+            dither_px(c, x, 37, 2 + energy);
+        }
+    }
 
     draw_progress_path(c, CHEST_PATH,
                        (unsigned)(sizeof(CHEST_PATH) / sizeof(CHEST_PATH[0])),
                        chest_phase);
-    dither_ring(c, 32, 78, 14, s->now_ms / 75u, 4 + energy, 1u);
-    dither_ring(c, 32, 78, 10, 0u - s->now_ms / 105u, 3 + energy, 2u);
+    dither_ring(c, 32, 78, 14 - antic, s->now_ms / 100u, 4 + energy, 1u);
+    dither_ring(c, 32, 78, 10 - antic, 0u - s->now_ms / 100u, 3 + energy, 2u);
     kso_fill_circle(c, 32, 78, 5, true);
     kso_fill_circle(c, 32, 78, 3, false);
     kso_fill_circle(c, 32, 78, energy >= 6 ? 2 : 1, true);
@@ -242,7 +306,7 @@ static void gauntlet_fingers(kso_canvas_t *c, uint32_t phase) {
         int y = FINGERS[i][1];
         int w = FINGERS[i][2];
         int h = FINGERS[i][3];
-        if (phase < 250u + (uint32_t)i * 160u) continue;
+        if (phase < 200u + (uint32_t)i * 100u) continue;
         kso_round_rect(c, x, y, w, h, 3, true);
         kso_hline(c, x + 2, y + h / 2, w - 4, true);
         kso_vline(c, x + w / 2, y + 3, 4, true);
@@ -252,6 +316,7 @@ static void gauntlet_fingers(kso_canvas_t *c, uint32_t phase) {
 static void render_right(kso_canvas_t *c, const kso_state_t *s) {
     uint32_t phase = power_phase(s->now_ms);
     int charge = repulsor_charge(s);
+    int antic = phase >= ARMOR_CYCLE_MS - ARMOR_ANTIC_MS ? 1 : 0;
 
     kso_draw_text_centered(c, 32, 2, "GAUNTLET", true);
     for (unsigned i = 0; i < 4u; i++) {
@@ -266,8 +331,8 @@ static void render_right(kso_canvas_t *c, const kso_state_t *s) {
     draw_progress_path(c, GAUNTLET_PATH,
                        (unsigned)(sizeof(GAUNTLET_PATH) / sizeof(GAUNTLET_PATH[0])),
                        phase);
-    dither_ring(c, 32, 64, 15, 0u - s->now_ms / 85u, 2 + charge / 6, 5u);
-    dither_ring(c, 32, 64, 11, s->now_ms / 65u, 2 + charge / 8, 7u);
+    dither_ring(c, 32, 64, 15 - antic, 0u - s->now_ms / 100u, 2 + charge / 6, 5u);
+    dither_ring(c, 32, 64, 11 - antic, s->now_ms / 100u, 2 + charge / 8, 7u);
     kso_fill_circle(c, 32, 64, 6, true);
     kso_fill_circle(c, 32, 64, 4, false);
     kso_fill_circle(c, 32, 64, charge >= 36 ? 2 : 1, true);

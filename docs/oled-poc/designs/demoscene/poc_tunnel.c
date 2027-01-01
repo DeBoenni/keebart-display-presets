@@ -6,7 +6,7 @@
  * (state, now_ms), so the same inputs always render the same frame.
  *
  * Full-screen polar field around the centre (32, 64): concentric ring
- * bands ((r2 >> 5) - now_ms/60, lit 4 of 8) expand outward like a zooming
+ * bands ((r2 >> 5) - phase, lit 4 of 8) expand outward like a zooming
  * tunnel, while 16 angular spokes (5 of 16 lit, one sector per 800 ms)
  * rotate through them. A pixel is lit when ring XOR spoke, weaving the
  * warp grid. Angles come from an octant split of |dx| vs |dy|, no atan.
@@ -15,16 +15,45 @@
  *
  * Left:  tunnel + "HYPERSPACE // <layer>" marquee at the top.
  * Right: tunnel + flight HUD: WPM digits, total keys, crosshair ticks.
+ *
+ * Motion: ring phase quantized to 100ms frames. Hero event: every 6000ms
+ * the tunnel surges — a 100ms pull-in of the bands (anticipation) then an
+ * ease-out burst of +8 ring steps over 400ms (kmo_ease_out), held until
+ * the next cycle; cumulative surges keep the wrap seamless. Texture: the
+ * far throat of the tunnel (r2 < 512) fades via Bayer dither (level 10)
+ * for depth haze. Follow-through: the ship's engine glow decays over
+ * 300ms (kmo_fade_out_level) after typing stops instead of cutting out.
+ * All timings are multiples of 100ms.
  */
 #include "oled_canvas.h"
+#include "kso_motion.h"
 
 #define TUNNEL_CX 32
 #define TUNNEL_CY 64
 #define TUNNEL_R2_MAX 4096
 
-/* Ring band: subtracting now_ms/60 makes the bands travel outward. */
+/* Eased warp surge every 6000ms. Profile sampled at 100ms frames:
+ * 0 -> -1 (anticipation pull-in) -> +8 eased (burst) -> hold. Cumulative
+ * surges keep the cycle wrap seamless; the return may wrap negative and
+ * callers rely on mod-8 arithmetic (& 7) which stays exact. */
+static uint32_t tunnel_surge(uint32_t now) {
+    uint32_t cycle = now % 6000u;
+    uint32_t surges = now / 6000u;
+    int extra;
+    if (cycle < 100u) {
+        extra = -(int)(kmo_ease_out(cycle, 100u) / 1000u);
+    } else if (cycle < 500u) {
+        extra = -1 + (int)(kmo_ease_out(cycle - 100u, 400u) * 9u / 1000u);
+    } else {
+        extra = 8;
+    }
+    return (uint32_t)((int)(surges * 8u) + extra);
+}
+
+/* Ring band: subtracting the quantized phase (plus surge) makes the bands
+ * travel outward. */
 static bool ring_lit(int r2, uint32_t now_ms) {
-    uint32_t phase = (uint32_t)(r2 >> 5) - now_ms / 60u;
+    uint32_t phase = (uint32_t)(r2 >> 5) - (now_ms / 100u + tunnel_surge(now_ms));
     return (phase & 7u) < 4u;
 }
 
@@ -52,7 +81,8 @@ static bool spoke_lit(unsigned sector, uint32_t now_ms) {
     return ((sector + now_ms / 800u) & 15u) < 5u;
 }
 
-/* Full-screen tunnel field, then the dark 8x8 cockpit window. */
+/* Full-screen tunnel field, then the dark 8x8 cockpit window.
+ * Texture: the far throat (r2 < 512) is Bayer-dithered for depth haze. */
 static void draw_tunnel(kso_canvas_t *c, uint32_t now_ms) {
     for (int y = 0; y < (int)KSO_HEIGHT; y++) {
         for (int x = 0; x < (int)KSO_WIDTH; x++) {
@@ -62,19 +92,28 @@ static void draw_tunnel(kso_canvas_t *c, uint32_t now_ms) {
             if (r2 > TUNNEL_R2_MAX) continue; /* beyond the tunnel mouth */
             bool ring = ring_lit(r2, now_ms);
             bool spoke = spoke_lit(sector_of(dx, dy), now_ms);
-            kso_px(c, x, y, ring != spoke);
+            bool lit = ring != spoke;
+            if (lit && r2 < 512) kmo_dither_px(c, x, y, 10);
+            else kso_px(c, x, y, lit);
         }
     }
     kso_fill_rect(c, TUNNEL_CX - 4, TUNNEL_CY - 4, 8, 8, false);
 }
 
-/* Small ship in the cockpit window: chevron + spine, engine glows while typing. */
+/* Small ship in the cockpit window: chevron + spine, engine glows while
+ * typing and decays over 300ms after the last press (follow-through). */
 static void draw_ship(kso_canvas_t *c, const kso_state_t *s) {
     kso_line(c, TUNNEL_CX, TUNNEL_CY - 4, TUNNEL_CX - 3, TUNNEL_CY + 1, true);
     kso_line(c, TUNNEL_CX, TUNNEL_CY - 4, TUNNEL_CX + 3, TUNNEL_CY + 1, true);
     kso_vline(c, TUNNEL_CX, TUNNEL_CY - 3, 6, true);
     if (s->wpm > 0u) {
-        kso_px(c, TUNNEL_CX, TUNNEL_CY + 3, (s->now_ms / 120u & 1u) != 0u);
+        kso_px(c, TUNNEL_CX, TUNNEL_CY + 3, (s->now_ms / 100u & 1u) != 0u);
+    } else if (s->last_press_ms != 0u && s->now_ms >= s->last_press_ms) {
+        uint32_t since = s->now_ms - s->last_press_ms;
+        if (since < 300u) {
+            kmo_dither_px(c, TUNNEL_CX, TUNNEL_CY + 3,
+                          kmo_fade_out_level(since, 300u));
+        }
     }
 }
 

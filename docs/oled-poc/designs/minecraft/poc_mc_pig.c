@@ -9,9 +9,12 @@
  *
  * Motion pass (kso_motion.h): floating hearts now rise on an ease-in-out
  * arc, sway on a sine curve, and accelerate away (ease-in) before wrapping,
- * keeping their 500 ms stagger. The chicken peck runs a 600 ms cycle with an
- * anticipation lift, an ease-in strike, a ground hold, and an ease-out
- * return. Tail-wag and wool-ripple periods are quantized to 100 ms frames.
+ * keeping their 500 ms stagger; each heart also fades in and out through the
+ * 4x4 Bayer matrix (kmo_dither_px / kmo_fade_*_level) at the ends of its
+ * rise instead of popping at the wrap. The chicken peck runs a 600 ms cycle
+ * with an anticipation lift, an ease-in strike, a ground hold, and an
+ * ease-out return. Tail-wag and wool-ripple periods are quantized to 100 ms
+ * frames.
  */
 #include "oled_canvas.h"
 #include "kso_motion.h"
@@ -103,7 +106,18 @@ static void pg_render_left(kso_canvas_t *c, const kso_state_t *s) {
             } else {
                 hy = 44 - 14 * kmo_ease_in(age - 700u, 400u) / 1000;
             }
-            kso_blit_mask(c, hx, hy, 7, 6, PG_HEART, true);
+            /* heart fades in/out through the Bayer matrix at the ends of
+               its rise instead of popping at the wrap */
+            int lvl = age < 100u ? kmo_fade_in_level(age, 100u)
+                    : age > 1000u ? kmo_fade_out_level(age - 1000u, 100u)
+                    : 16;
+            for (int r = 0; r < 6; r++) {
+                for (int b = 0; b < 7; b++) {
+                    if (PG_HEART[r] & (uint8_t)(0x80u >> b)) {
+                        kmo_dither_px(c, hx + b, hy + r, lvl);
+                    }
+                }
+            }
         }
     }
 

@@ -11,9 +11,22 @@
  * Left:  four rooftop silhouettes with hashed lit-window dither. A tiny
  *        masked figure follows a dotted pendulum arc; its straight web line
  *        alternates between the left and right rooftop anchors each half-swing.
- * Right: a steep zip line between two towers. The courier climbs hand over
- *        hand with alternating sine-driven reaches and a small body sway.
- *        A three-digit WPM readout sits at the bottom.
+ * Right: a steep zip line between two towers. The courier travels hand over
+ *        hand on an eased round trip (up, then back down) with alternating
+ *        sine-driven reaches and a small body sway — replacing the old linear
+ *        climb and its wrap-around teleport. A three-digit WPM readout sits
+ *        at the bottom.
+ *
+ * Motion: ease-in-out on the zip round trip; ease-out on the trailing web
+ *         fade; ease-in press boost on the period. Hero = the courier's
+ *         swing/zip travel; support = web lines and hand reaches; texture =
+ *         window twinkle and facade dither. Anticipation: the figure crouches
+ *         1 px during the 100 ms before each swing reversal. Follow-through:
+ *         the previous anchor's web line lingers one 100 ms frame, Bayer-
+ *         fading out, after each anchor switch. Stagger: lit windows twinkle
+ *         on staggered 100 ms ticks. Continuous oscillator divisors (hand
+ *         reach, sway) follow the spec's continuous-loop exception; all
+ *         discrete durations are multiples of 100 ms.
  */
 #include "oled_canvas.h"
 
@@ -22,27 +35,84 @@
 #define WEB_ZIP_BOTTOM 92
 #define WEB_ZIP_STEPS 64
 
+/* --- Motion language (docs/oled-poc/MOTION_SPEC.md) ----------------------
+ * Easing on the 32-step sine table, t in [0,256] -> [0,256]; Bayer 4x4
+ * ordered dither simulates opacity on the 1-bit panel.
+ * ------------------------------------------------------------------------ */
+static const uint8_t BAYER4[16] = {
+     0,  8,  2, 10,
+    12,  4, 14,  6,
+     3, 11,  1,  9,
+    15,  7, 13,  5
+};
+
+static int ease_out(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    return (kso_sin32((uint32_t)((t * 8) / 256)) * 256) / 127;
+}
+
+static int ease_in(int t) {
+    return 256 - ease_out(256 - t);
+}
+
+static int ease_in_out(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    return 128 - (kso_sin32((uint32_t)((t * 16) / 256) + 8u) * 128) / 127;
+}
+
+/* Lit when the ordered Bayer threshold is below level (0..16). */
+static void dither_px(kso_canvas_t *c, int x, int y, int level) {
+    if (level <= 0) return;
+    if (level >= 16 ||
+        BAYER4[((unsigned)y & 3u) * 4u + ((unsigned)x & 3u)] < (unsigned)level) {
+        kso_px(c, x, y, true);
+    }
+}
+
+/* Bayer-dithered line; pixels thin out as level drops from 16 to 0. */
+static void dither_line(kso_canvas_t *c, int x0, int y0, int x1, int y1, int level) {
+    int dx = x1 - x0;
+    int dy = y1 - y0;
+    int ax = dx < 0 ? -dx : dx;
+    int ay = dy < 0 ? -dy : dy;
+    int steps = ax > ay ? ax : ay;
+    if (steps == 0) {
+        dither_px(c, x0, y0, level);
+        return;
+    }
+    for (int i = 0; i <= steps; i++) {
+        dither_px(c, x0 + dx * i / steps, y0 + dy * i / steps, level);
+    }
+}
+
 /* Deterministic 8-bit hash for window lights and facade dither. */
 static uint32_t web_hash(uint32_t i) {
     return (i * 2654435761u + 97u) >> 24;
 }
 
-/* Higher WPM and a recent press both shorten the animation period. */
+/* Higher WPM and a recent press both shorten the animation period; the
+ * shortening is quantized to whole 100 ms frames and the press boost eases
+ * in on an ease-in curve. */
 static uint32_t web_period(const kso_state_t *s) {
     uint32_t wpm = s->wpm;
     if (wpm > 120u) wpm = 120u;
 
-    uint32_t period = 1500u - wpm * 5u;
+    uint32_t period = 1500u - (wpm / 20u) * 100u;
     uint32_t age = s->now_ms - s->last_press_ms;
     if (s->last_press_ms != 0u && age < 1200u) {
-        period -= 240u * (1200u - age) / 1200u;
+        int remaining = (int)((1200u - age) * 256u / 1200u);
+        period -= (uint32_t)(ease_in(remaining) * 2 / 256) * 100u;
     }
-    if (period < 650u) period = 650u;
+    if (period < 700u) period = 700u;
     return period;
 }
 
-/* Solid facade, dark window pockets, then deterministic lit-window pixels. */
-static void web_building(kso_canvas_t *c, int x, int top, int w, uint32_t seed) {
+/* Solid facade, dark window pockets, then deterministic lit-window pixels
+ * that twinkle on staggered 100 ms ticks (texture layer). */
+static void web_building(kso_canvas_t *c, int x, int top, int w, uint32_t seed,
+                         uint32_t now_ms) {
     kso_fill_rect(c, x, top, w, WEB_FLOOR_Y - top, true);
     for (int wy = top + 4; wy < WEB_FLOOR_Y - 2; wy += 5) {
         for (int wx = x + 2; wx < x + w - 2; wx += 4) {
@@ -51,7 +121,9 @@ static void web_building(kso_canvas_t *c, int x, int top, int w, uint32_t seed) 
             if ((h & 3u) != 0u) {
                 int lx = wx + (int)((h >> 2) & 1u);
                 int ly = wy + (int)((h >> 3) & 1u);
-                kso_px(c, lx, ly, true);
+                if ((now_ms / 100u + (uint32_t)(lx + ly)) % 7u != 0u) {
+                    kso_px(c, lx, ly, true);
+                }
             }
         }
     }
@@ -120,21 +192,34 @@ static void web_draw_arc_trail(kso_canvas_t *c) {
 static void render_left(kso_canvas_t *c, const kso_state_t *s) {
     kso_draw_text_centered(c, 32, 2, "WEB SLING", true);
 
-    web_building(c, 0, 68, 13, 1u);
-    web_building(c, 12, 86, 14, 2u);
-    web_building(c, 25, 78, 17, 3u);
-    web_building(c, 41, 68, 23, 4u);
+    web_building(c, 0, 68, 13, 1u, s->now_ms);
+    web_building(c, 12, 86, 14, 2u, s->now_ms);
+    web_building(c, 25, 78, 17, 3u, s->now_ms);
+    web_building(c, 41, 68, 23, 4u, s->now_ms);
     web_draw_arc_trail(c);
 
     uint32_t period = web_period(s);
     uint32_t cycle_pos = s->now_ms % period;
+    uint32_t half = period / 2u;
+    uint32_t phase_in_half = cycle_pos % half;
     uint32_t phase = cycle_pos * 32u / period;
     int swing = kso_sin32(phase);
     int x = 32 + swing * 24 / 127;
-    int y = web_arc_y(x);
-    int anchor_x = cycle_pos < period / 2u ? 8 : 56;
+    /* Anticipation: 1 px crouch during the 100 ms before each direction
+     * reversal at the swing extremes. */
+    int dip = phase_in_half >= half - 100u ? 1 : 0;
+    int y = web_arc_y(x) + dip;
+    int anchor_x = cycle_pos < half ? 8 : 56;
+    int prev_anchor_x = cycle_pos < half ? 56 : 8;
     int hand_x = x + 4;
     int hand_y = y - 7;
+
+    /* Follow-through: the previous anchor's web line lingers one 100 ms
+     * frame after each anchor switch, Bayer-fading out. */
+    if (phase_in_half < 100u) {
+        int level = (256 - ease_out((int)(phase_in_half * 256u / 100u))) * 16 / 256;
+        dither_line(c, prev_anchor_x, 66, hand_x, hand_y, level);
+    }
 
     /* Straight web segment, raised arm and a trailing free arm. */
     web_contrast_line(c, anchor_x, 66, hand_x, hand_y);
@@ -165,8 +250,8 @@ static void web_draw_wpm(kso_canvas_t *c, uint8_t wpm) {
 static void render_right(kso_canvas_t *c, const kso_state_t *s) {
     kso_draw_text_centered(c, 32, 2, "ZIP VIEW", true);
 
-    web_building(c, 1, 94, 13, 5u);
-    web_building(c, 50, 30, 14, 6u);
+    web_building(c, 1, 94, 13, 5u, s->now_ms);
+    web_building(c, 50, 30, 14, 6u, s->now_ms);
 
     /* A steep line strung between the two rooftop anchors. */
     web_contrast_line(c, 10, WEB_ZIP_BOTTOM, 54, WEB_ZIP_BOTTOM - WEB_ZIP_STEPS);
@@ -175,7 +260,17 @@ static void render_right(kso_canvas_t *c, const kso_state_t *s) {
 
     uint32_t zip_period = web_period(s) * 2u;
     uint32_t zip_pos = s->now_ms % zip_period;
-    int progress = (int)(zip_pos * WEB_ZIP_STEPS / zip_period);
+    uint32_t zip_half = zip_period / 2u;
+    /* Hero move: eased round trip — ease-in-out climb up, then back down —
+     * replacing the linear climb and its wrap-around teleport. */
+    int progress;
+    if (zip_pos < zip_half) {
+        progress = ease_in_out((int)(zip_pos * 256u / zip_half)) *
+                   WEB_ZIP_STEPS / 256;
+    } else {
+        progress = ease_in_out((int)((zip_period - zip_pos) * 256u / zip_half)) *
+                   WEB_ZIP_STEPS / 256;
+    }
     int hx = web_zip_x(progress);
     int hy = WEB_ZIP_BOTTOM - progress;
 

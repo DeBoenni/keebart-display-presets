@@ -12,6 +12,13 @@
  * Right: a hull-surface pan scrolls hashed rows of greeble rectangles past
  *        fixed rails. The registry marquee shows layer_name as the ship name;
  *        FLEET STATUS and a fixed-width VEL/WPM readout report velocity.
+ *
+ * Motion: ease-in-out on escort crossings (accelerate in, decelerate out)
+ * with perpendicular sine arcs so escorts curve rather than slide straight.
+ * Hero = capital ship hull (slow sine drift + bob, the dominant mass).
+ * Support = three escort dots (eased arcs, staggered phases). Texture =
+ * starfield with Bayer-dithered twinkle (stars fade via ordered dither
+ * rather than binary blink). All durations quantized to 100ms.
  */
 #include "oled_canvas.h"
 
@@ -20,6 +27,28 @@
 #define PAN_Y 24
 #define PAN_H 70
 #define PAN_ROW_H 16u
+
+/* ---- Motion utilities (MOTION_SPEC.md): easing + Bayer dither ---- */
+
+static const uint8_t BAYER4[16] = {
+     0,  8,  2, 10,
+    12,  4, 14,  6,
+     3, 11,  1,  9,
+    15,  7, 13,  5
+};
+
+/* t in [0,256] -> [0,256]: symmetric S-curve (moves/repositions). */
+static int ease_in_out(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    int s = kso_sin32((uint32_t)((t * 16) / 256 + 24)); /* -127..127 */
+    return (s + 127) * 256 / 254;
+}
+
+/* Bayer-dithered pixel test: on if threshold < opacity (0..16). */
+static bool dither_px(int x, int y, int opacity) {
+    return (int)BAYER4[(y & 3) * 4 + (x & 3)] < opacity;
+}
 
 /* Deterministic unsigned hash for stars, light phases, and hull greebles. */
 static uint32_t hash32(uint32_t n) {
@@ -107,9 +136,14 @@ static void draw_starfield(kso_canvas_t *c, uint32_t now_ms) {
         int y = 20 + (int)((h >> 16) % 94u);
         uint32_t phase = (h >> 8) & 15u;
 
-        if (((now_ms / 240u + phase) & 7u) == 0u) continue;
+        /* Bayer twinkle: stars fade through ordered dither densities instead
+         * of binary on/off — texture layer, subliminal ambient life. */
+        uint32_t blink = (now_ms / 240u + phase) & 7u;
+        int opacity = 16 - (int)(blink * 2u);
+        if (opacity < 4) opacity = 4;
+        if (!dither_px(x, y, opacity)) continue;
         kso_px(c, x, y, true);
-        if ((h & 31u) == 0u) {
+        if ((h & 31u) == 0u && opacity > 12) {
             kso_px(c, x - 1, y, true);
             kso_px(c, x + 1, y, true);
             kso_px(c, x, y - 1, true);
@@ -154,11 +188,23 @@ static void draw_ship(kso_canvas_t *c, uint32_t now_ms) {
     draw_running_lights(c, sx, sy, now_ms);
 }
 
+/* Three escort dots crossing the lower half.
+ * Motion: support layer — each crossing eases in-out (accelerates from the
+ * edge, decelerates off the far side) with a perpendicular sine arc so the
+ * path curves. Phases are staggered so only one escort moves boldly at once. */
 static void draw_escorts(kso_canvas_t *c, uint32_t now_ms) {
     for (uint32_t i = 0u; i < 3u; i++) {
-        uint32_t pos = (now_ms / (90u + i * 25u) + i * 29u) % 80u;
-        int x = i == 1u ? 71 - (int)pos : (int)pos - 8;
-        int y = 82 + (int)i * 11 + kso_sin32(now_ms / 280u + i * 9u) * 4 / 127;
+        uint32_t period = 900u + i * 250u;
+        uint32_t t = (now_ms + i * 300u) % period;
+        int progress = (int)(t * 256u / period);
+        int eased = ease_in_out(progress);
+        int span = 80;
+        int raw_x = (eased * span) / 256 - 8;
+        int x = i == 1u ? 71 - raw_x : raw_x;
+        /* Arc: perpendicular sine offset peaks mid-crossing. */
+        int arc = (kso_sin32((uint32_t)(progress * 16 / 256) + i * 5u) * 4) / 127;
+        int y = 82 + (int)i * 11 + arc
+                + kso_sin32(now_ms / 280u + i * 9u) * 4 / 127;
         int trail_x = i == 1u ? x + 1 : x - 1;
 
         kso_px(c, x, y, true);

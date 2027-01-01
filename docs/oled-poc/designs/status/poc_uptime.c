@@ -3,20 +3,96 @@
  * PoC 30 — "Session Clock" (OLED 64x128, Sofle Choc Pro).
  *
  * Balanced-cadence session instrument: the clock ticks continuously, so the
- * panel redraws a few times per second. Pure function of now_ms + state —
- * the same now_ms renders the identical frame (no statics at all). The
- * blinking colon, the KPM sparkline phase and the scan dashes advance with
- * now_ms; wpm only scales the sparkline amplitude (intensity, never layout)
- * and typing recency comes from last_press_ms.
+ * panel redraws a few times per second. Pure function of now_ms + state plus
+ * small change clocks for the eased beats — the same now_ms renders the
+ * identical frame. The breathing colon, the KPM sparkline phase and the scan
+ * dashes advance with now_ms; wpm only scales the sparkline amplitude
+ * (intensity, never layout) and typing recency comes from last_press_ms.
  *
- * Left:  big mm:ss session clock since power-on (colon blinks every 500 ms)
- *        and a 32-column KPM sparkline, plus last key and an "AGO x.xS"
- *        recency readout.
+ * Left:  big mm:ss session clock since power-on (colon breathes through a
+ *        Bayer fade) and a 32-column KPM sparkline, plus last key and an
+ *        "AGO x.xS" recency readout.
  * Right: layer pill, total / L / R key counters with mini split bars, big
  *        WPM digits, a moving scan-dash line and the same AGO readout with a
- *        blink dot.
+ *        breathing dot.
+ *
+ * Motion: ease-out family for every discrete beat; linear phase is reserved
+ *         for the continuous loops (sparkline wave, scan dashes) per spec.
+ *         Hero:    the mini split bars — on each press they take a 100 ms
+ *                  anticipation retract, then ease to the new share over
+ *                  300 ms.
+ *         Support: the clock colon and the recency dot breathe through Bayer
+ *                  ramps (200 ms ramps on a 1000 ms period) instead of binary
+ *                  blinks; the big WPM digits dip 1 px for 100 ms
+ *                  (anticipation) then slide up 2 px over 200 ms; the layer
+ *                  pill Bayer-refreshes over 200 ms starting 100 ms after a
+ *                  layer change (follow-through).
+ *         Texture: the sparkline wave and scan dashes (slow loops).
+ *         All durations are multiples of 100 ms.
  */
 #include "oled_canvas.h"
+
+#define UP_BAR_MS   300u
+#define UP_WPM_MS   200u
+#define UP_FADE_MS  200u
+#define UP_DELAY_MS 100u
+
+/* 4x4 Bayer matrix for 1-bit fades (MOTION_SPEC.md). */
+static const uint8_t BAYER4[16] = {
+     0,  8,  2, 10,
+    12,  4, 14,  6,
+     3, 11,  1,  9,
+    15,  7, 13,  5
+};
+
+/* Bayer-dithered pixel test for fade level 0..16 (16 = fully solid). */
+static bool fade_hit(int x, int y, int level) {
+    if (level <= 0) return false;
+    if (level >= 16) return true;
+    return BAYER4[((y & 3) << 2) + (x & 3)] < level;
+}
+
+/* t in [0,256] -> eased [0,256]: fast start, gentle settle (spec ease-out). */
+static int ease_out(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    int phase = (t * 8) / 256;
+    return (kso_sin32((uint32_t)phase) * 256) / 127;
+}
+
+/* Generic eased value track: 100 ms anticipation counter-move, then an
+ * ease-out approach to the target over dur_ms. */
+typedef struct {
+    int from;
+    int target;
+    int shown;
+    uint32_t ms;
+    uint8_t primed;
+} ease_track_t;
+
+static int ease_track(ease_track_t *tr, int target, uint32_t now_ms, uint32_t dur_ms) {
+    if (tr->primed == 0u || tr->target != target) {
+        tr->from = tr->primed ? tr->shown : target;
+        tr->target = target;
+        tr->ms = now_ms;
+        tr->primed = 1u;
+    }
+    uint32_t age = now_ms - tr->ms;
+    int dir = (target > tr->from) ? 1 : (target < tr->from ? -1 : 0);
+    int start = tr->from - dir;
+    int shown;
+    if (age < 100u) {
+        shown = start;
+    } else {
+        uint32_t t = age - 100u;
+        if (t > dur_ms) t = dur_ms;
+        int p = ease_out((int)(t * 256u / dur_ms));
+        shown = start + (target - start) * p / 256;
+    }
+    if (shown < 0) shown = 0;
+    tr->shown = shown;
+    return shown;
+}
 
 /* Saturate press counters so products like v*100 stay inside int32. */
 static uint32_t cap_p(uint32_t v) {
@@ -65,7 +141,33 @@ static void draw_big(kso_canvas_t *c, int x, int y, const char *t, int scale, bo
     for (; *t; t++, x += 6 * scale) draw_big_char(c, x, y, *t, scale, on);
 }
 
-/* mm:ss since boot at 2x, minutes wrap at 100, colon blinks every 500 ms. */
+/* Breathe level: 200 ms Bayer ramps on a 1000 ms period. */
+static int breathe_level(uint32_t now_ms) {
+    uint32_t ph = now_ms % 1000u;
+    if (ph < 200u) return (int)(ph * 16u / 200u);
+    if (ph < 500u) return 16;
+    if (ph < 700u) return 16 - (int)((ph - 500u) * 16u / 200u);
+    return 0;
+}
+
+/* Punch the ':' glyph pixels (font columns 1-2, rows 1,2,4,5) through the
+ * Bayer fade so the colon dissolves and re-forms instead of blinking. */
+static void colon_punch(kso_canvas_t *c, int x, int y, int scale, int level) {
+    static const uint8_t ROWS[4] = { 1u, 2u, 4u, 5u };
+    for (int col = 1; col <= 2; col++) {
+        for (int r = 0; r < 4; r++) {
+            for (int dx = 0; dx < scale; dx++) {
+                for (int dy = 0; dy < scale; dy++) {
+                    int px = x + col * scale + dx;
+                    int py = y + (int)ROWS[r] * scale + dy;
+                    if (!fade_hit(px, py, level)) kso_px(c, px, py, false);
+                }
+            }
+        }
+    }
+}
+
+/* mm:ss since boot at 2x, minutes wrap at 100, colon breathes via Bayer. */
 static void draw_clock(kso_canvas_t *c, int cx, int y, uint32_t now_ms) {
     uint32_t total = now_ms / 1000u;
     uint32_t mm = total / 60u;
@@ -78,21 +180,22 @@ static void draw_clock(kso_canvas_t *c, int cx, int y, uint32_t now_ms) {
     buf[3] = (char)('0' + (ss / 10u) % 10u);
     buf[4] = (char)('0' + ss % 10u);
     buf[5] = '\0';
-    bool colon_on = ((now_ms / 500u) & 1u) == 0u;
     int x = cx - big_width(buf, 2) / 2;
+    int x0 = x;
     for (int i = 0; buf[i]; i++, x += 12) {
-        if (buf[i] == ':' && !colon_on) continue;
         draw_big_char(c, x, y, buf[i], 2, true);
     }
+    colon_punch(c, x0 + 2 * 12, y, 2, breathe_level(now_ms));
 }
 
-/* 32-column KPM sparkline; wpm scales the amplitude only, never the layout. */
+/* 32-column KPM sparkline; wpm scales the amplitude only, never the layout.
+ * Continuous wave loop: linear phase, quantized to 200 ms per the spec. */
 static void sparkline(kso_canvas_t *c, uint32_t now_ms, uint8_t wpm) {
     int amp = 4 + (int)wpm / 10;                /* 4..29 */
     kso_hline(c, 2, 78, 60, true);
     for (int i = 0; i < 32; i++) {
         int x = 2 + i * 2;
-        int v = 18 + (kso_sin32(now_ms / 160u + (uint32_t)i * 5u) * amp) / 127;
+        int v = 18 + (kso_sin32(now_ms / 200u + (uint32_t)i * 5u) * amp) / 127;
         if (v < 2) v = 2;
         if (v > 34) v = 34;
         kso_vline(c, x, 78 - v, v, true);
@@ -117,10 +220,11 @@ static void draw_ago(kso_canvas_t *c, int x, int y, const kso_state_t *s) {
     kso_draw_text(c, x, y, buf, true);
 }
 
-/* Short moving dash line — a scan marker that proves the panel is alive. */
+/* Short moving dash line — a scan marker that proves the panel is alive.
+ * Continuous loop: linear phase, quantized to 100 ms. */
 static void scan_dashes(kso_canvas_t *c, int y, uint32_t now_ms) {
     for (int k = 0; k < 7; k++) {
-        int x = (int)((now_ms / 90u + (uint32_t)k * 9u) % 64u);
+        int x = (int)((now_ms / 100u + (uint32_t)k * 9u) % 64u);
         kso_px(c, x, y, true);
         kso_px(c, x, y + 1, true);
     }
@@ -149,18 +253,52 @@ static void render_left(kso_canvas_t *c, const kso_state_t *s) {
     draw_ago(c, 2, 114, s);
 }
 
+/* WPM-change clock for the anticipation dip + slide. */
+static struct {
+    uint32_t wpm;
+    uint32_t ms;
+    uint8_t primed;
+} wpm_trk;
+
+/* Layer-change clock for the pill Bayer refresh. */
+static struct {
+    uint8_t layer;
+    uint32_t ms;
+    uint8_t primed;
+} lay_trk;
+
+static ease_track_t bar_l_trk;
+static ease_track_t bar_r_trk;
+
 static void render_right(kso_canvas_t *c, const kso_state_t *s) {
     kso_draw_text_centered(c, 32, 2, "STATS", true);
     scan_dashes(c, 10, s->now_ms);
 
-    /* layer pill */
-    kso_fill_round_rect(c, 2, 16, 60, 14, 4, true);
+    /* layer pill: Bayer-refreshes over 200 ms starting 100 ms after a layer
+     * change (follow-through) */
+    if (lay_trk.primed == 0u || lay_trk.layer != s->layer) {
+        lay_trk.layer = s->layer;
+        lay_trk.ms = s->now_ms;
+        lay_trk.primed = 1u;
+    }
+    uint32_t lage = s->now_ms - lay_trk.ms;
+    int pill_level = 16;
+    if (lage >= UP_DELAY_MS && lage < UP_DELAY_MS + UP_FADE_MS) {
+        pill_level = (int)((lage - UP_DELAY_MS) * 16u / UP_FADE_MS);
+    } else if (lage < UP_DELAY_MS) {
+        pill_level = 16;
+    }
     const char *nm = s->layer_name[0] ? s->layer_name : "BASE";
     char lb[10];
     int k = 0;
     while (nm[k] && k < 9) { lb[k] = nm[k]; k++; }
     lb[k] = '\0';
-    kso_draw_text_centered(c, 32, 19, lb, false);
+    for (int j = 0; j < 14; j++) {
+        for (int i = 0; i < 60; i++) {
+            if (fade_hit(2 + i, 16 + j, pill_level)) kso_px(c, 2 + i, 16 + j, true);
+        }
+    }
+    kso_draw_text_centered(c, 32, 19, lb, pill_level < 8);
 
     kso_hline(c, 2, 36, 60, true);
 
@@ -176,12 +314,17 @@ static void render_right(kso_canvas_t *c, const kso_state_t *s) {
     kso_draw_text(c, 2, 72, "R", true);
     draw_u32(c, 12, 72, r);
 
-    /* mini split bars next to the L/R counters */
+    /* mini split bars next to the L/R counters: hero eased tracks with a
+     * 100 ms anticipation retract built in */
     kso_rect(c, 28, 59, 34, 6, true);
     kso_rect(c, 28, 73, 34, 6, true);
     if (total > 0u) {
-        int fl = (int)((l * 32u) / total);
-        int fr = (int)((r * 32u) / total);
+        int fl_target = (int)((l * 32u) / total);
+        int fr_target = (int)((r * 32u) / total);
+        if (fl_target > 32) fl_target = 32;
+        if (fr_target > 32) fr_target = 32;
+        int fl = ease_track(&bar_l_trk, fl_target, s->now_ms, UP_BAR_MS);
+        int fr = ease_track(&bar_r_trk, fr_target, s->now_ms, UP_BAR_MS);
         if (fl > 32) fl = 32;
         if (fr > 32) fr = 32;
         if (fl > 0) kso_fill_rect(c, 29, 60, fl, 4, true);
@@ -190,16 +333,36 @@ static void render_right(kso_canvas_t *c, const kso_state_t *s) {
 
     kso_hline(c, 2, 86, 60, true);
     kso_draw_text(c, 2, 94, "WPM", true);
+
+    /* Big WPM digits: 100 ms dip (anticipation), then slide up 2 px into
+     * place over 200 ms on each change. */
+    if (wpm_trk.primed == 0u || wpm_trk.wpm != s->wpm) {
+        wpm_trk.wpm = s->wpm;
+        wpm_trk.ms = s->now_ms;
+        wpm_trk.primed = 1u;
+    }
+    uint32_t wage = s->now_ms - wpm_trk.ms;
+    int dy = 0;
+    if (wage < UP_DELAY_MS) dy = 1;
+    else if (wage < UP_DELAY_MS + UP_WPM_MS) {
+        int p = ease_out((int)((wage - UP_DELAY_MS) * 256u / UP_WPM_MS));
+        dy = ((256 - p) * 2) / 256;
+    }
     char n[4] = {
         (char)('0' + (s->wpm / 100u) % 10u),
         (char)('0' + (s->wpm / 10u) % 10u),
         (char)('0' + s->wpm % 10u),
         '\0'
     };
-    draw_big(c, 32 - big_width(n, 2) / 2, 102, n, 2, true);
+    draw_big(c, 32 - big_width(n, 2) / 2, 102 + dy, n, 2, true);
 
-    /* blink dot + recency readout */
-    if (((s->now_ms / 500u) & 1u) == 0u) kso_fill_rect(c, 2, 118, 4, 7, true);
+    /* breathing dot + recency readout (Bayer ramp instead of binary blink) */
+    int level = breathe_level(s->now_ms);
+    for (int j = 0; j < 7; j++) {
+        for (int i = 0; i < 4; i++) {
+            if (fade_hit(2 + i, 118 + j, level)) kso_px(c, 2 + i, 118 + j, true);
+        }
+    }
     draw_ago(c, 12, 118, s);
 }
 

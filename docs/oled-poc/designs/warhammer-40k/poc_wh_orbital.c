@@ -6,6 +6,15 @@
  * cycles share one clock; typing shortens their period without moving the
  * layout. All artwork is original geometric pixel art, with no stored state.
  *
+ * Motion: ease-in on the strike fall (kinetic acceleration) and all fade-
+ * outs; ease-out on the impact ring, debris throw and smoke rise; Bayer
+ * dither for every fade. HERO: the kinetic strike — accelerating fall with
+ * a tail sampling 100 ms behind, a 3 px warning pip one frame before
+ * impact, then flash + eased ring. SUPPORT: debris and smoke stagger 100 ms
+ * apart (500 ms cap) and outlive the ring (follow-through). TEXTURE:
+ * starfield twinkle and the sweeping reticle (continuous loops). Beat
+ * durations are multiples of 100 ms.
+ *
  * Left:  falling strike streaks hit an original gothic skyline of pointed
  *        spires and blocky hab-stacks. Impacts flash, cast expanding rings,
  *        throw debris, and leave a rising dithered smoke column.
@@ -17,11 +26,46 @@
 #define ORB_LANES 3
 #define ORB_SITE_COUNT 5
 #define ORB_BASE_PERIOD_MS 3600u
-#define ORB_FALL_MS 620u
+#define ORB_FALL_MS 600u
 #define ORB_FX_MS 1600u
 #define ORB_RING_MS 700u
-#define ORB_DEBRIS_MS 950u
+#define ORB_DEBRIS_MS 1000u
 #define ORB_SMOKE_LIFE_MS 1000u
+
+/* --- Motion language (docs/oled-poc/MOTION_SPEC.md) --------------------
+ * Easing helpers on the integer sine, 4x4 Bayer dither for 1-bit fades.
+ * All beat durations are multiples of 100 ms (one frame at 10 fps).
+ * -------------------------------------------------------------------- */
+
+/* 4x4 Bayer matrix: simulated opacity 0..16 on a 1-bit panel. */
+static const uint8_t BAYER4[16] = {
+     0,  8,  2, 10,
+    12,  4, 14,  6,
+     3, 11,  1,  9,
+    15,  7, 13,  5
+};
+
+/* True when pixel (x, y) lights at the given dither opacity (0..16). */
+static bool bayer_lit(int x, int y, int opacity) {
+    if (opacity <= 0) return false;
+    if (opacity >= 16) return true;
+    return BAYER4[(y & 3) * 4 + (x & 3)] < opacity;
+}
+
+/* Ease-out (decelerate into rest): t in [0, 256] -> [0, 256]. */
+static int ease_out(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    int phase = (t * 8) / 256;  /* first quarter of the sine table */
+    return (kso_sin32((uint32_t)phase) * 256) / 127;
+}
+
+/* Ease-in (accelerate away): for exits, fade-outs and gravity falls. */
+static int ease_in(int t) {
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    return 256 - ease_out(256 - t);
+}
 
 typedef struct {
     uint32_t phase;
@@ -156,20 +200,21 @@ static void orb_starfield(kso_canvas_t *c, uint32_t now_ms) {
 static void orb_smoke(kso_canvas_t *c, int cx, int cy, uint32_t age,
                       uint32_t seed) {
     for (uint32_t j = 0; j < 10u; j++) {
-        uint32_t birth = j * 65u;
+        /* Support stagger: puffs are born 100 ms apart, capped at 500 ms. */
+        uint32_t birth = j < 5u ? j * 100u : 500u;
         if (age < birth) continue;
         uint32_t local = age - birth;
         if (local >= ORB_SMOKE_LIFE_MS) continue;
-        int rise = (int)(local * 38u / ORB_SMOKE_LIFE_MS);
+        /* Ease-out rise; Bayer fade replaces the checkerboard blink-out. */
+        int rise = ease_out((int)(local * 256u / ORB_SMOKE_LIFE_MS)) * 38 / 256;
         int spread = 2 + (int)(local / 300u);
         int sway = kso_sin32(local / 100u + j * 3u + seed) * spread / 127;
         int x = cx + sway;
         int y = cy - 2 - rise - (int)(j % 3u);
-        bool on = local < 600u ||
-                  (((unsigned)x + (unsigned)y + local / 80u + j) & 1u) == 0u;
-        if (on) {
+        int opacity = 16 - ease_in((int)(local * 256u / ORB_SMOKE_LIFE_MS)) * 16 / 256;
+        if (bayer_lit(x, y, opacity)) {
             kso_px(c, x, y, true);
-            if (local < 350u && (j & 1u) == 0u) kso_px(c, x + 1, y, true);
+            if (local < 400u && (j & 1u) == 0u) kso_px(c, x + 1, y, true);
         }
     }
 }
@@ -182,13 +227,17 @@ static void orb_debris(kso_canvas_t *c, int cx, int cy, uint32_t age,
         int dx = kso_sin32(direction);
         int dy = kso_sin32(direction + 8u);
         uint32_t speed = 24u + ((seed >> (i & 7u)) & 3u) * 6u;
-        int dist = (int)(age * speed / ORB_DEBRIS_MS);
+        /* Ease-out throw against integer gravity; last 300 ms Bayer-fade. */
+        int dist = ease_out((int)(age * 256u / ORB_DEBRIS_MS)) * (int)speed / 256;
         int x = cx + dx * dist / 127;
         int y = cy + dy * dist / 127 + (int)(age * age / 24000u);
-        bool on = age < 650u || ((age / 70u + i + seed) & 1u) == 0u;
-        if (on) {
+        int opacity = 16;
+        if (age >= 700u) {
+            opacity = 16 - ease_in((int)((age - 700u) * 256u / 300u)) * 16 / 256;
+        }
+        if (bayer_lit(x, y, opacity)) {
             kso_px(c, x, y, true);
-            if (age < 250u) kso_px(c, x + 1, y, true);
+            if (age < 300u) kso_px(c, x + 1, y, true);
         }
     }
 }
@@ -197,22 +246,32 @@ static void orb_impact(kso_canvas_t *c, int cx, int cy, uint32_t age,
                        uint32_t seed) {
     if (age >= ORB_FX_MS) return;
 
-    if (age < 140u) {
-        kso_fill_circle(c, cx, cy, 1 + (int)(age / 35u), true);
+    if (age < 100u) {
+        kso_fill_circle(c, cx, cy, 1 + (int)(age / 50u), true);
         for (uint32_t i = 0; i < 8u; i++) {
             int dx = kso_sin32(i * 4u);
             int dy = kso_sin32(i * 4u + 8u);
-            int inner = 4 + (int)(age / 35u);
+            int inner = 4 + (int)(age / 50u);
             int outer = inner + 4;
             kso_line(c, cx + dx * inner / 127, cy + dy * inner / 127,
                      cx + dx * outer / 127, cy + dy * outer / 127, true);
         }
     }
 
-    if (age < ORB_RING_MS &&
-        (age < 550u || ((age / 70u) & 1u) == 0u)) {
-        int radius = 2 + (int)(age * 20u / ORB_RING_MS);
-        orb_ring(c, cx, cy, radius);
+    if (age < ORB_RING_MS) {
+        /* Ease-out expansion with a Bayer fade over the last 200 ms
+         * replaces the linear grow + hard blink. */
+        int p = ease_out((int)(age * 256u / ORB_RING_MS));
+        int radius = 2 + p * 20 / 256;
+        int opacity = 16;
+        if (age >= 500u) {
+            opacity = 16 - ease_in((int)((age - 500u) * 256u / 200u)) * 16 / 256;
+        }
+        for (uint32_t a = 0; a < 32u; a++) {
+            int x = cx + kso_sin32(a + 8u) * radius / 127;
+            int y = cy + kso_sin32(a) * radius / 127;
+            if (bayer_lit(x, y, opacity)) kso_px(c, x, y, true);
+        }
     }
 
     orb_debris(c, cx, cy, age, seed);
@@ -229,13 +288,22 @@ static uint8_t orb_draw_strike(kso_canvas_t *c, const kso_state_t *s,
 
     if (st.phase < ORB_FALL_MS) {
         int drift = (int)((st.hash >> 16) & 7u) - 3;
-        int remaining = (int)(ORB_FALL_MS - st.phase);
-        int head_y = -6 + (int)((uint32_t)(cy + 6) * st.phase / ORB_FALL_MS);
-        int head_x = cx + remaining * drift / (int)ORB_FALL_MS;
-        uint32_t tail_phase = st.phase > 140u ? st.phase - 140u : 0u;
-        int tail_remaining = (int)(ORB_FALL_MS - tail_phase);
-        int tail_y = -6 + (int)((uint32_t)(cy + 6) * tail_phase / ORB_FALL_MS);
-        int tail_x = cx + tail_remaining * drift / (int)ORB_FALL_MS;
+        /* Ease-in fall: the kinetic strike accelerates into the target; the
+         * tail samples the path 100 ms behind the head (follow-through). */
+        int head_p = ease_in((int)(st.phase * 256u / ORB_FALL_MS));
+        int head_y = -6 + (cy + 6) * head_p / 256;
+        int head_x = cx + (int)(ORB_FALL_MS - st.phase) * drift / (int)ORB_FALL_MS;
+        uint32_t tail_phase = st.phase > 100u ? st.phase - 100u : 0u;
+        int tail_p = ease_in((int)(tail_phase * 256u / ORB_FALL_MS));
+        int tail_y = -6 + (cy + 6) * tail_p / 256;
+        int tail_x = cx + (int)(ORB_FALL_MS - tail_phase) * drift / (int)ORB_FALL_MS;
+        /* Anticipation: a warning pip marks the site one frame before impact
+         * (kept above the roofline so the skyline fill cannot cover it). */
+        if (st.phase >= ORB_FALL_MS - 100u) {
+            kso_px(c, cx, cy - 3, true);
+            kso_px(c, cx - 1, cy - 3, true);
+            kso_px(c, cx + 1, cy - 3, true);
+        }
         kso_line(c, tail_x, tail_y, head_x, head_y, true);
         kso_px(c, head_x + 1, head_y, true);
         kso_px(c, head_x, head_y + 1, true);
@@ -331,7 +399,7 @@ static void render_right(kso_canvas_t *c, const kso_state_t *s) {
 
         uint32_t age = st.phase - ORB_FALL_MS;
         kso_blit_mask(c, mx - 2, my - 2, 5, 5, ORB_X_MASK, true);
-        if (age < 250u) orb_ring(c, mx, my, 4);
+        if (age < 300u) orb_ring(c, mx, my, 4);
         if (age < latest_age) {
             latest_age = age;
             latest_site = (int)st.site;

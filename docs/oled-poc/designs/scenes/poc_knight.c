@@ -19,15 +19,69 @@
  * Right: big 3x move number 1-64, from-to coordinates (e.g. E4>D6), the
  *        WARNSDORFF label, a 64-step progress bar, WPM readout and a blinking
  *        cursor.
+ *
+ * Motion: easing family is symmetric (ease_in_out) for the knight glide,
+ * decelerate (ease_out) for the landing-square fade-in, accelerate
+ * (ease_in) for the aging trail decay.
+ * HERO  = the knight sprite: the sim pre-computes each move's target so the
+ *         sprite can glide toward it over the move interval along a sine
+ *         arc (perpendicular offset, peaking mid-move) with ease-in-out
+ *         spacing, crouching 1 px against the travel direction for the
+ *         first 100 ms of each interval (anticipation / landing
+ *         compression).
+ * SUPPORT = the trail: the landing square fades in through a Bayer density
+ *         ramp over 200 ms after the knight lands (follow-through), recent
+ *         squares stay bright, older dots dim with an ease-in decay as they
+ *         age; the right-half from-to line keeps showing the previous move
+ *         for 100 ms after a landing (follow-through).
+ * TEXTURE = checker board, blinking cursor (200 ms) and KEY=+MOVE hint
+ *           (400 ms) — status blinkers stay binary by design.
+ * All beats are multiples of 100 ms (sim tick 100 ms, move interval
+ * 500 ms at rest down to 100 ms at full typing speed); the glide arc is
+ * the one wow moment.
  */
 #include "oled_canvas.h"
 
-#define TICK_MS 25u
+#define TICK_MS 100u                 /* sim tick, quantized to 100 ms frames */
 #define PERIOD 4096u                  /* ticks per epoch; bounds re-simulation */
 #define BOARD_Y 16
-#define TMS_MIN 120                  /* ms per move at max wpm */
+#define TMS_MIN 100                  /* ms per move at max wpm */
 #define TMS_MAX 500                  /* ms per move at wpm 0 */
 #define MAX_EXTRA 8u                 /* extra moves per render call */
+
+/* --- Motion toolkit (docs/oled-poc/MOTION_SPEC.md) --------------------- */
+/* 4x4 Bayer threshold matrix: pixel (x,y) is lit at opacity `level` (0..16)
+   when BAYER4[(y&3)*4 + (x&3)] < level. Simulated opacity on 1-bit. */
+static const uint8_t BAYER4[16] = {
+     0,  8,  2, 10,
+    12,  4, 14,  6,
+     3, 11,  1,  9,
+    15,  7, 13,  5
+};
+
+/* Easing on the 32-step sine table; t in [0,256] maps to [0,256]. */
+static int ease_out(int t) {          /* decelerate into rest: landings */
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    return (kso_sin32((uint32_t)(t / 32)) * 256) / 127;
+}
+
+static int ease_in(int t) {           /* accelerate away: aging exits */
+    return 256 - ease_out(256 - t);
+}
+
+static int ease_in_out(int t) {       /* symmetric slow ends: glides */
+    if (t <= 0) return 0;
+    if (t >= 256) return 256;
+    return 128 - (kso_sin32((uint32_t)(t / 16) + 8u) * 128) / 127;
+}
+
+/* Ordered-dither gate: is pixel (x,y) lit at opacity level 0..16? */
+static bool dither_px(int x, int y, int level) {
+    if (level <= 0) return false;
+    if (level >= 16) return true;
+    return BAYER4[((y & 3) << 2) + (x & 3)] < (uint8_t)level;
+}
 
 static const int KDX[8] = {1, 2, 2, 1, -1, -2, -2, -1};
 static const int KDY[8] = {-2, -1, 1, 2, 2, 1, -1, -2};
@@ -48,6 +102,7 @@ typedef struct {
     uint8_t path[64];                /* cell indices in visit order */
     int move;                        /* cells visited in the current tour, 1..64 */
     int cx, cy;                      /* current cell */
+    int next;                        /* pre-computed target cell, -1 if none */
     uint32_t seed;
 } kn_t;
 
@@ -115,10 +170,15 @@ static void tour_start(uint32_t seed) {
     G.cx = start % 8;
     G.cy = start / 8;
     G.acc = 0;
+    G.next = choose_move();          /* pre-compute so the render can glide */
 }
 
 static void do_move(void) {
-    int next = choose_move();
+    /* Apply the pre-computed target (pick one if none is pending), then
+       pre-compute the following target. Choosing early is equivalent to
+       choosing late: the visited set cannot change in between, so the
+       Warnsdorff tour is identical. */
+    int next = G.next >= 0 ? G.next : choose_move();
     if (next < 0 || G.move >= 64) {     /* tour done or stuck: start a new one */
         tour_start(hash32(G.seed ^ 0xb5297u));
         return;
@@ -128,6 +188,7 @@ static void do_move(void) {
     G.move++;
     G.cx = next % 8;
     G.cy = next / 8;
+    G.next = choose_move();
 }
 
 static void init_game(uint32_t seed) {
@@ -136,8 +197,9 @@ static void init_game(uint32_t seed) {
 }
 
 static void step_sim(uint8_t wpm) {
-    /* wpm = tour speed */
-    int tms = TMS_MAX - (int)wpm * 4;
+    /* wpm = tour speed; interval quantized to 100 ms frames:
+       500 ms per move at rest down to 100 ms at wpm >= 100 */
+    int tms = TMS_MAX - (int)(wpm / 25u) * 100;
     if (tms < TMS_MIN) tms = TMS_MIN;
     G.acc += TICK_MS;
     while (G.acc >= (uint32_t)tms) {
@@ -212,17 +274,56 @@ static void render_left(kso_canvas_t *c, const kso_state_t *s) {
                 kso_fill_rect(c, cx * 8 + 3, BOARD_Y + cy * 8 + 3, 2, 2, true);
         }
     }
-    /* trail of visited cells: recent moves bright, older ones dots */
+    /* trail of visited cells: the landing square fades in through a Bayer
+       density ramp over 200 ms after the knight lands (follow-through);
+       the previous five stay bright; older dots dim with an ease-in decay
+       as they age (exit) */
     for (int i = 0; i < G.move; i++) {
         int cell = G.path[i];
         int px = cell % 8, py = cell / 8;
-        if (i >= G.move - 6)
+        int age = G.move - 1 - i;                 /* 0 = most recent */
+        if (age == 0) {
+            uint32_t land = G.acc < 200u ? G.acc : 200u;
+            int density = (ease_out((int)(land * 256u / 200u)) * 16) / 256;
+            for (int j = 0; j < 4; j++) {
+                for (int k = 0; k < 4; k++) {
+                    int qx = px * 8 + 2 + k, qy = BOARD_Y + py * 8 + 2 + j;
+                    if (dither_px(qx, qy, density)) kso_px(c, qx, qy, true);
+                }
+            }
+        } else if (age < 6) {
             kso_fill_rect(c, px * 8 + 2, BOARD_Y + py * 8 + 2, 4, 4, true);
-        else
-            kso_px(c, px * 8 + 4, BOARD_Y + py * 8 + 4, true);
+        } else {
+            int d = age - 6;
+            if (d > 14) d = 14;
+            int density = 16 - (ease_in(d * 256 / 14) * 16) / 256;
+            if (dither_px(px * 8 + 4, BOARD_Y + py * 8 + 4, density))
+                kso_px(c, px * 8 + 4, BOARD_Y + py * 8 + 4, true);
+        }
     }
-    /* knight sprite on the current cell */
+    /* Knight sprite (HERO): glides from the current cell toward the
+       pre-computed next cell along a sine arc (perpendicular offset,
+       peaking mid-move) with ease-in-out spacing over the move interval,
+       crouching 1 px against the travel direction for the first 100 ms
+       (anticipation / landing compression). */
+    int tms = TMS_MAX - (int)(s->wpm / 25u) * 100;
+    if (tms < TMS_MIN) tms = TMS_MIN;
     int kx = G.cx * 8 + 1, ky = BOARD_Y + G.cy * 8 + 1;
+    if (G.next >= 0) {
+        int dx = G.next % 8 - G.cx, dy = G.next / 8 - G.cy;
+        int p = (int)(G.acc * 256u / (uint32_t)tms);
+        if (p > 256) p = 256;
+        int e = ease_in_out(p);
+        kx += (dx * 8 * e) / 256;
+        ky += (dy * 8 * e) / 256;
+        int arc = (kso_sin32((uint32_t)(p / 16)) * 2) / 127;   /* -2..2 px */
+        kx += (-dy * arc) / 2;                                 /* perpendicular */
+        ky += (dx * arc) / 2;
+        if (G.acc < 100u) {                   /* anticipation crouch */
+            kx -= dx > 0 ? 1 : (dx < 0 ? -1 : 0);
+            ky -= dy > 0 ? 1 : (dy < 0 ? -1 : 0);
+        }
+    }
     kso_blit_mask(c, kx, ky, 5, 5, KNIGHT, true);
     kso_px(c, kx + 3, ky + 1, false);     /* eye */
 
@@ -259,10 +360,18 @@ static void render_right(kso_canvas_t *c, const kso_state_t *s) {
     }
     if (((s->now_ms / 200u) & 1u) == 0u) kso_px(c, 60, 12, true);  /* blink cursor */
 
-    /* from-to coordinates */
+    /* from-to coordinates; for the first 100 ms after a landing the line
+       still shows the previous move, then updates (follow-through) */
     char a[3], b[3], line[8];
-    int from = (G.move >= 2) ? G.path[G.move - 2] : G.path[0];
-    int to = G.path[G.move - 1];
+    int i_from = G.move - 2, i_to = G.move - 1;
+    if (G.acc < 100u && G.move >= 3) {
+        i_from = G.move - 3;
+        i_to = G.move - 2;
+    }
+    if (i_from < 0) i_from = 0;
+    if (i_to < 0) i_to = 0;
+    int from = G.path[i_from];
+    int to = G.path[i_to];
     cell_name(from, a);
     cell_name(to, b);
     line[0] = a[0]; line[1] = a[1]; line[2] = '-'; line[3] = '>';
@@ -271,10 +380,15 @@ static void render_right(kso_canvas_t *c, const kso_state_t *s) {
 
     kso_draw_text_centered(c, 32, 56, "WARNSDORFF", true);
 
-    /* progress bar over the 64 tour steps */
+    /* progress bar over the 64 tour steps, dithered leading edge */
     kso_rect(c, 2, 70, 60, 6, true);
     int fw = (G.move * 58) / 64;
-    if (fw > 0) kso_fill_rect(c, 3, 71, fw, 4, true);
+    if (fw > 0) {
+        kso_fill_rect(c, 3, 71, fw, 4, true);
+        for (int j = 0; j < 4; j++) {
+            if (dither_px(3 + fw, 71 + j, 8)) kso_px(c, 3 + fw, 71 + j, true);
+        }
+    }
 
     kso_draw_text(c, 2, 84, "WPM", true);
     draw_u32(c, 26, 84, s->wpm);

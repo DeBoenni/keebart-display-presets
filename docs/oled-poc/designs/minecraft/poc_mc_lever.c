@@ -10,6 +10,9 @@
  * Motion: lever arm swings between OFF/ON over 200-300ms using last_press_ms
  * (ease-out-back flip up with overshoot, ease-out drop down). Lamp rays scale
  * in with the same transition. Door snaps binary (restraint — one hero).
+ * The lamp glow and its rays crossfade through the 4x4 Bayer matrix
+ * (kmo_dither_px) driven by the same eased progress instead of snapping
+ * on/off with the state parity.
  */
 #include "oled_canvas.h"
 #include "kso_motion.h"
@@ -76,12 +79,24 @@ static void lv_left(kso_canvas_t *c, const kso_state_t *s) {
     kso_line(c, 29, 86, 46, 42, true);
     if (on) kso_line(c, 30, 87, 47, 43, true);
 
-    /* Lamp: solid glow with rays when ON, hollow ring when OFF.
-     * Ray length scales in with the transition (ease-out-back pop). */
-    if (on) {
-        kso_fill_circle(c, 50, 32, 8, true);
-        kso_fill_circle(c, 50, 32, 5, false);
-        kso_fill_circle(c, 50, 32, 3, true);
+    /* Lamp: ring outline always on; the glow disc and rays crossfade through
+     * the Bayer matrix with the eased transition progress (was a binary
+     * ON/OFF snap). Ray length still scales in with the overshoot pop. */
+    int gprog = prog;
+    if (gprog > 1000) gprog = 1000;
+    if (gprog < 0) gprog = 0;
+    int glow = on ? gprog * 16 / 1000 : 16 - gprog * 16 / 1000;
+    kso_fill_circle(c, 50, 32, 8, true);
+    kso_fill_circle(c, 50, 32, 7, false);
+    kso_px(c, 50, 32, true);
+    if (glow > 0) {
+        for (int dy = -6; dy <= 6; dy++) {
+            for (int dx = -6; dx <= 6; dx++) {
+                if (dx * dx + dy * dy <= 36) kmo_dither_px(c, 50 + dx, 32 + dy, glow);
+            }
+        }
+    }
+    if (on && glow > 0) {
         int r_out = 11 + 3 * prog / 1000; /* 11 → 14, overshoots slightly */
         for (int k = 0; k < 8; k++) {
             uint32_t a = (uint32_t)k * 4u;
@@ -89,12 +104,17 @@ static void lv_left(kso_canvas_t *c, const kso_state_t *s) {
             int y1 = 32 + kso_sin32(a + 8u) * 11 / 127;
             int x2 = 50 + kso_sin32(a) * r_out / 127;
             int y2 = 32 + kso_sin32(a + 8u) * r_out / 127;
-            kso_line(c, x1, y1, x2, y2, true);
+            /* ray drawn as dithered dots so it fades in with the glow */
+            int ddx = x2 - x1;
+            int ddy = y2 - y1;
+            int adx = ddx < 0 ? -ddx : ddx;
+            int ady = ddy < 0 ? -ddy : ddy;
+            int steps = adx > ady ? adx : ady;
+            if (steps < 1) steps = 1;
+            for (int i = 0; i <= steps; i++) {
+                kmo_dither_px(c, x1 + ddx * i / steps, y1 + ddy * i / steps, glow);
+            }
         }
-    } else {
-        kso_fill_circle(c, 50, 32, 8, true);
-        kso_fill_circle(c, 50, 32, 7, false);
-        kso_px(c, 50, 32, true);
     }
     kso_draw_text_centered(c, 50, 46, "LAMP", true);
 
