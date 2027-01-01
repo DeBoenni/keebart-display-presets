@@ -6,17 +6,32 @@
  *        whose tempo follows wpm, plus a soft body bob and kicked-up dust.
  * Right: a pickaxe arcs through a swing on each keypress and strikes a stone
  *        block; crack lines appear on impact and fade as the press ages.
+ *
+ * Motion pass (kso_motion.h): the pickaxe swing is eased end to end — an
+ * ease-in-out wind-up from the rest pose with a sine arc, a 100 ms
+ * anticipation beat at the top, an ease-in chop that accelerates into the
+ * block, and an ease-in-out follow-through back to rest. Impact sparks fly
+ * out on ease-out curves staggered 100 ms apart, and the crack lines now
+ * appear at the moment of impact instead of at the keypress. Walk tempo and
+ * dust periods are quantized to 100 ms frames.
  */
 #include "oled_canvas.h"
+#include "kso_motion.h"
 
 #define ST_GROUND_Y 96
 
-/* Half-cycle length in ms from wpm: 900 ms idle down to 260 ms at 80+ wpm. */
+/* Spark fly-out offsets from the strike point, one per particle. */
+static const int8_t ST_SPARK_X[4] = { 9, -8, 11, -6 };
+static const int8_t ST_SPARK_Y[4] = { -10, -7, -4, -12 };
+
+/* Half-cycle length in ms from wpm: 900 ms idle down to 300 ms at 80+ wpm,
+ * quantized to 100 ms frames. */
 static uint32_t st_step_ms(const kso_state_t *s) {
     uint32_t w = s->wpm;
     if (w > 80u) w = 80u;
     uint32_t step = 900u - w * 8u;
-    if (step < 260u) step = 260u;
+    step = (step / 100u) * 100u;
+    if (step < 300u) step = 300u;
     return step;
 }
 
@@ -68,7 +83,7 @@ static void st_render_left(kso_canvas_t *c, const kso_state_t *s) {
     }
     /* dust puffs kicked by the stepping feet */
     for (int i = 0; i < 3; i++) {
-        uint32_t t = s->now_ms / 140u + (uint32_t)i * 7u;
+        uint32_t t = s->now_ms / 100u + (uint32_t)i * 7u;
         int side = frame != 0 ? 1 : -1;
         kso_px(c, cx + side * 6 + (int)(t % 7u) - 3,
                ST_GROUND_Y - 1 - (int)(t % 3u), true);
@@ -115,45 +130,52 @@ static void st_render_right(kso_canvas_t *c, const kso_state_t *s) {
     }
     kso_hline(c, 0, 104, 64, true);
 
-    /* crack stage 1..4 while the press is fresh, 0 when idle */
+    /* crack lines appear on impact (delta >= 1000) and fade as the press ages */
     int stage = 0;
-    if (delta < 1800u) stage = 4 - (int)(delta / 450u);
+    if (delta >= 1000u && delta < 2200u) stage = 4 - (int)((delta - 1000u) / 300u);
     for (int i = 0; i < stage; i++) {
         int ex = 44 + (int)((uint32_t)(i * 29 + 5) % 12u);
         kso_line(c, 46 + i, 79, ex, 86 + i * 3, true);
     }
 
-    /* pickaxe: wind up, then chop into the block, rest raised when idle */
+    /* pickaxe: eased wind-up, anticipation beat, ease-in chop, follow-through */
     int hx;
     int hy;
-    if (delta >= 900u) {
+    if (delta < 500u) {
+        /* wind-up: ease-in-out sweep from rest up over the shoulder, sine arc */
+        int p = kmo_ease_in_out(delta, 500u);
+        hx = 52 + (12 - 52) * p / 1000;
+        hy = 66 + (70 - 66) * p / 1000 - kso_sin32((uint32_t)p * 16u / 1000u) * 3 / 127;
+    } else if (delta < 600u) {
+        /* anticipation beat: hold at the top before the strike */
+        hx = 12;
+        hy = 70;
+    } else if (delta < 1000u) {
+        /* chop: ease-in acceleration into the block, arcing over the pivot */
+        int p = kmo_ease_in(delta - 600u, 400u);
+        hx = 12 + (46 - 12) * p / 1000;
+        hy = 70 + (86 - 70) * p / 1000 - kso_sin32((uint32_t)p * 16u / 1000u) * 5 / 127;
+    } else if (delta < 1400u) {
+        /* follow-through: ease back to the raised rest pose */
+        int p = kmo_ease_in_out(delta - 1000u, 400u);
+        hx = 46 + (52 - 46) * p / 1000;
+        hy = 86 + (66 - 86) * p / 1000;
+    } else {
         hx = 52;
         hy = 66;
-    } else {
-        uint32_t p = delta * 100u / 900u;
-        if (p < 50u) {
-            uint32_t t = p * 2u;
-            hx = 40 - (int)(28u * t / 100u);
-            hy = 92 - (int)(22u * t / 100u);
-        } else {
-            uint32_t t = (p - 50u) * 2u;
-            hx = 12 + (int)(34u * t / 100u);
-            hy = 70 + (int)(16u * t / 100u);
-        }
     }
     kso_line(c, 8, 106, hx, hy, true);
     kso_line(c, hx - 7, hy - 1, hx + 7, hy + 1, true);
     kso_line(c, hx - 7, hy - 1, hx - 4, hy - 5, true);
     kso_line(c, hx + 7, hy + 1, hx + 4, hy - 3, true);
 
-    /* impact sparks during the chop */
-    if (delta < 900u) {
-        uint32_t p = delta * 100u / 900u;
-        if (p >= 50u && p < 80u) {
-            for (int i = 0; i < 4; i++) {
-                kso_px(c, 44 + (int)((s->now_ms / 60u + (uint32_t)i * 5u) % 10u),
-                       76 + (int)((s->now_ms / 90u + (uint32_t)i * 3u) % 6u), true);
-            }
+    /* impact sparks: ease-out fly-out from the strike point, staggered 100 ms */
+    for (int i = 0; i < 4; i++) {
+        uint32_t t0 = 1000u + (uint32_t)i * 100u;
+        if (delta >= t0 && delta < t0 + 300u) {
+            int r = kmo_ease_out(delta - t0, 300u);
+            kso_px(c, 46 + ST_SPARK_X[i] * r / 1000,
+                   84 + ST_SPARK_Y[i] * r / 1000, true);
         }
     }
 

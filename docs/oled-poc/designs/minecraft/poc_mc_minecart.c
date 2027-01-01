@@ -6,8 +6,13 @@
  *        cart wraps around the track each lap.
  * Right: a junction switch whose active branch alternates every lap, with a
  *        small cart riding the chosen branch plus SPD/LP readouts.
+ *
+ * Motion: cart body bobs on a sine (secondary follow-through — wheels stay
+ * locked to the rail, tub rattles ±2px). Junction switch arm eases to the new
+ * branch over 200ms at each lap boundary (kmo_ease_in_out).
  */
 #include "oled_canvas.h"
+#include "kso_motion.h"
 
 #define MC_TRACK  76
 #define MC_HX0    12
@@ -57,15 +62,17 @@ static void mc_wheel(kso_canvas_t *c, int wx, int wy, uint32_t spin) {
     }
 }
 
-/* Blocky cart: slanted tub, coal heap, two wheels touching the rail. */
-static void mc_cart(kso_canvas_t *c, int cx, int cy, uint32_t spin) {
-    kso_hline(c, cx, cy - 16, 18, true);
-    kso_line(c, cx, cy - 16, cx + 2, cy - 6, true);
-    kso_line(c, cx + 17, cy - 16, cx + 15, cy - 6, true);
-    kso_hline(c, cx + 2, cy - 6, 14, true);
-    kso_px(c, cx + 7, cy - 17, true);
-    kso_px(c, cx + 9, cy - 18, true);
-    kso_px(c, cx + 11, cy - 17, true);
+/* Blocky cart: slanted tub, coal heap, two wheels touching the rail.
+ * `bob` vertically offsets the body only — wheels stay locked to the rail. */
+static void mc_cart(kso_canvas_t *c, int cx, int cy, uint32_t spin, int bob) {
+    int by = cy + bob;
+    kso_hline(c, cx, by - 16, 18, true);
+    kso_line(c, cx, by - 16, cx + 2, by - 6, true);
+    kso_line(c, cx + 17, by - 16, cx + 15, by - 6, true);
+    kso_hline(c, cx + 2, by - 6, 14, true);
+    kso_px(c, cx + 7, by - 17, true);
+    kso_px(c, cx + 9, by - 18, true);
+    kso_px(c, cx + 11, by - 17, true);
     mc_wheel(c, cx + 5, cy - 3, spin);
     mc_wheel(c, cx + 13, cy - 3, spin);
 }
@@ -84,7 +91,10 @@ static void mc_left(kso_canvas_t *c, const kso_state_t *s) {
         kso_px(c, x, y + 1, true);
         if ((x & 3) == 0) kso_vline(c, x, y + 2, 3, true);
     }
-    mc_cart(c, cx, cy, (s->now_ms / 40u) & 31u);
+    /* Cart body bob: ±2px sine rattle at ~12Hz — secondary follow-through.
+     * Wheels stay locked to the rail; only the tub bounces. */
+    int bob = s->wpm == 0u ? 0 : kso_sin32((s->now_ms / 80u) & 31u) * 2 / 127;
+    mc_cart(c, cx, cy, (s->now_ms / 40u) & 31u, bob);
 
     kso_fill_rect(c, 0, 0, 64, 14, false);
     kso_hline(c, 0, 13, 64, true);
@@ -122,8 +132,18 @@ static void mc_right(kso_canvas_t *c, const kso_state_t *s) {
         }
     }
 
-    /* Switch stand with the arm pointing along the active branch. */
-    int ey = up ? 75 : 89;
+    /* Switch stand with the arm easing to the active branch over 200ms
+     * at each lap boundary (ease-in-out repositioning move). */
+    int ey;
+    if (lap == 0u || s->wpm == 0u) {
+        ey = up ? 75 : 89;
+    } else {
+        uint32_t ms_into = (travel % MC_TRACK) * 1000u / s->wpm;
+        int prog = kmo_ease_in_out(ms_into, 200u);
+        int from_ey = up ? 89 : 75;
+        int to_ey = up ? 75 : 89;
+        ey = from_ey + (to_ey - from_ey) * prog / 1000;
+    }
     kso_vline(c, 30, 80, 10, true);
     kso_line(c, 30, 82, 41, ey, true);
     kso_fill_circle(c, 41, ey, 2, true);

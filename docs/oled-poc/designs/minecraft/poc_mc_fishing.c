@@ -8,8 +8,15 @@
  * burst + rising fish popup).
  * Right: close-up water with drifting clouds, layered wave lines, expanding
  * ripple rings from hashed splash points and an occasional jumping fish.
+ *
+ * Motion notes: the cast launches after a 100 ms anticipation counter-dip and
+ * rides an eased half-sine arc (fast launch, gentle landing); the tug dip
+ * eases in and settles one frame after release (follow-through); catch sparks
+ * expand and the fish popup rises on ease-out curves; ripple rings expand
+ * with ease-out (overflow-safe long variant on the right).
  */
 #include "oled_canvas.h"
+#include "kso_motion.h"
 
 #define FI_CAST_MS 1300u
 #define FI_TUG_PERIOD 4200u
@@ -70,10 +77,17 @@ static void fi_render_left(kso_canvas_t *c, const kso_state_t *s) {
     int rest_y = fi_wave_y(rest_x, now, water);
     int bx;
     int by;
-    if (dt < FI_CAST_MS) {
-        int p = (int)(dt * 64u / FI_CAST_MS);
-        bx = tip_x + (rest_x - tip_x) * p / 64;
-        by = tip_y + (rest_y - tip_y) * p / 64 - kso_sin32((uint32_t)(p >> 2)) * 26 / 127;
+    if (dt < 100u) {
+        /* anticipation: one-frame counter-dip at the tip before launch */
+        bx = tip_x;
+        by = tip_y + 3;
+    } else if (dt < FI_CAST_MS) {
+        /* eased cast: fast launch, gentle landing; the half-sine arc rides
+         * the eased progress so the bobber keeps a curved path */
+        int prog = kmo_ease_out(dt, FI_CAST_MS);
+        bx = tip_x + (rest_x - tip_x) * prog / 1000;
+        by = tip_y + (rest_y - tip_y) * prog / 1000
+             - kso_sin32((uint32_t)(prog * 16 / 1000)) * 26 / 127;
     } else {
         bx = rest_x;
         by = rest_y + kso_sin32(now / 12u) * 2 / 127;
@@ -83,7 +97,16 @@ static void fi_render_left(kso_canvas_t *c, const kso_state_t *s) {
     uint32_t tug_cycle = now / FI_TUG_PERIOD;
     uint32_t tug_pos = now % FI_TUG_PERIOD;
     bool tug = tug_pos < FI_TUG_LEN && (fi_hash(tug_cycle) & 1u) != 0u;
-    if (tug && dt >= FI_CAST_MS) by += 2;
+    if (dt >= FI_CAST_MS) {
+        if (tug) {
+            /* eased dip into the tug */
+            by += 1 + kmo_ease_out(tug_pos, 200u) * 2 / 1000;
+        } else if (tug_pos >= FI_TUG_LEN && tug_pos < FI_TUG_LEN + 100u
+                   && (fi_hash(tug_cycle) & 1u) != 0u) {
+            /* follow-through: one-frame settle after the tug releases */
+            by += 1;
+        }
+    }
 
     /* line + bobber */
     kso_line(c, tip_x, tip_y, bx, by - 4, true);
@@ -99,23 +122,26 @@ static void fi_render_left(kso_canvas_t *c, const kso_state_t *s) {
     uint32_t win_start = tug_cycle * FI_TUG_PERIOD;
     bool press_in_window = s->last_press_ms >= win_start && s->last_press_ms < win_start + FI_TUG_LEN;
     if (tug && press_in_window && dt < FI_CATCH_MS) {
+        /* spark burst expands fast then settles (ease-out follow-through) */
+        int rad = 2 + kmo_ease_out(dt, 600u) * 6 / 1000;
         for (uint32_t k = 0; k < 8u; k++) {
             uint32_t ph = k * 4u + dt / 60u;
-            int sx = bx + kso_sin32(ph) * 6 / 127;
-            int sy = by - 6 + kso_sin32(ph + 8u) * 6 / 127;
+            int sx = bx + kso_sin32(ph) * rad / 127;
+            int sy = by - 6 + kso_sin32(ph + 8u) * rad / 127;
             kso_px(c, sx, sy, true);
             kso_px(c, sx + 1, sy, true);
         }
-        int rise = (int)(dt / 250u);
+        /* fish popup rises with ease-out and holds */
+        int rise = kmo_ease_out(dt, FI_CATCH_MS) * 6 / 1000;
         kso_blit_mask(c, bx - 8, by - 14 - rise, 16, 8, FI_FISH, true);
         kso_fill_rect(c, 0, 4, 46, 11, false);
         kso_rect(c, 1, 5, 44, 9, true);
         kso_draw_text(c, 4, 7, "CAUGHT!", true);
     }
 
-    /* resting plip rings every ~1.2 s */
+    /* resting plip rings every ~1.2 s, expanding with ease-out */
     if (dt >= FI_CAST_MS && !tug) {
-        int rp = (int)(now % 1200u) * 5 / 1200;
+        int rp = kmo_ease_out(now % 1200u, 1200u) * 5 / 1000;
         if (rp >= 1) {
             for (uint32_t k = 0; k < 12u; k++) {
                 uint32_t ph = k * 32u / 12u;
@@ -147,12 +173,12 @@ static void fi_render_right(kso_canvas_t *c, const kso_state_t *s) {
         fi_water_line(c, now + (uint32_t)r * 370u, y0, 3);
     }
 
-    /* ripple rings from hashed splash points */
+    /* ripple rings from hashed splash points, expanding with ease-out */
     for (uint32_t i = 0; i < 3u; i++) {
         int cx = 8 + (int)(fi_hash(i * 3u + 1u) % 48u);
         int cy = surf + 8 + (int)(fi_hash(i * 3u + 2u) % 58u);
         uint32_t per = 2600u + (fi_hash(i * 7u) & 7u) * 200u;
-        int r = (int)((now % per) * 18u / per);
+        int r = kmo_ease_out_long(now % per, per) * 18 / 1000;
         for (int rr = r; rr >= r * 2 / 3; rr -= 2) {
             if (rr < 2) break;
             for (uint32_t k = 0; k < 16u; k++) {

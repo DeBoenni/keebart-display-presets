@@ -5,8 +5,15 @@
  * with orbiting light motes; each keypress cycles the effect icon (SPD/JMP/STR).
  * Right: top-down beam cross-section of nested rings with a rotating sweep
  * line plus the active effect readout, layer marquee and WPM counter.
+ *
+ * Motion: the beam width morphs with ease-in-out over 300 ms when a keypress
+ * cycles the effect, the effect glyph pops up with ease-out-back, and rising
+ * motes ease out (fast launch off the pyramid, gentle hang near the sky)
+ * instead of a linear rise. Sweep rotation, orbit and twinkle stay linear /
+ * ambient on purpose (restraint: one hero per frame).
  */
 #include "oled_canvas.h"
+#include "kso_motion.h"
 
 #define BC_APEX_Y 95
 
@@ -63,11 +70,32 @@ static void bc_pyramid(kso_canvas_t *c) {
     kso_hline(c, 0, 127, 64, true);
 }
 
-/* Beam edges shimmer; effect picks width/mote speed. Motes orbit and rise. */
-static void bc_beam(kso_canvas_t *c, const kso_state_t *s, unsigned fx) {
+/* Beam width per effect; JMP pulses. */
+static int bc_beam_w(unsigned fx, uint32_t now) {
     int w = 3;
     if (fx == 2u) w = 5;                                        /* STR: wide */
-    if (fx == 1u) w = 3 + (kso_sin32(s->now_ms / 240u) + 127) / 127; /* JMP: pulse */
+    if (fx == 1u) w = 3 + (kso_sin32(now / 240u) + 127) / 127; /* JMP: pulse */
+    return w;
+}
+
+/* 0..2 px pop offset for the effect glyph in the 300 ms after a keypress. */
+static int bc_glyph_pop(const kso_state_t *s) {
+    uint32_t total = s->left_presses + s->right_presses;
+    uint32_t since = s->now_ms - s->last_press_ms;
+    if (total == 0u || since >= 300u) return 0;
+    return (1000 - kmo_ease_out_back(since, 300u)) * 2 / 1000;
+}
+
+/* Beam edges shimmer; effect picks width/mote speed. Motes orbit and rise. */
+static void bc_beam(kso_canvas_t *c, const kso_state_t *s, unsigned fx) {
+    int w = bc_beam_w(fx, s->now_ms);
+    /* Ease the width morph over 300 ms whenever a keypress cycles the effect. */
+    uint32_t total = s->left_presses + s->right_presses;
+    uint32_t since = s->now_ms - s->last_press_ms;
+    if (total > 0u && since < 300u) {
+        int wp = bc_beam_w((total - 1u) % 3u, s->now_ms);
+        w = wp + (w - wp) * kmo_ease_in_out(since, 300u) / 1000;
+    }
     for (int y = 0; y <= BC_APEX_Y; y++) {
         bool dash = ((unsigned)y + s->now_ms / 90u) % 4u != 0u;
         if (fx == 0u || dash) {                                 /* SPD: solid */
@@ -78,21 +106,25 @@ static void bc_beam(kso_canvas_t *c, const kso_state_t *s, unsigned fx) {
         if (((unsigned)y * 5u + s->now_ms / 70u + 3u) % 13u == 0u) kso_px(c, 32 + w - 2, y, true);
     }
     unsigned step = (fx == 0u) ? 40u : 90u;                      /* SPD: fast motes */
+    uint32_t rise_ms = (uint32_t)(BC_APEX_Y + 1) * step * 2u;   /* full rise cycle */
     for (int i = 0; i < 6; i++) {
         uint32_t ang = s->now_ms / step + (uint32_t)i * 11u;
         int r = 1 + (i & 1) * (w - 2 > 0 ? w - 2 : 1);
         int x = 32 + kso_sin32(ang) * r / 127;
-        int y = BC_APEX_Y - (int)((s->now_ms / (step * 2u) + (uint32_t)i * 53u) % (uint32_t)(BC_APEX_Y + 1));
+        /* Ease-out rise: motes launch fast and hang near the sky before recycling. */
+        uint32_t age = (s->now_ms + (uint32_t)i * 53u * step * 2u) % rise_ms;
+        int y = BC_APEX_Y - kmo_ease_out_long(age, rise_ms) * (BC_APEX_Y + 1) / 1000;
         kso_px(c, x, y, true);
         kso_px(c, x + 1, y, true);
         kso_px(c, x, y + 1, true);
     }
 }
 
-static void bc_fx_panel(kso_canvas_t *c, unsigned fx) {
+static void bc_fx_panel(kso_canvas_t *c, const kso_state_t *s, unsigned fx) {
+    int pop = bc_glyph_pop(s);
     kso_fill_rect(c, 44, 0, 20, 20, false);
     kso_rect(c, 44, 0, 20, 20, true);
-    kso_blit_mask(c, 47, 2, 7, 7, BC_GLYPH[fx], true);
+    kso_blit_mask(c, 47, 2 + pop, 7, 7, BC_GLYPH[fx], true);
     kso_draw_text_centered(c, 54, 11, BC_FX_NAME[fx], true);
 }
 
@@ -101,7 +133,7 @@ static void render_left(kso_canvas_t *c, const kso_state_t *s) {
     bc_stars(c, s->now_ms);
     bc_beam(c, s, fx);
     bc_pyramid(c);
-    bc_fx_panel(c, fx);
+    bc_fx_panel(c, s, fx);
 }
 
 /* Top-down view: nested square rings, rotating sweep, orbiting motes. */
@@ -137,7 +169,7 @@ static void render_right(kso_canvas_t *c, const kso_state_t *s) {
 
     kso_fill_rect(c, 0, 96, 64, 32, false);
     kso_hline(c, 0, 96, 64, true);
-    kso_blit_mask(c, 4, 103, 7, 7, BC_GLYPH[fx], true);
+    kso_blit_mask(c, 4, 103 + bc_glyph_pop(s), 7, 7, BC_GLYPH[fx], true);
     kso_draw_text(c, 14, 104, BC_FX_NAME[fx], true);
     kso_draw_text(c, 34, 104, "FX", true);
     kso_draw_text(c, 2, 115, "WPM", true);

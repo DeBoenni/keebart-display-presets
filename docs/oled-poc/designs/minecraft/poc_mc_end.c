@@ -10,8 +10,15 @@
  *        across the sky on a long 24 s cycle.
  * Right: the end gateway: a rounded gate frame over a twinkling starfield
  *        with a flickering THE END caption.
+ *
+ * Motion (kso_motion.h): the dragon crosses on an ease-in-out glide along a
+ *        half-sine arc (rising to mid-sky at mid-crossing, settling at the
+ *        far edge) instead of a linear sweep with an unrelated bob; the end
+ *        rod and beam sway trail the island's bob by one frame
+ *        (follow-through).
  */
 #include "oled_canvas.h"
+#include "kso_motion.h"
 
 static uint32_t ed_hash(uint32_t a) {
     return (a * 2654435761u + 97u) >> 24;
@@ -60,9 +67,11 @@ static void ed_island(kso_canvas_t *c, uint32_t now) {
     kso_hline(c, 32 - 22, top, 45, true); /* flat top edge */
 }
 
-/* End rod on the island top with a swaying dashed light beam. */
+/* End rod on the island top with a swaying dashed light beam. The sway
+ * trails the island's bob by one frame (follow-through). */
 static void ed_beam(kso_canvas_t *c, uint32_t now, int top) {
-    int rx = 31 + kso_sin32(now / 500u) * 2 / 127;
+    uint32_t bt = now >= 100u ? now - 100u : 0u;
+    int rx = 31 + kso_sin32(bt / 500u) * 2 / 127;
     kso_fill_rect(c, rx, top - 9, 3, 9, true);
     kso_px(c, rx, top - 10, true);
     kso_px(c, rx + 1, top - 11, true);
@@ -71,16 +80,20 @@ static void ed_beam(kso_canvas_t *c, uint32_t now, int top) {
         int w = 2 + (top - 11 - y) / 10;
         if (w > 6) w = 6;
         if ((y & 3) == 3) continue;
-        int cx = rx + 1 + kso_sin32(now / 500u + (uint32_t)y / 4u) * 2 / 127;
+        int cx = rx + 1 + kso_sin32(bt / 500u + (uint32_t)y / 4u) * 2 / 127;
         kso_hline(c, cx - w / 2, y, w, true);
     }
 }
 
-/* Dragon crossing on a long cycle, wings alternating between two frames. */
+/* Dragon crossing on a long cycle, wings alternating between two frames.
+ * The glide is eased (ease-in-out over the 24 s cycle) and rides a
+ * half-sine arc — rising to mid-sky at mid-crossing, settling at the far
+ * edge — instead of a linear sweep with an unrelated vertical bob. */
 static void ed_dragon(kso_canvas_t *c, uint32_t now) {
     uint32_t cycle = 24000u;
-    int x = -18 + (int)((now % cycle) * 104u / cycle);
-    int y = 24 + kso_sin32(now / 600u) * 8 / 127;
+    int prog = kmo_ease_in_out_long(now % cycle, cycle);
+    int x = -18 + prog * 104 / 1000;
+    int y = 38 - kso_sin32((uint32_t)prog * 16u / 1000u) * 16 / 127;
     const uint8_t *mask = ((now / 200u) & 1u) != 0u ? ED_DRAGON_UP : ED_DRAGON_DN;
     kso_blit_mask(c, x, y, 16, 8, mask, true);
 }

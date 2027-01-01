@@ -6,8 +6,15 @@
  *        feeds it and floating hearts rise while the press is fresh.
  * Right: a sheep whose wool bobs in bumps, beside a chicken pecking on a
  *        fast two-frame cycle.
+ *
+ * Motion pass (kso_motion.h): floating hearts now rise on an ease-in-out
+ * arc, sway on a sine curve, and accelerate away (ease-in) before wrapping,
+ * keeping their 500 ms stagger. The chicken peck runs a 600 ms cycle with an
+ * anticipation lift, an ease-in strike, a ground hold, and an ease-out
+ * return. Tail-wag and wool-ripple periods are quantized to 100 ms frames.
  */
 #include "oled_canvas.h"
+#include "kso_motion.h"
 
 /* 7x6 heart, row-major MSB-first. */
 static const uint8_t PG_HEART[6] = {
@@ -48,7 +55,7 @@ static void pg_panel_bottom(kso_canvas_t *c, const kso_state_t *s) {
 
 static void pg_render_left(kso_canvas_t *c, const kso_state_t *s) {
     uint32_t delta = s->now_ms - s->last_press_ms;
-    int wag = (s->now_ms / 220u) & 1u;
+    int wag = (s->now_ms / 200u) & 1u;
 
     kso_hline(c, 0, 100, 64, true);
 
@@ -80,15 +87,22 @@ static void pg_render_left(kso_canvas_t *c, const kso_state_t *s) {
         kso_px(c, 53, 73, true);
     }
 
-    /* feeding: hearts float up while the keypress is fresh */
+    /* feeding: hearts float up while the keypress is fresh; each heart rises
+     * on an ease-in-out arc, sways on a sine, and accelerates away (ease-in)
+     * before wrapping — staggered 500 ms apart */
     if (delta < 2200u) {
         int count = 1;
         if (delta < 1400u) count = 2;
         if (delta < 700u) count = 3;
         for (int j = 0; j < count; j++) {
             uint32_t age = (delta + (uint32_t)j * 500u) % 1100u;
-            int hx = 28 + j * 9;
-            int hy = 60 - (int)(age * 26u / 1100u);
+            int hx = 28 + j * 9 + kso_sin32(age / 34u + (uint32_t)j * 11u) * 2 / 127;
+            int hy;
+            if (age < 700u) {
+                hy = 60 - 16 * kmo_ease_in_out(age, 700u) / 1000;
+            } else {
+                hy = 44 - 14 * kmo_ease_in(age - 700u, 400u) / 1000;
+            }
             kso_blit_mask(c, hx, hy, 7, 6, PG_HEART, true);
         }
     }
@@ -107,7 +121,7 @@ static void pg_render_right(kso_canvas_t *c, const kso_state_t *s) {
 
     /* wool body with a bumpy bobbing top edge */
     for (int x = 8; x <= 33; x++) {
-        int top = 68 + kso_sin32(s->now_ms / 130u + (uint32_t)x * 2u) * 3 / 127;
+        int top = 68 + kso_sin32(s->now_ms / 100u + (uint32_t)x * 2u) * 3 / 127;
         kso_vline(c, x, top, 91 - top, true);
     }
     /* sheep face and ear */
@@ -116,9 +130,21 @@ static void pg_render_right(kso_canvas_t *c, const kso_state_t *s) {
     kso_px(c, 38, 81, false);
     kso_line(c, 32, 78, 29, 76, true);
 
-    /* chicken pecking on a fast two-frame cycle */
-    int peck = (s->now_ms / 350u) & 1u;
-    int head_y = peck != 0 ? 80 : 76;
+    /* chicken pecking: 600 ms cycle — rest, anticipation lift, ease-in
+     * strike, ground hold, ease-out return */
+    uint32_t pt = s->now_ms % 600u;
+    int head_y;
+    if (pt < 100u) {
+        head_y = 76;
+    } else if (pt < 200u) {
+        head_y = 76 - 2 * kmo_ease_out(pt - 100u, 100u) / 1000;
+    } else if (pt < 300u) {
+        head_y = 74 + 6 * kmo_ease_in(pt - 200u, 100u) / 1000;
+    } else if (pt < 400u) {
+        head_y = 80;
+    } else {
+        head_y = 80 - 4 * kmo_ease_out(pt - 400u, 200u) / 1000;
+    }
     kso_line(c, 44, 86, 40, 82, true);
     kso_line(c, 44, 89, 40, 87, true);
     kso_fill_round_rect(c, 44, 84, 16, 12, 5, true);

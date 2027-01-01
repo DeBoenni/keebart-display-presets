@@ -10,8 +10,14 @@
  *        grains pour from a hopper and land on a slowly shifting dune pile.
  * Right: the pile drawn as a cross-section bar chart with a live SAND grain
  *        count and a WPM readout in the footer.
+ *
+ * Motion: grains accelerate into the fall with ease-in (gravity: slow release
+ * from the spout, fast impact) and bow sideways on a half-sine arc that
+ * returns to zero at landing, alternating direction per grain. The pile
+ * swell, speckle and bar chart keep their ambient sine drift (restraint).
  */
 #include "oled_canvas.h"
+#include "kso_motion.h"
 
 #define SD_TOP 22
 #define SD_BOT 117
@@ -47,7 +53,12 @@ static void sd_grain(uint32_t i, uint32_t now_ms, int *x, int *y, uint32_t *q) {
     *x = 2 + (int)(h % 60u);
     int top = sd_surface_y(*x, now_ms);
     if (*q < 850u) {
-        *y = SD_TOP + (int)(*q * (uint32_t)(top - SD_TOP) / 850u);
+        /* Gravity ease-in plus a half-sine arc off the spout (alternating
+           direction per grain); the arc is back to 0 px at landing. */
+        uint32_t f = *q * 1000u / 850u;
+        *y = SD_TOP + kmo_ease_in(f, 1000u) * (top - SD_TOP) / 1000;
+        int arc = kso_sin32(f * 16u / 1000u) * 2 / 127;
+        *x += ((h & 0x80u) != 0u) ? arc : -arc;
     } else {
         *y = top - (int)((*q - 850u) / 50u);
     }

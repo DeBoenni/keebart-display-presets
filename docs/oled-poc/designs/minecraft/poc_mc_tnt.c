@@ -7,8 +7,13 @@
  * first and pops in turn.
  * Right: blast overlay rings plus a FUSE countdown bar that drains to zero,
  * flips to a blinking full bar and a big BOOM readout.
+ *
+ * Motion: 200 ms rattle anticipation before each blast, ease-in fuse sparks
+ * and countdown drain, ease-out blast rings whose secondary ring lags 100 ms
+ * (follow-through); smoke/twinkle periods quantized to 100 ms frames.
  */
 #include "oled_canvas.h"
+#include "kso_motion.h"
 
 #define TN_CYCLE 6000u
 #define TN_FUSE_END 3600u
@@ -38,7 +43,7 @@ static void tn_block(kso_canvas_t *c, int x, int y, int w, int h, bool gone) {
 
 /* Blinking plus spark; blink period shrinks once t passes fast_after. */
 static void tn_spark(kso_canvas_t *c, int x, int y, uint32_t t, uint32_t fast_after) {
-    uint32_t per = t > fast_after ? 60u : 200u;
+    uint32_t per = t > fast_after ? 100u : 200u;
     if ((t / per) % 2u != 0u) return;
     kso_px(c, x, y, true);
     kso_px(c, x + 1, y, true);
@@ -62,37 +67,46 @@ static void tn_render_left(kso_canvas_t *c, const kso_state_t *s) {
         kso_px(c, (int)(h % 64u), 106 + (int)((h >> 8) % 20u), true);
     }
 
+    /* anticipation: each block rattles for 200 ms before it blows */
+    int sha = 0;
+    int shb = 0;
+    if (t >= TN_FUSE_END - 200u && t < TN_FUSE_END) sha = ((t / 100u) % 2u == 0u) ? -1 : 1;
+    if (t >= TN_B2_FLASH - 200u && t < TN_B2_FLASH) shb = ((t / 100u) % 2u == 0u) ? -1 : 1;
+
     bool a_gone = t >= TN_FLASH_END;
     bool b_gone = t >= TN_B2_FLASH_END;
-    tn_block(c, 4, 76, 20, 28, a_gone);
-    tn_block(c, 40, 76, 20, 28, b_gone);
+    tn_block(c, 4 + sha, 76, 20, 28, a_gone);
+    tn_block(c, 40 + shb, 76, 20, 28, b_gone);
 
-    /* fuse of block A with traveling spark */
+    /* fuse of block A with traveling spark; the spark accelerates (ease-in)
+       as the fuse burns toward the blast */
     if (!a_gone) {
-        kso_vline(c, 14, 60, 17, true);
+        kso_vline(c, 14 + sha, 60, 17, true);
         uint32_t f = t < TN_FUSE_END ? t : TN_FUSE_END;
-        int sy = 76 - (int)(f * 16u / TN_FUSE_END);
-        tn_spark(c, 14, sy, t, 3000u);
+        int sy = 76 - kmo_ease_in_long(f, TN_FUSE_END) * 16 / 1000;
+        tn_spark(c, 14 + sha, sy, t, 3000u);
         /* smoke wisps above the spark */
         for (uint32_t i = 0; i < 4u; i++) {
-            int wy = sy - 2 - (int)((s->now_ms / 240u + i * 5u) % 10u);
-            int wx = 14 + kso_sin32(s->now_ms / 180u + i * 8u) * 3 / 127;
+            int wy = sy - 2 - (int)((s->now_ms / 200u + i * 5u) % 10u);
+            int wx = 14 + sha + kso_sin32(s->now_ms / 200u + i * 8u) * 3 / 127;
             kso_px(c, wx, wy, true);
         }
     }
 
-    /* chained fuse on block B once the first blast has gone off */
+    /* chained fuse on block B once the first blast has gone off; the spark
+       rushes down its 500 ms fuse and reaches the end exactly at the pop */
     if (t >= TN_B2_LIGHT && !b_gone) {
-        kso_vline(c, 50, 60, 17, true);
-        uint32_t bt = t - TN_B2_LIGHT; /* 0..1700 */
-        int sy = 76 - (int)(bt * 16u / (TN_CYCLE - TN_B2_LIGHT));
-        tn_spark(c, 50, sy, t, 0u); /* always fast blink */
+        kso_vline(c, 50 + shb, 60, 17, true);
+        uint32_t bt = t - TN_B2_LIGHT;
+        int sy = 76 - kmo_ease_in(bt, TN_B2_FLASH - TN_B2_LIGHT) * 16 / 1000;
+        tn_spark(c, 50 + shb, sy, t, 0u); /* always fast blink */
     }
 
-    /* blast ring from block A plus rising smoke */
+    /* blast ring from block A plus rising smoke; the ring expands fast and
+       settles (ease-out), smoke keeps rising after (follow-through) */
     if (t >= TN_FLASH_END) {
         uint32_t bt = t - TN_FLASH_END; /* 0..2100 */
-        int r = (int)(bt / 50u);        /* 0..42 */
+        int r = kmo_ease_out_long(bt, 2100u) * 42 / 1000; /* 0..42 */
         if (bt < 300u) kso_fill_circle(c, 14, 72, 9, true);
         if (r > 1) {
             kso_fill_circle(c, 14, 72, r, true);
@@ -101,17 +115,18 @@ static void tn_render_left(kso_canvas_t *c, const kso_state_t *s) {
         for (uint32_t i = 0; i < 9u; i++) {
             uint32_t h = tn_hash(i * 11u + 3u);
             int x = 14 + (int)(h % 17u) - 8 + kso_sin32(s->now_ms / 300u + i * 5u) * 2 / 127;
-            uint32_t span = 40u + (h % 30u);
-            int y = 104 - (int)(((bt / span) + (h % 50u)) % 60u);
+            uint32_t tick = bt / 100u;
+            uint32_t spd = 1u + (h % 2u); /* 1-2 px per 100 ms frame */
+            int y = 104 - (int)((tick * spd + (h % 50u)) % 60u);
             kso_px(c, x, y, true);
             kso_px(c, x + 1, y, true);
         }
     }
 
-    /* second flash: block B pops in turn */
+    /* second flash: block B pops in turn; ring snaps out with ease-out */
     if (t >= TN_B2_FLASH && t < TN_B2_FLASH_END) {
         kso_fill_rect(c, 40, 76, 20, 28, true);
-        int r2 = (int)((t - TN_B2_FLASH) / 40u);
+        int r2 = kmo_ease_out(t - TN_B2_FLASH, 200u) * 5 / 1000;
         if (r2 > 1) {
             kso_fill_circle(c, 50, 72, r2, true);
             kso_fill_circle(c, 50, 72, r2 - 2, false);
@@ -166,12 +181,12 @@ static void tn_render_right(kso_canvas_t *c, const kso_state_t *s) {
     kso_draw_text_centered(c, 32, 2, "FUSE", true);
     kso_hline(c, 0, 10, 64, true);
 
-    /* countdown bar */
+    /* countdown bar: drains slow then plunges (ease-in) like the spark */
     kso_rect(c, 4, 14, 56, 9, true);
     if (t < TN_FUSE_END) {
-        int rem = (int)(TN_FUSE_END - t);
-        kso_fill_rect(c, 5, 15, rem * 54 / 3600, 7, true);
-    } else if ((t / 120u) % 2u == 0u) {
+        int p = kmo_ease_in_long(t, TN_FUSE_END);
+        kso_fill_rect(c, 5, 15, 54 - p * 54 / 1000, 7, true);
+    } else if ((t / 100u) % 2u == 0u) {
         kso_fill_rect(c, 5, 15, 54, 7, true);
     }
 
@@ -182,11 +197,13 @@ static void tn_render_right(kso_canvas_t *c, const kso_state_t *s) {
         tn_big_text(c, 32, 30, "BOOM", 2);
     }
 
-    /* blast overlay rings, radial ticks and smoke */
+    /* blast overlay rings, radial ticks and smoke; primary ring eases out,
+       secondary ring lags 100 ms (follow-through) */
     if (t >= TN_FLASH_END) {
         uint32_t bt = t - TN_FLASH_END;
-        int r1 = (int)(bt / 60u);
-        int r2 = (int)(bt / 110u) + 3;
+        int r1 = kmo_ease_out_long(bt, 2100u) * 35 / 1000;
+        uint32_t bt2 = bt > 100u ? bt - 100u : 0u;
+        int r2 = 3 + kmo_ease_out_long(bt2, 2000u) * 19 / 1000;
         if (r1 > 1) {
             kso_fill_circle(c, 32, 84, r1, true);
             kso_fill_circle(c, 32, 84, r1 - 2, false);
@@ -204,14 +221,16 @@ static void tn_render_right(kso_canvas_t *c, const kso_state_t *s) {
         for (uint32_t i = 0; i < 6u; i++) {
             uint32_t h = tn_hash(i * 13u + 9u);
             int x = 32 + (int)(h % 25u) - 12;
-            int y = 100 - (int)(((bt / 60u) + (h % 30u)) % 40u);
+            uint32_t tick = bt / 100u;
+            uint32_t spd = 1u + (h % 2u);
+            int y = 100 - (int)((tick * spd + (h % 30u)) % 40u);
             kso_px(c, x, y, true);
         }
     } else {
         /* ember twinkles keep the half moving while the fuse burns */
         for (uint32_t i = 0; i < 10u; i++) {
             uint32_t h = tn_hash(i * 7u + 21u);
-            if (((s->now_ms / 220u + h) % 4u) != 0u) continue;
+            if (((s->now_ms / 200u + h) % 4u) != 0u) continue;
             int x = 4 + (int)(h % 56u);
             int y = 30 + (int)((h >> 8) % 70u);
             kso_px(c, x, y, true);

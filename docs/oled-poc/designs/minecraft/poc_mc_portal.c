@@ -11,8 +11,15 @@
  * Right: the teleport transition: sinusoidal warp streaks shear the whole
  *        half while a pinched light beam flashes at center above a blinking
  *        ENTERING... caption.
+ *
+ * Motion (kso_motion.h): the beam width pulses on a 2 s eased envelope —
+ *        100 ms anticipation dip, ease-out-back pop, ease-in-out settle —
+ *        instead of linear steps; the warp streaks surge one frame behind
+ *        the flare (follow-through); the ENTERING... dots pop in one per
+ *        100 ms frame and hold (stagger) instead of cycling linearly.
  */
 #include "oled_canvas.h"
+#include "kso_motion.h"
 
 static uint32_t mp_hash(uint32_t a, uint32_t b) {
     uint32_t h = (a * 2654435761u) ^ (b * 40503u) ^ 0x9e3779b9u;
@@ -72,10 +79,23 @@ static void mp_render_left(kso_canvas_t *c, const kso_state_t *s) {
     kso_draw_text_centered(c, 32, 3, "PORTAL", true);
 }
 
-/* Horizontal warp streaks sheared sideways by a row-dependent sine. */
+/* Flare envelope on a 2000 ms cycle: 100 ms anticipation dip, a playful
+ * ease-out-back pop, then a long ease-in-out settle. Per-mille output
+ * (negative during the dip, ~1100 at the overshoot peak). */
+static int mp_flare(uint32_t now) {
+    uint32_t p = now % 2000u;
+    if (p < 100u) return -250;                              /* anticipation */
+    if (p < 500u) return kmo_ease_out_back(p - 100u, 400u); /* pop */
+    return 1000 - kmo_ease_in_out(p - 500u, 1500u);         /* settle */
+}
+
+/* Horizontal warp streaks sheared sideways by a row-dependent sine. The
+ * shear amplitude surges one frame behind the beam flare (follow-through). */
 static void mp_warp_streaks(kso_canvas_t *c, uint32_t now) {
+    uint32_t lag = now >= 100u ? now - 100u : 0u;
+    int amp = 8 + mp_flare(lag) * 8 / 1000;
     for (int y = 0; y < 110; y += 2) {
-        int off = kso_sin32((uint32_t)y * 2u + now / 45u) * 12 / 127;
+        int off = kso_sin32((uint32_t)y * 2u + now / 45u) * amp / 127;
         for (int x = 0; x < 64; x++) {
             int m = (x + off) & 7;
             if (m < 2) kso_px(c, x, y, true);
@@ -84,9 +104,11 @@ static void mp_warp_streaks(kso_canvas_t *c, uint32_t now) {
     }
 }
 
-/* Pinched vertical light beam at center, widening as it leaves the middle. */
+/* Pinched vertical light beam at center, widening as it leaves the middle.
+ * Width rides the eased flare envelope instead of linear steps. */
 static void mp_beam(kso_canvas_t *c, uint32_t now) {
-    int w = 3 + (int)((now / 130u) & 7u);
+    int w = 3 + mp_flare(now) * 7 / 1000;
+    if (w < 1) w = 1;
     int cx = 32 + kso_sin32(now / 300u) * 3 / 127;
     for (int y = 14; y < 110; y++) {
         if ((y & 3) == 3) continue;
@@ -94,13 +116,17 @@ static void mp_beam(kso_canvas_t *c, uint32_t now) {
     }
 }
 
-/* Blinking ENTERING... caption with a cycling dot count. */
+/* Blinking ENTERING... caption: dots pop in one per 100 ms frame (stagger),
+ * hold, then blink off for the rest of the 2 s cycle. Phase-offset from the
+ * beam flare so the two never pulse in lockstep. */
 static void mp_enter_text(kso_canvas_t *c, uint32_t now) {
-    if (((now / 700u) & 1u) != 0u) return; /* blink off */
+    uint32_t cyc = (now + 700u) % 2000u;
+    if (cyc >= 1400u) return; /* blink off */
     char buf[12];
     memcpy(buf, "ENTERING", 8);
     int i = 8;
-    int dots = (int)((now / 300u) & 3u);
+    int dots = (int)(cyc / 100u);
+    if (dots > 3) dots = 3;
     for (int d = 0; d < dots && i < 11; d++) buf[i++] = '.';
     buf[i] = '\0';
     kso_fill_rect(c, 0, 114, 64, 14, false);

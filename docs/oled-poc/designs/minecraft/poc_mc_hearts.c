@@ -12,8 +12,15 @@
  *        sparks and a regrow progress bar.
  * Right: armor shield row, hunger drumstick row, absorption hearts, a large
  *        drumstick with sparks, HP/DMG counters, same flash border and bar.
+ *
+ * Motion: a staggered damage wave blinks one icon per 100 ms frame across the
+ * rows after a press, an ease-out impact ring bursts from the big heart /
+ * drumstick on a fresh press, the freshly regrown half-heart pops with
+ * ease-out-back, and the flash border blinks on a 100 ms-quantized 200 ms
+ * cycle. Sparks keep their sine orbits (ambient layer).
  */
 #include "oled_canvas.h"
+#include "kso_motion.h"
 
 #define HT_HEAL_MS 6000u
 
@@ -29,6 +36,7 @@ static const uint8_t HT_DRUM_OUT[5]  = {0x70, 0x88, 0x70, 0x20, 0x40};
 typedef struct {
     uint32_t hp;        /* remaining half-hearts, 0..20 */
     uint32_t dmg;       /* lost half-hearts */
+    uint32_t recent;    /* ms since the last press (wrap-safe) */
     bool flash;         /* damage flash border active this frame */
     uint32_t heal_frac; /* 0..999 progress inside the current regrow tick */
 } ht_model_t;
@@ -44,7 +52,8 @@ static ht_model_t ht_model_of(const kso_state_t *s) {
     if (hp > 20u) hp = 20u;
     m.dmg = dmg;
     m.hp = hp;
-    m.flash = recent < 900u && ((s->now_ms / 120u) & 1u) == 0u;
+    m.recent = recent;
+    m.flash = recent < 900u && ((s->now_ms / 200u) & 1u) == 0u;
     m.heal_frac = (s->now_ms % HT_HEAL_MS) * 1000u / HT_HEAL_MS;
     return m;
 }
@@ -104,6 +113,16 @@ static void ht_sparks(kso_canvas_t *c, const kso_state_t *s, int cx, int cy, int
     }
 }
 
+/* One-pixel ring; unlike a fill_circle pair it never erases the interior. */
+static void ht_ring(kso_canvas_t *c, int cx, int cy, int r) {
+    for (int dy = -r; dy <= r; dy++) {
+        for (int dx = -r; dx <= r; dx++) {
+            int d2 = dx * dx + dy * dy;
+            if (d2 <= r * r && d2 > (r - 1) * (r - 1)) kso_px(c, cx + dx, cy + dy, true);
+        }
+    }
+}
+
 /* Shared chrome on both halves: flash border + regrow bar. */
 static void ht_chrome(kso_canvas_t *c, const ht_model_t *m) {
     if (m->flash) {
@@ -120,13 +139,30 @@ static void ht_render_left(kso_canvas_t *c, const kso_state_t *s) {
     kso_draw_text(c, 2, 0, "HP", true);
     ht_draw_u32(c, 16, 0, m.hp);
     kso_draw_text(c, 28, 0, "/20", true);
+    /* Stagger: damage wave blinks one heart per 100 ms frame after a press. */
+    int wave = m.recent < 1000u ? (int)(m.recent / 100u) : -1;
     for (int i = 0; i < 10; i++) {
         uint32_t base = (uint32_t)i * 2u;
         uint32_t half = m.hp > base ? m.hp - base : 0u;
         if (half > 2u) half = 2u;
-        ht_heart(c, 1 + i * 6, 10, half);
+        int hx = 1 + i * 6;
+        ht_heart(c, hx, 10, half);
+        if (i == wave) kso_blit_mask(c, hx, 10, 5, 5, HT_HEART_FILL, false);
+    }
+    /* Follow-through: the freshly regrown half-heart pops (ease-out-back). */
+    uint32_t heal_age = s->now_ms % HT_HEAL_MS;
+    if (m.hp > 0u && m.hp < 20u && heal_age < 300u) {
+        int p = kmo_ease_out_back(heal_age, 300u);
+        int e = p * 2 / 1000;
+        int ri = (int)((m.hp - 1u) / 2u);
+        kso_rect(c, ri * 6 - e, 9 - e, 7 + 2 * e, 7 + 2 * e, true);
     }
     ht_big_heart(c, 32, 52, m.dmg);
+    /* Impact: eased ring bursts out of the big heart on a fresh press. */
+    if (m.recent < 500u) {
+        int p = kmo_ease_out(m.recent, 500u);
+        ht_ring(c, 32, 52, 12 + p * 8 / 1000);
+    }
     ht_sparks(c, s, 32, 52, 16);
     kso_draw_text(c, 2, 84, "DMG", true);
     ht_draw_u32(c, 26, 84, m.dmg);
@@ -144,17 +180,21 @@ static void ht_render_right(kso_canvas_t *c, const kso_state_t *s) {
     uint32_t absorb = (uint32_t)s->wpm / 22u;
     if (absorb > 4u) absorb = 4u;
 
+    /* Stagger: same 100 ms damage wave across the armor and food rows. */
+    int wave = m.recent < 1000u ? (int)(m.recent / 100u) : -1;
     kso_draw_text(c, 2, 0, "ARMOR", true);
     for (int i = 0; i < 10; i++) {
         int x = 1 + i * 6;
         kso_blit_mask(c, x, 8, 5, 5, HT_SHIELD_OUT, true);
         if ((uint32_t)i < armor) kso_blit_mask(c, x, 8, 5, 5, HT_SHIELD_FILL, true);
+        if (i == wave) kso_blit_mask(c, x, 8, 5, 5, HT_SHIELD_FILL, false);
     }
     kso_draw_text(c, 2, 20, "FOOD", true);
     for (int i = 0; i < 10; i++) {
         int x = 1 + i * 6;
         kso_blit_mask(c, x, 28, 5, 5, HT_DRUM_OUT, true);
         if (m.hp > (uint32_t)i * 2u) kso_blit_mask(c, x, 28, 5, 5, HT_DRUM_FILL, true);
+        if (i == wave) kso_blit_mask(c, x, 28, 5, 5, HT_DRUM_FILL, false);
     }
     kso_draw_text(c, 2, 40, "ABSORB", true);
     for (int i = 0; i < 4; i++) {
@@ -171,6 +211,11 @@ static void ht_render_right(kso_canvas_t *c, const kso_state_t *s) {
         }
     }
     kso_rect(c, x0 - 2, y0 - 2, 24, 24, true);
+    /* Impact: eased ring bursts out of the drumstick on a fresh press. */
+    if (m.recent < 500u) {
+        int p = kmo_ease_out(m.recent, 500u);
+        ht_ring(c, 32, 82, 10 + p * 6 / 1000);
+    }
     ht_sparks(c, s, 32, 82, 14);
 
     kso_draw_text(c, 2, 100, "HP", true);

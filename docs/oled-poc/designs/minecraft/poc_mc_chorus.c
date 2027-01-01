@@ -5,8 +5,16 @@
  * reappears at a hashed offset every few seconds.
  * Right: a swaying chorus stalk with a blossom head and a cooldown ring that
  * fills around it as the next teleport approaches, plus a WPM readout.
+ *
+ * Motion: a 100 ms anticipation crouch (counter-move dip) before each
+ * departure poof, the poof ring expands with ease-out (fast burst, gentle
+ * settle) and its motes reveal staggered 40 ms apart, the player pops back
+ * in with ease-out-back overshoot out of the arrival poof, and the blossom
+ * head lags the stalk sway by 100 ms (follow-through). The cooldown ring
+ * stays linear — it is a progress indicator (restraint).
  */
 #include "oled_canvas.h"
+#include "kso_motion.h"
 
 #define CH_PERIOD 6000u
 #define CH_GROUND 112
@@ -43,18 +51,21 @@ static void ch_player(kso_canvas_t *c, int px, int gy, uint32_t now) {
     kso_fill_rect(c, px + 4, top + 17, 3, 9, true);
 }
 
-/* Expanding ring plus rotating scattered motes that drift upward. */
+/* Expanding ring plus rotating scattered motes that drift upward.
+ * Ring and drift ease out (fast burst, gentle settle); motes reveal staggered. */
 static void ch_poof(kso_canvas_t *c, int cx, int cy, uint32_t age, uint32_t dur) {
     if (age > dur) return;
-    int r = 1 + (int)(age * 24u / dur);
+    int r = 1 + kmo_ease_out(age, dur) * 24 / 1000;
     if (r > 3) {
         kso_fill_circle(c, cx, cy, r, true);
         kso_fill_circle(c, cx, cy, r - 2, false);
     }
+    int drift = kmo_ease_out(age, dur) * 6 / 1000;
     for (int i = 0; i < 14; i++) {
+        if (age < (uint32_t)i * 40u) continue; /* staggered mote reveal */
         uint32_t a = age / 50u * 2u + (uint32_t)i * 9u + (ch_hash((uint32_t)i) & 7u);
         int x = cx + kso_sin32(a) * r / 127;
-        int y = cy + kso_sin32(a + 8u) * r / 127 - (int)(age / (dur / 6u + 1u));
+        int y = cy + kso_sin32(a + 8u) * r / 127 - drift;
         kso_px(c, x, y, true);
         if ((i & 1) == 0) kso_px(c, x + 1, y, true);
     }
@@ -72,13 +83,19 @@ static void render_left(kso_canvas_t *c, const kso_state_t *s) {
     for (int x = 1; x < 63; x += 7) kso_px(c, x, CH_GROUND - 1, true);
     kso_draw_text_centered(c, 32, 2, "TELEPORT", true);
 
+    /* Anticipation: a 1-frame crouch (counter-move) before each departure poof. */
+    int dip = 0;
+    if ((t >= 2500u && t < 2600u) || (t >= 5100u && t < 5200u)) dip = 2;
+
     if (t < 2600u) {
-        ch_player(c, p0, CH_GROUND, s->now_ms);
+        ch_player(c, p0, CH_GROUND + dip, s->now_ms);
     } else if (t < 3400u) {
         ch_poof(c, p0 + 4, CH_GROUND - 13, t - 2600u, 800u);
     } else if (t < 5200u) {
         if (t < 4200u) ch_poof(c, p1 + 4, CH_GROUND - 13, t - 3400u, 800u);
-        ch_player(c, p1, CH_GROUND, s->now_ms);
+        /* Reappearance pops up out of the arrival poof, overshooting 1 px. */
+        int pop = (1000 - kmo_ease_out_back(t - 3400u, 500u)) * 12 / 1000;
+        ch_player(c, p1, CH_GROUND + dip + pop, s->now_ms);
     } else {
         ch_poof(c, p1 + 4, CH_GROUND - 13, t - 5200u, 800u);
     }
@@ -99,7 +116,8 @@ static void render_right(kso_canvas_t *c, const kso_state_t *s) {
         kso_round_rect(c, x - 3, y, 7, 7, 2, true);
         kso_px(c, x, y + 3, true);
     }
-    int tx = 32 + ch_sway(s->now_ms, 56);
+    /* Blossom head trails the stalk sway by 100 ms (follow-through). */
+    int tx = 32 + ch_sway(s->now_ms - 100u, 56);
     int ty = base - 48 - 5;
     kso_fill_circle(c, tx, ty, 4, true);
     kso_px(c, tx, ty, false);

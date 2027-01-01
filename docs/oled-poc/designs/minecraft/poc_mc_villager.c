@@ -6,8 +6,17 @@
  *        with a trade arrow into a "Hmm" speech bubble while the press is fresh.
  * Right: the trade UI — offer box, scrolling arrow, result box — plus a
  *        reputation bar driven by the total keypress count.
+ *
+ * Motion pass (kso_motion.h): the emerald pops in with ease-out-back and
+ * shrinks away with ease-in; the trade arrow wipes in (ease-out) 100 ms
+ * after the emerald and the "Hmm" bubble slides in 200 ms after, both
+ * retracting with ease-in at the end of the press window — a staggered
+ * entrance and exit instead of everything appearing on one frame. The
+ * reputation bar eases toward its new fill on each press. Scroll and mote
+ * periods are quantized to 100 ms frames.
  */
 #include "oled_canvas.h"
+#include "kso_motion.h"
 
 static void vl_draw_u32(kso_canvas_t *c, int x, int y, uint32_t value) {
     char buf[11];
@@ -61,21 +70,57 @@ static void vl_render_left(kso_canvas_t *c, const kso_state_t *s) {
     kso_rect(c, 30, 44, 4, 6, false);
     kso_hline(c, 29, 49, 6, false);
 
-    /* on a fresh keypress: emerald pop (size follows recency), arrow, bubble */
+    /* on a fresh keypress: emerald pop, then a staggered arrow wipe and
+     * bubble slide-in; everything retracts before the press window ends */
     if (active != 0) {
-        int h = 4 - (int)(delta * 4u / 1200u);
-        if (h < 1) h = 1;
-        for (int i = -h; i <= h; i++) {
-            int w = h - (i < 0 ? -i : i);
-            kso_hline(c, 24 - w, 26 + i, w * 2 + 1, true);
+        /* emerald: ease-out-back pop-in, hold, ease-in shrink-out */
+        int grow = kmo_ease_out_back(delta, 300u);
+        int shrink = 1000;
+        if (delta >= 900u) shrink = 1000 - kmo_ease_in(delta - 900u, 300u);
+        int h = 4 * grow / 1000;
+        h = h * shrink / 1000;
+        if (h >= 1) {
+            int ey = 28 - 2 * grow / 1000;
+            for (int i = -h; i <= h; i++) {
+                int w = h - (i < 0 ? -i : i);
+                kso_hline(c, 24 - w, ey + i, w * 2 + 1, true);
+            }
         }
-        kso_line(c, 30, 26, 40, 26, true);
-        kso_px(c, 41, 25, true);
-        kso_px(c, 41, 27, true);
-        kso_round_rect(c, 43, 22, 20, 13, 4, true);
-        kso_draw_text(c, 44, 25, "Hmm", true);
-        kso_px(c, 45, 35, true);
-        kso_px(c, 44, 37, true);
+
+        /* arrow: wipes in 100 ms after the emerald, retracts at the end */
+        if (delta >= 100u) {
+            int aw;
+            if (delta < 300u) {
+                aw = 10 * kmo_ease_out(delta - 100u, 200u) / 1000;
+            } else if (delta < 1000u) {
+                aw = 10;
+            } else {
+                aw = 10 - 10 * kmo_ease_in(delta - 1000u, 200u) / 1000;
+            }
+            if (aw > 0) {
+                kso_line(c, 30, 26, 30 + aw, 26, true);
+                if (aw >= 9) {
+                    kso_px(c, 31 + aw, 25, true);
+                    kso_px(c, 31 + aw, 27, true);
+                }
+            }
+        }
+
+        /* bubble: slides in from the right 200 ms in, slides out at the end */
+        if (delta >= 200u) {
+            int off;
+            if (delta < 400u) {
+                off = 8 - 8 * kmo_ease_out(delta - 200u, 200u) / 1000;
+            } else if (delta < 1000u) {
+                off = 0;
+            } else {
+                off = 8 * kmo_ease_in(delta - 1000u, 200u) / 1000;
+            }
+            kso_round_rect(c, 43 + off, 22, 20, 13, 4, true);
+            kso_draw_text(c, 44 + off, 25, "Hmm", true);
+            kso_px(c, 45 + off, 35, true);
+            kso_px(c, 44 + off, 37, true);
+        }
     }
 
     vl_panel_top(c, s, "VILLAGER");
@@ -98,7 +143,7 @@ static void vl_render_right(kso_canvas_t *c, const kso_state_t *s) {
     kso_draw_text_centered(c, 17, 60, "2W", true);
 
     /* scrolling arrow dashes */
-    int off = (int)((s->now_ms / 150u) & 1u);
+    int off = (int)((s->now_ms / 200u) & 1u);
     for (int x = 28 + off; x <= 40; x += 2) kso_px(c, x, 49, true);
     kso_px(c, 42, 48, true);
     kso_px(c, 42, 50, true);
@@ -115,15 +160,20 @@ static void vl_render_right(kso_canvas_t *c, const kso_state_t *s) {
 
     /* sparkle motes drift up along the bottom of the panel */
     for (int i = 0; i < 6; i++) {
-        uint32_t t = s->now_ms / 150u + (uint32_t)i * 11u;
+        uint32_t t = s->now_ms / 200u + (uint32_t)i * 11u;
         kso_px(c, 6 + (int)(t % 50u), 84 - (int)(t % 18u), true);
     }
 
-    /* reputation bar from total presses */
+    /* reputation bar from total presses; eases to the new fill on each press */
     kso_draw_text(c, 4, 98, "REP", true);
     kso_rect(c, 4, 108, 56, 9, true);
     uint32_t rep = s->left_presses + s->right_presses;
     int fill = (int)(rep % 55u);
+    uint32_t delta = s->now_ms - s->last_press_ms;
+    if (rep > 0u && delta < 300u) {
+        int prev = (int)((rep - 1u) % 55u);
+        if (fill > prev) fill = prev + (fill - prev) * kmo_ease_out(delta, 300u) / 1000;
+    }
     if (fill > 0) kso_fill_rect(c, 5, 109, fill, 7, true);
     kso_draw_text(c, 4, 120, "HITS", true);
     vl_draw_u32(c, 30, 120, rep);

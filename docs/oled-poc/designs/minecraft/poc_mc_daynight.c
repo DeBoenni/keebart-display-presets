@@ -9,8 +9,16 @@
  *        then the crescent moon and twinkling stars at night.
  * Right: an analog clock dial tracking the 60 s cycle, a cycle progress
  *        bar, and a DAY n counter where n is the total keypress count.
+ *
+ * Motion (kso_motion.h): sun and moon ride a circular arc (cosine x + sine
+ *        y on one phase) instead of a linear x sweep, rise from behind the
+ *        hills with ease-out and sink with ease-in so the day/night
+ *        hand-off stays hidden below the ridgeline; stars pop in one per
+ *        100 ms frame at nightfall (stagger) and set in reverse order at
+ *        dawn. Clock hands and the progress bar stay linear by design.
  */
 #include "oled_canvas.h"
+#include "kso_motion.h"
 
 #define DN_CYCLE 60000u
 #define DN_HALF 30000u
@@ -45,22 +53,35 @@ static void dn_hills(kso_canvas_t *c) {
     }
 }
 
-/* Sun by day, crescent moon plus stars by night; both arc over 30 s. */
+/* Sun by day, crescent moon plus stars by night; both ride a circular arc
+ * over 30 s (cosine x + sine y on one shared phase) instead of a linear x
+ * sweep. Each rises from behind the hills with ease-out and sinks back with
+ * ease-in, so the day/night hand-off happens hidden below the ridgeline.
+ * Stars pop in one per 100 ms frame at nightfall (stagger) and set in
+ * reverse order at dawn. */
 static void dn_sky(kso_canvas_t *c, uint32_t now) {
     uint32_t ph = now % DN_CYCLE;
     if (ph < DN_HALF) {
-        int x = 4 + (int)(ph * 56u / DN_HALF);
-        int y = 98 - kso_sin32(ph * 16u / DN_HALF) * 72 / 127;
+        uint32_t arc = ph * 16u / DN_HALF;
+        int x = 32 - kso_sin32(arc + 8u) * 28 / 127;
+        int y = 98 - kso_sin32(arc) * 72 / 127;
+        if (ph < 500u) y += (1000 - kmo_ease_out(ph, 500u)) * 30 / 1000;
+        if (ph > DN_HALF - 500u) y += kmo_ease_in(ph - (DN_HALF - 500u), 500u) * 30 / 1000;
         kso_fill_circle(c, x, y, 6, true);
         kso_fill_circle(c, x, y, 4, false);
         kso_fill_circle(c, x, y, 2, true);
     } else {
         uint32_t np = ph - DN_HALF;
-        int x = 4 + (int)(np * 56u / DN_HALF);
-        int y = 98 - kso_sin32(np * 16u / DN_HALF) * 72 / 127;
+        uint32_t arc = np * 16u / DN_HALF;
+        int x = 32 - kso_sin32(arc + 8u) * 28 / 127;
+        int y = 98 - kso_sin32(arc) * 72 / 127;
+        if (np < 500u) y += (1000 - kmo_ease_out(np, 500u)) * 30 / 1000;
+        if (np > DN_HALF - 500u) y += kmo_ease_in(np - (DN_HALF - 500u), 500u) * 30 / 1000;
         kso_fill_circle(c, x, y, 6, true);
         kso_fill_circle(c, x + 3, y - 2, 5, false);
         for (uint32_t i = 0; i < 26u; i++) {
+            if (np < i * 100u) continue;                    /* staggered rise */
+            if (np >= DN_HALF - (25u - i) * 100u) continue; /* staggered set */
             uint32_t h = dn_hash(i * 11u + 3u);
             int sx = (int)(h % 64u);
             int sy = 8 + (int)((h >> 8u) % 66u);

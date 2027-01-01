@@ -5,13 +5,25 @@
  *        raises the arm and lights the lamp, OFF drops the arm and darkens it.
  * Right: the same state drives a door: open shows the swung panel and a lit
  *        doorway with floor spill, shut shows the closed panel; a caption prints
- *        OPEN or SHUT. Events mode only — no now_ms is read anywhere.
+ *        OPEN or SHUT.
+ *
+ * Motion: lever arm swings between OFF/ON over 200-300ms using last_press_ms
+ * (ease-out-back flip up with overshoot, ease-out drop down). Lamp rays scale
+ * in with the same transition. Door snaps binary (restraint — one hero).
  */
 #include "oled_canvas.h"
+#include "kso_motion.h"
 
 /* Lever state is pure press-count parity: odd total = ON. */
 static int lv_on(const kso_state_t *s) {
     return ((s->left_presses + s->right_presses) & 1u) != 0u;
+}
+
+/* Transition progress 0..1000 since the last keypress. Wraps safe: if
+ * now_ms < last_press_ms the uint32 diff is huge and easing clamps to 1000. */
+static int lv_prog(const kso_state_t *s, int on) {
+    uint32_t elapsed = s->now_ms - s->last_press_ms;
+    return on ? kmo_ease_out_back(elapsed, 300u) : kmo_ease_out(elapsed, 200u);
 }
 
 static void lv_draw_u32(kso_canvas_t *c, int x, int y, uint32_t v) {
@@ -38,6 +50,7 @@ static void lv_top_band(kso_canvas_t *c, const char *title, int on) {
 
 static void lv_left(kso_canvas_t *c, const kso_state_t *s) {
     int on = lv_on(s);
+    int prog = lv_prog(s, on);
 
     /* Stone base with brick courses. */
     kso_rect(c, 6, 92, 36, 25, true);
@@ -48,10 +61,12 @@ static void lv_left(kso_canvas_t *c, const kso_state_t *s) {
     kso_vline(c, 33, 100, 9, true);
     kso_vline(c, 24, 109, 8, true);
 
-    /* Lever plate, arm and knob; the arm leans up-right when ON. */
+    /* Lever plate, arm and knob; the arm swings between OFF (13,76) and
+     * ON (45,70) with eased motion — ease-out-back overshoot when flipping
+     * up, ease-out drop when falling. */
     kso_fill_rect(c, 24, 88, 10, 4, true);
-    int kx = on ? 45 : 13;
-    int ky = on ? 70 : 76;
+    int kx = 13 + (45 - 13) * prog / 1000;
+    int ky = 76 + (70 - 76) * prog / 1000;
     kso_line(c, 29, 90, kx, ky, true);
     kso_line(c, 30, 91, kx + 1, ky + 1, true);
     kso_fill_circle(c, kx, ky, 3, true);
@@ -61,17 +76,19 @@ static void lv_left(kso_canvas_t *c, const kso_state_t *s) {
     kso_line(c, 29, 86, 46, 42, true);
     if (on) kso_line(c, 30, 87, 47, 43, true);
 
-    /* Lamp: solid glow with rays when ON, hollow ring when OFF. */
+    /* Lamp: solid glow with rays when ON, hollow ring when OFF.
+     * Ray length scales in with the transition (ease-out-back pop). */
     if (on) {
         kso_fill_circle(c, 50, 32, 8, true);
         kso_fill_circle(c, 50, 32, 5, false);
         kso_fill_circle(c, 50, 32, 3, true);
+        int r_out = 11 + 3 * prog / 1000; /* 11 → 14, overshoots slightly */
         for (int k = 0; k < 8; k++) {
             uint32_t a = (uint32_t)k * 4u;
             int x1 = 50 + kso_sin32(a) * 11 / 127;
             int y1 = 32 + kso_sin32(a + 8u) * 11 / 127;
-            int x2 = 50 + kso_sin32(a) * 14 / 127;
-            int y2 = 32 + kso_sin32(a + 8u) * 14 / 127;
+            int x2 = 50 + kso_sin32(a) * r_out / 127;
+            int y2 = 32 + kso_sin32(a + 8u) * r_out / 127;
             kso_line(c, x1, y1, x2, y2, true);
         }
     } else {

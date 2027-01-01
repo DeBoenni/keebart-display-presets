@@ -11,8 +11,17 @@
  *        depth readout, rising micro-bubbles and an O2 air bar.
  * Right: drifting caustic dots, a vertical depth gauge, digital DEPTH/O2
  *        readouts, remaining-air pips and the drowning warning vignette.
+ *
+ * Motion: each bubble dips for one 100 ms frame of anticipation before it
+ * pops, the pop ring expands with ease-out while droplets fall with ease-in
+ * gravity (follow-through), SURFACED slides up with an ease-out entrance, a
+ * surface refill staggers the air pips in one per 100 ms, the post-dive sonar
+ * ping eases out over a 1200 ms cycle, and all blinks are quantized to
+ * 100 ms-multiple cycles. Surface, micro-bubbles and caustics keep their
+ * slow sine drift (ambient layer).
  */
 #include "oled_canvas.h"
+#include "kso_motion.h"
 
 #define BR_CYCLE_MS 40000u
 #define BR_UNDER_MS 30000u
@@ -76,23 +85,33 @@ static void br_render_left(kso_canvas_t *c, const kso_state_t *s) {
         int cx = gx + 2, cy = 22;
         uint32_t pt = (10u - (uint32_t)i) * 3000u; /* this bubble's pop time */
         if (m.surfaced || m.phase < pt) {
-            kso_blit_mask(c, gx, 20, 5, 5, BR_BUBBLE, true);
-            kso_px(c, cx - 1, cy - 1, false); /* shine */
+            /* Anticipation: one-frame dip in the 100 ms before the pop. */
+            int dip = (!m.surfaced && pt - m.phase <= 100u) ? 1 : 0;
+            kso_blit_mask(c, gx, 20 + dip, 5, 5, BR_BUBBLE, true);
+            kso_px(c, cx - 1, cy - 1 + dip, false); /* shine */
         } else if (m.phase < pt + BR_POP_MS) {
-            /* Pop ring: grows then vanishes over BR_POP_MS. */
-            int r = 1 + (int)((m.phase - pt) * 3u / BR_POP_MS);
+            /* Pop ring: ease-out expansion over BR_POP_MS, then vanishes. */
+            uint32_t t = m.phase - pt;
+            int r = 1 + kmo_ease_out(t, BR_POP_MS) * 3 / 1000;
             kso_fill_circle(c, cx, cy, r, true);
             if (r > 1) kso_fill_circle(c, cx, cy, r - 1, false);
-            kso_px(c, cx + r, cy - r, true);
-            kso_px(c, cx - r, cy + r, true);
+            /* Follow-through: droplets fall with gravity (ease-in). */
+            int fall = kmo_ease_in(t, BR_POP_MS) * 5 / 1000;
+            kso_px(c, cx + r, cy - r + fall, true);
+            kso_px(c, cx - r, cy + r + fall, true);
         }
     }
 
     kso_draw_text(c, 2, 32, "DEPTH", true);
     br_draw_u32(c, 44, 32, m.depth_m);
     kso_draw_text(c, 56, 32, "M", true);
-    if (m.surfaced) kso_draw_text_centered(c, 32, 42, "SURFACED", true);
-    if (m.air == 0u && ((s->now_ms / 250u) & 1u) == 0u) {
+    /* SURFACED slides up into place with an ease-out entrance. */
+    if (m.surfaced) {
+        int p = kmo_ease_out(s->now_ms - s->last_press_ms, 300u);
+        int yo = (1000 - p) * 4 / 1000;
+        kso_draw_text_centered(c, 32, 42 + yo, "SURFACED", true);
+    }
+    if (m.air == 0u && ((s->now_ms / 300u) & 1u) == 0u) {
         kso_draw_text_centered(c, 32, 52, "DROWNING", true);
     }
 
@@ -135,24 +154,27 @@ static void br_render_right(kso_canvas_t *c, const kso_state_t *s) {
     br_draw_u32(c, 20, 26, m.air);
     kso_draw_text(c, 32, 26, "/10", true);
 
-    /* Remaining-air pips. */
+    /* Remaining-air pips; a surface refill staggers in one pip per 100 ms. */
+    uint32_t recent = s->now_ms - s->last_press_ms; /* wrap-safe */
     for (int i = 0; i < 10; i++) {
         int x = 4 + i * 5;
-        if ((uint32_t)i < m.air) kso_fill_rect(c, x, 40, 3, 3, true);
+        bool lit = (uint32_t)i < m.air;
+        if (m.surfaced && recent < 1000u && (uint32_t)i * 100u > recent) lit = false;
+        if (lit) kso_fill_rect(c, x, 40, 3, 3, true);
         else kso_rect(c, x, 40, 3, 3, true);
     }
 
     /* Drowning warning vignette, blinking when air runs low. */
-    if (m.air <= 3u && ((s->now_ms / 250u) & 1u) == 0u) {
+    if (m.air <= 3u && ((s->now_ms / 300u) & 1u) == 0u) {
         kso_rect(c, 0, 0, 64, 128, true);
         kso_fill_rect(c, 2, 2, 60, 124, false);
         kso_draw_text_centered(c, 32, 60, "DROWNING", true);
     }
 
-    /* Expanding ring once the last bubble has popped. */
+    /* Expanding sonar ping once the last bubble has popped (eased cycle). */
     if (m.air == 0u && m.phase >= BR_UNDER_MS) {
-        uint32_t age = m.phase - BR_UNDER_MS;
-        int r = 4 + (int)((age / 120u) % 12u);
+        uint32_t t = (m.phase - BR_UNDER_MS) % 1200u;
+        int r = 4 + kmo_ease_out(t, 1200u) * 8 / 1000;
         kso_fill_circle(c, 28, 80, r, true);
         if (r > 2) kso_fill_circle(c, 28, 80, r - 2, false);
     }

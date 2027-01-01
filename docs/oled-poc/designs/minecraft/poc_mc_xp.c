@@ -11,8 +11,15 @@
  * Right: enchanting-table readout with LVL 1..3 cost rows (the highlighted row
  *        follows the active layer), a 2x-scaled lapis icon with orbiting
  *        sparkles, the lapis count and a mini XP bar.
+ *
+ * Motion: the LEVEL UP banner drops in with an ease-out-back pop (slide +
+ * overshooting underline) on each press inside the level-up window, the
+ * selected enchant row's cost pips chase one step per 100 ms, and the border
+ * blink is quantized to a 200 ms cycle. Orbs and sparkles keep their sine
+ * drift (ambient); the XP bars stay linear on purpose — they report progress.
  */
 #include "oled_canvas.h"
+#include "kso_motion.h"
 
 /* Original 5x5 lapis diamond and 3x3 orb masks, MSB = leftmost pixel. */
 static const uint8_t XP_LAPIS[5] = {0x20, 0x50, 0xF8, 0x50, 0x20};
@@ -24,7 +31,9 @@ typedef struct {
     uint32_t pct;     /* XP bar fill 0..99 */
     uint32_t lapis;   /* lapis count */
     uint32_t sel;     /* highlighted enchant row 0..2 */
-    bool levelup;     /* level-up flash active this frame */
+    uint32_t recent;  /* ms since the last press (wrap-safe) */
+    bool window;      /* inside the 5-press level-up window */
+    bool levelup;     /* level-up border blink active this frame */
 } xp_model_t;
 
 static xp_model_t xp_model_of(const kso_state_t *s) {
@@ -34,7 +43,9 @@ static xp_model_t xp_model_of(const kso_state_t *s) {
     m.pct = (m.total * 7u) % 100u;
     m.lapis = m.total % 64u;
     m.sel = s->layer % 3u;
-    m.levelup = (m.total % 25u) >= 20u && ((s->now_ms / 150u) & 1u) == 0u;
+    m.recent = s->now_ms - s->last_press_ms; /* wrap-safe */
+    m.window = (m.total % 25u) >= 20u;
+    m.levelup = m.window && ((s->now_ms / 200u) & 1u) == 0u;
     return m;
 }
 
@@ -75,10 +86,15 @@ static void xp_render_left(kso_canvas_t *c, const kso_state_t *s) {
     xp_draw_u32(c, 20, 0, m.pct);
     kso_draw_text(c, 32, 0, "%", true);
     xp_orbs(c, s);
-    if (m.levelup) {
-        kso_draw_text_centered(c, 32, 30, "LEVEL UP!", true);
-        kso_rect(c, 0, 0, 64, 128, true);
+    /* Level-up banner lands with an ease-out-back pop on each press. */
+    if (m.window) {
+        int p = kmo_ease_out_back(m.recent, 400u);
+        int yo = (1000 - p) * 6 / 1000; /* slides down from above */
+        kso_draw_text_centered(c, 32, 30 - yo, "LEVEL UP!", true);
+        int hw = p * 24 / 1000;         /* underline overshoots, then settles */
+        kso_hline(c, 32 - hw, 38, 2 * hw + 1, true);
     }
+    if (m.levelup) kso_rect(c, 0, 0, 64, 128, true);
     kso_draw_text_centered(c, 32, 46, "LEVEL", true);
     kso_draw_text(c, 2, 60, "LVL", true);
     xp_draw_u32(c, 26, 60, m.level);
@@ -102,9 +118,13 @@ static void xp_render_right(kso_canvas_t *c, const kso_state_t *s) {
         lbl[0] = 'L'; lbl[1] = 'V'; lbl[2] = 'L'; lbl[3] = ' ';
         lbl[4] = (char)('1' + r); lbl[5] = '\0';
         kso_draw_text(c, 5, y + 3, lbl, !sel);
+        /* Stagger: the selected row's cost pips chase one step per 100 ms. */
+        int chase = (int)((s->now_ms / 100u) % 3u);
         for (int p = 0; p < 3; p++) {
             int px = 46 + p * 5;
-            if (p <= r) kso_fill_rect(c, px, y + 4, 4, 4, !sel);
+            bool fill = p <= r;
+            if (sel && p == chase) fill = !fill;
+            if (fill) kso_fill_rect(c, px, y + 4, 4, 4, !sel);
             else kso_rect(c, px, y + 4, 4, 4, !sel);
         }
     }

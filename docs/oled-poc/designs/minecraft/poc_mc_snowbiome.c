@@ -6,8 +6,14 @@
  *       the bottom accumulates in quantized steps derived from now_ms.
  * Right: a snowman whose bulk grows with total key presses, plus a
  *        temperature readout with a small thermometer gauge.
+ *
+ * Motion pass: a press that grows the snowman eases the new radius in
+ *       over 400 ms (soft landing instead of a snap) and triggers a
+ *       1-frame impact dip plus a sine-arc hop. Flakes keep constant
+ *       terminal fall speed with sine sway; pines stay static anchors.
  */
 #include "oled_canvas.h"
+#include "kso_motion.h"
 
 #define SB_DRIFT_STEP_MS 700u
 #define SB_DRIFT_MAX     14
@@ -97,13 +103,23 @@ static void sb_render_right(kso_canvas_t *c, const kso_state_t *s) {
     uint32_t total = s->left_presses + s->right_presses;
     uint32_t grow = total / 16u;
     if (grow > 7u) grow = 7u;
+    uint32_t dt = s->now_ms - s->last_press_ms;
+    /* A press that completes a growth step: ease the new radius in over
+     * 400 ms, dip for 1 frame to absorb the impact, then a sine-arc hop. */
+    bool growing = total >= 16u && total < 128u && (total & 15u) == 0u && dt < 400u;
+    int hop = 0;
+    if (growing) {
+        if (dt < 100u) hop = 1;
+        else hop = -kso_sin32((dt - 100u) * 16u / 300u) * 3 / 127;
+    }
     int r1 = 5 + (int)grow;
+    if (growing) r1 = 5 + (int)grow - 1 + kmo_ease_out(dt, 400u) / 1000;
     int r2 = r1 * 2 / 3;
     if (r2 < 4) r2 = 4;
     int r3 = r2 * 2 / 3;
     if (r3 < 3) r3 = 3;
     int cx = 24;
-    int cy1 = 120 - r1;
+    int cy1 = 120 - r1 + hop;
     int cy2 = cy1 - r1 - r2 + 2;
     int cy3 = cy2 - r2 - r3 + 2;
     kso_fill_circle(c, cx, cy1, r1, true);

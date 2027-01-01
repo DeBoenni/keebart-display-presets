@@ -8,8 +8,15 @@
  * Right: the fired tear arcs across the panel with a trail, lands on the
  *        netherrack floor and pops into a small dashed blast; denser ash
  *        drifts here too.
+ *
+ * Motion: the ghast dips for one frame just before firing (anticipation);
+ *        the tear flies a half-sine arc (rises then falls); the blast ring
+ *        expands ease-out and its six rays reveal staggered one per frame,
+ *        each growing ease-out on its own clock; the spawn spark falls
+ *        ease-in like gravity.
  */
 #include "oled_canvas.h"
+#include "kso_motion.h"
 
 #define GH_WAIL 3600u
 #define GH_SHOT 4200u
@@ -29,7 +36,10 @@ static int gh_mouth_open(uint32_t now) {
 
 static void gh_render_left(kso_canvas_t *c, const kso_state_t *s) {
     uint32_t now = s->now_ms;
+    uint32_t sc = now % GH_SHOT;
     int bob = kso_sin32(now / 700u) * 4 / 127;
+    /* anticipation: one-frame dip in the 100 ms before the tear fires */
+    if (sc >= GH_FIRE - 100u && sc < GH_FIRE) bob += 2;
     int cy = 44 + bob;
     int open = gh_mouth_open(now);
 
@@ -59,11 +69,11 @@ static void gh_render_left(kso_canvas_t *c, const kso_state_t *s) {
     }
 
     /* spawn sparkle at full wail, where the tear leaves the mouth */
-    uint32_t sc = now % GH_SHOT;
     if (sc >= GH_FIRE && sc < GH_FIRE + 300u) {
         uint32_t h = gh_hash(sc / 60u);
         int sx = 32 + (int)(h % 9u) - 4;
-        int sy = cy + 26 + (int)(sc - GH_FIRE) / 20u;
+        /* ease-in fall: the spark accelerates downward like gravity */
+        int sy = cy + 26 + kmo_ease_in(sc - GH_FIRE, 300u) * 14 / 1000;
         kso_px(c, sx, sy, true);
         kso_px(c, sx + 1, sy, true);
     }
@@ -91,7 +101,8 @@ static void gh_render_right(kso_canvas_t *c, const kso_state_t *s) {
         /* tear arcing across the panel with a trail */
         uint32_t t = sc - GH_FIRE;
         int tx = 10 + (int)(t * 44u / GH_FLY_MS);
-        int ty = 44 - kso_sin32(t * 32u / GH_FLY_MS) * 14 / 127;
+        /* half-sine arc: rises then falls back to the blast height */
+        int ty = 44 - kso_sin32(t * 16u / GH_FLY_MS) * 14 / 127;
         for (int k = 1; k <= 3; k++) {
             int bx = tx - k * 5;
             if (bx >= 0) kso_px(c, bx, ty + k, true);
@@ -103,7 +114,8 @@ static void gh_render_right(kso_canvas_t *c, const kso_state_t *s) {
         uint32_t u = sc - GH_FIRE - GH_FLY_MS;
         int lx = 54;
         int ly = 44;
-        int r = (int)(u / 30u);
+        /* ease-out: the shockwave ring decelerates as it expands */
+        int r = kmo_ease_out(u, GH_BLAST_MS) * 23 / 1000;
         if (r > 18) r = 18;
         for (int a = 0; a < 16; a++) {
             if (u > 400u && ((a + (int)(u / 100u)) & 3) == 0) continue;
@@ -111,9 +123,12 @@ static void gh_render_right(kso_canvas_t *c, const kso_state_t *s) {
             int py = ly + kso_sin32((uint32_t)a * 2u + 8u) * r / 127;
             kso_px(c, px, py, true);
         }
-        int len = (int)(u / 80u);
-        if (len > 7) len = 7;
+        /* stagger: one ray per frame, each growing ease-out on its own clock */
         for (int i = 0; i < 6; i++) {
+            uint32_t d = (uint32_t)i * 100u;
+            if (u < d) continue;
+            int len = kmo_ease_out(u - d, GH_BLAST_MS) * 8 / 1000;
+            if (len > 7) len = 7;
             uint32_t h = gh_hash((uint32_t)i * 7u + 9u);
             kso_line(c, lx, ly, lx + kso_sin32(h & 31u) * len / 127,
                      ly + kso_sin32((h & 31u) + 8u) * len / 127, true);

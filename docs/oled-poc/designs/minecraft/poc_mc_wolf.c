@@ -6,8 +6,16 @@
  *        on recent typing; once the press count tames it, hearts float up.
  * Right: front-view wolf face whose ears perk up while typing is recent and
  *        whose eyes blink on a slow cycle.
+ *
+ * Motion pass (kso_motion.h): the ears perk up with an ease-out-back pop and
+ * relax with ease-in-out instead of snapping and decaying linearly; the head
+ * does a crouch-pop on fresh presses and a settle dip when the wolf sits
+ * down (anticipation + follow-through); hearts rise on eased arcs with a
+ * sine sway; the blink is now a quick 200 ms blink every 3 s instead of a
+ * slow toggle. Wag periods are quantized to 100 ms frames.
  */
 #include "oled_canvas.h"
+#include "kso_motion.h"
 
 /* 7x6 heart, row-major MSB-first. */
 static const uint8_t WF_HEART[6] = {
@@ -46,6 +54,14 @@ static void wf_render_left(kso_canvas_t *c, const kso_state_t *s) {
     int hx;
     int hy;
 
+    /* head follow-through: crouch-pop on a fresh press, settle dip on sitting */
+    int head_dy = 0;
+    if (delta < 200u) {
+        head_dy = 3 - 3 * kmo_ease_out_back(delta, 200u) / 1000;
+    } else if (delta >= 1100u && delta < 1300u) {
+        head_dy = 2 - 2 * kmo_ease_out(delta - 1100u, 200u) / 1000;
+    }
+
     kso_hline(c, 0, 100, 64, true);
 
     if (a >= 50) {
@@ -62,7 +78,7 @@ static void wf_render_left(kso_canvas_t *c, const kso_state_t *s) {
             kso_vline(c, lx, 76, 24, true);
             kso_hline(c, lx - 1, 100, 3, true);
         }
-        int wag = kso_sin32(s->now_ms / 90u) * 3 / 127;
+        int wag = kso_sin32(s->now_ms / 100u) * 3 / 127;
         kso_line(c, 50, 66, 58 + wag, 61 + wag, true);
         kso_px(c, 59 + wag, 60 + wag, true);
     } else {
@@ -74,26 +90,34 @@ static void wf_render_left(kso_canvas_t *c, const kso_state_t *s) {
         kso_vline(c, 30, 66, 14, true);
         kso_vline(c, 34, 80, 20, true);
         kso_hline(c, 33, 100, 4, true);
-        int wag = kso_sin32(s->now_ms / 140u) * 2 / 127;
+        int wag = kso_sin32(s->now_ms / 200u) * 2 / 127;
         kso_line(c, 50, 92, 56 + wag, 94, true);
         kso_px(c, 57 + wag, 95, true);
     }
 
-    /* head, snout, eye, ears shared by both poses */
-    kso_fill_rect(c, hx, hy, 13, 11, true);
-    kso_fill_rect(c, hx - 4, hy + 7, 5, 5, true);
-    kso_px(c, hx - 4, hy + 9, false);
-    kso_px(c, hx + 5, hy + 5, false);
-    kso_line(c, hx + 2, hy, hx + 1, hy - 7, true);
-    kso_line(c, hx + 9, hy, hx + 10, hy - 7, true);
-    if (tamed != 0) kso_rect(c, hx + 2, hy + 12, 9, 3, true);
+    /* head, snout, eye, ears shared by both poses (with follow-through offset) */
+    int hy2 = hy + head_dy;
+    kso_fill_rect(c, hx, hy2, 13, 11, true);
+    kso_fill_rect(c, hx - 4, hy2 + 7, 5, 5, true);
+    kso_px(c, hx - 4, hy2 + 9, false);
+    kso_px(c, hx + 5, hy2 + 5, false);
+    kso_line(c, hx + 2, hy2, hx + 1, hy2 - 7, true);
+    kso_line(c, hx + 9, hy2, hx + 10, hy2 - 7, true);
+    if (tamed != 0) kso_rect(c, hx + 2, hy2 + 12, 9, 3, true);
 
-    /* tamed and freshly typed: hearts float up */
+    /* tamed and freshly typed: hearts rise on eased arcs with a sine sway,
+     * staggered 600 ms apart */
     if (tamed != 0 && delta < 3000u) {
         for (int j = 0; j < 2; j++) {
             uint32_t age = (delta + (uint32_t)j * 600u) % 1400u;
-            int hyy = 44 - (int)(age * 22u / 1400u);
-            kso_blit_mask(c, 30 + j * 10, hyy, 7, 6, WF_HEART, true);
+            int hxx = 30 + j * 10 + kso_sin32(age / 44u + (uint32_t)j * 16u) * 2 / 127;
+            int hyy;
+            if (age < 900u) {
+                hyy = 44 - 14 * kmo_ease_in_out(age, 900u) / 1000;
+            } else {
+                hyy = 30 - 10 * kmo_ease_in(age - 900u, 500u) / 1000;
+            }
+            kso_blit_mask(c, hxx, hyy, 7, 6, WF_HEART, true);
         }
     }
 
@@ -108,8 +132,15 @@ static void wf_render_left(kso_canvas_t *c, const kso_state_t *s) {
 
 static void wf_render_right(kso_canvas_t *c, const kso_state_t *s) {
     uint32_t delta = s->now_ms - s->last_press_ms;
-    int perk = 0;
-    if (delta < 1500u) perk = (int)((1500u - delta) * 4u / 1500u);
+    /* ears perk with an ease-out-back pop, then relax with ease-in-out */
+    int perk;
+    if (delta < 300u) {
+        perk = 4 * kmo_ease_out_back(delta, 300u) / 1000;
+    } else if (delta < 1500u) {
+        perk = 4 - 4 * kmo_ease_in_out(delta - 300u, 1200u) / 1000;
+    } else {
+        perk = 0;
+    }
     int et = 36 - perk;
     uint32_t total = s->left_presses + s->right_presses;
     int tamed = total >= 30u ? 1 : 0;
@@ -132,8 +163,8 @@ static void wf_render_right(kso_canvas_t *c, const kso_state_t *s) {
     kso_px(c, 21, et + 2, true);
     kso_px(c, 43, et + 2, true);
 
-    /* eyes blink on a slow cycle */
-    if (((s->now_ms / 1700u) & 1u) != 0u) {
+    /* eyes: quick 200 ms blink every 3 s */
+    if ((s->now_ms % 3000u) < 200u) {
         kso_hline(c, 26, 55, 2, false);
         kso_hline(c, 36, 55, 2, false);
     } else {

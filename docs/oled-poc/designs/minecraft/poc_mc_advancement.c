@@ -10,8 +10,16 @@
  *        with the title below it, and L/R key counters in the footer.
  * Right: the toast queue with the current entry inverted, plus a progress
  *        bar to the next toast (a REPLAY bar during a keypress replay).
+ *
+ * Motion: the card slides in with ease-out-back (visible ~4 px overshoot pop)
+ * and exits with ease-in (gentle start, fast launch); the card's divider and
+ * ADVANCE! banner reveal staggered 100 ms apart after the card lands; the big
+ * icon dips 2 px in the 100 ms before each toast (anticipation) and takes a
+ * bumped ease-out settle starting 100 ms after the card lands (follow-through).
+ * The queue progress bar stays linear — it is a progress indicator.
  */
 #include "oled_canvas.h"
+#include "kso_motion.h"
 
 #define AD_PERIOD 8000u
 #define AD_COUNT 10u
@@ -44,10 +52,12 @@ static uint32_t ad_hash(uint32_t i) {
 }
 
 typedef struct {
-    uint32_t idx;   /* toast slot 0..9 */
-    int y;          /* card top edge, -40 means hidden above the screen */
-    bool replay;    /* a recent keypress is replaying the latest toast */
-    uint32_t frac;  /* 0..999 progress of the active phase */
+    uint32_t idx;       /* toast slot 0..9 */
+    int y;              /* card top edge, -40 means hidden above the screen */
+    bool replay;        /* a recent keypress is replaying the latest toast */
+    uint32_t frac;      /* 0..999 progress of the active phase */
+    uint32_t phase_ms;  /* ms since the current entrance started */
+    uint32_t land_ms;   /* entrance duration; lower rows stagger in after it */
 } ad_toast_t;
 
 static void ad_toast_of(const kso_state_t *s, ad_toast_t *t) {
@@ -58,21 +68,30 @@ static void ad_toast_of(const kso_state_t *s, ad_toast_t *t) {
     t->frac = p * 1000u / AD_PERIOD;
     t->replay = false;
     t->y = -40;
+    t->phase_ms = p;
+    t->land_ms = AD_SLIDE;
     uint32_t r = now - s->last_press_ms; /* wrap-safe subtraction */
     if (r < AD_REPLAY_MS) {
         t->replay = true;
         t->idx = (s->last_press_ms / AD_PERIOD) % AD_COUNT;
         t->frac = r * 1000u / AD_REPLAY_MS;
+        t->phase_ms = r;
+        t->land_ms = 600u;
         uint32_t q = r < 600u ? r : 600u;
-        t->y = -40 + (int)(q * 44u / 600u);
+        t->y = -40 + kmo_ease_out_back(q, 600u) * 44 / 1000;
         return;
     }
     if (p < AD_HOLD_END) {
-        uint32_t q = p < AD_SLIDE ? p : AD_SLIDE;
-        t->y = -40 + (int)(q * 44u / AD_SLIDE);
+        if (p < AD_SLIDE) {
+            /* Ease-out-back entrance: overshoots ~4 px past y=4, then settles. */
+            t->y = -40 + kmo_ease_out_back(p, AD_SLIDE) * 44 / 1000;
+        } else {
+            t->y = 4;
+        }
     } else if (p < AD_OUT_END) {
         uint32_t q = p - AD_HOLD_END;
-        t->y = 4 - (int)(q * 44u / (AD_OUT_END - AD_HOLD_END));
+        /* Ease-in exit: gentle start, fast launch back off the top. */
+        t->y = 4 - kmo_ease_in(q, AD_OUT_END - AD_HOLD_END) * 44 / 1000;
     }
 }
 
@@ -106,8 +125,13 @@ static void ad_card(kso_canvas_t *c, const ad_toast_t *t) {
     kso_fill_round_rect(c, 4, y + 3, 56, 26, 3, false);
     kso_blit_mask(c, 7, y + 6, 8, 8, AD_ICONS[t->idx], true);
     kso_draw_text(c, 19, y + 6, AD_TITLES[t->idx], true);
-    kso_hline(c, 5, y + 17, 54, true);
-    kso_draw_text_centered(c, 32, y + 21, "ADVANCE!", true);
+    /* Staggered reveal: divider at landing, ADVANCE! banner 100 ms later. */
+    if (t->phase_ms >= t->land_ms) {
+        kso_hline(c, 5, y + 17, 54, true);
+        if (t->phase_ms >= t->land_ms + 100u) {
+            kso_draw_text_centered(c, 32, y + 21, "ADVANCE!", true);
+        }
+    }
 }
 
 static void ad_big_icon(kso_canvas_t *c, int cx, int cy, uint32_t idx) {
@@ -136,7 +160,21 @@ static void render_left(kso_canvas_t *c, const kso_state_t *s) {
     ad_header(c, s, "TOAST");
     ad_stars(c, s->now_ms);
     ad_card(c, &t);
-    ad_big_icon(c, 32, 62, t.idx);
+    /* Big icon: 2 px anticipation dip in the 100 ms before each toast,
+       released as it enters, then a bumped settle starting 100 ms after
+       the card lands (follow-through behind the main body). */
+    uint32_t p = s->now_ms % AD_PERIOD;
+    int ioff = 0;
+    if (p >= AD_PERIOD - 100u) {
+        ioff = 2;
+    } else if (p < 100u) {
+        ioff = 2 - kmo_ease_out(p, 100u) * 2 / 1000;
+    } else if (p >= AD_SLIDE && p < AD_SLIDE + 100u) {
+        ioff = kmo_ease_in(p - AD_SLIDE, 100u) * 4 / 1000;
+    } else if (p >= AD_SLIDE + 100u && p < AD_SLIDE + 400u) {
+        ioff = (1000 - kmo_ease_out(p - AD_SLIDE - 100u, 300u)) * 4 / 1000;
+    }
+    ad_big_icon(c, 32, 62 + ioff, t.idx);
     kso_draw_text_centered(c, 32, 90, AD_TITLES[t.idx], true);
     kso_hline(c, 0, 118, 64, true);
     kso_draw_text(c, 2, 120, "L", true);

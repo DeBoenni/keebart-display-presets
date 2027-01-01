@@ -50,6 +50,7 @@ gitignored ephemeral dir) — enforced by the vibe-config guard tests.
 - Python 3.10+ for all tooling; run commands from the repo root
 - Preset folder IDs match [a-z][a-z0-9_]{0,31} and equal the preset.json `id`
 - C renderers: bounded, integer-only drawing; no heap, sleeps, polling loops or device access; <=2 KiB static writable data, <=1 KiB stack per render path
+- Animated presets: load `motion-skills:animation-principles` and `motion-skills:motion-art-direction` (skills of the `motion-skills` plugin in `~/.vibe/plugins/`) for easing, timing and what to animate. Adapt their numbers to the displays: 1-bit, <=10 fps, integer-only, durations quantized to whole 100 ms frames; keep animations procedural in `now_ms` — baked frame sequences exceed the 2 KiB static limit
 - `presets/official/` is read-only; community designs live in `presets/community/<id>/` with a LICENSE
 - Commit only the design folder; never commit compiled firmware, generated previews (site/, out/) or local settings
 - Docs and comments in English

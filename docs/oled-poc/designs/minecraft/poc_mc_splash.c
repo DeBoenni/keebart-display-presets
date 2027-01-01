@@ -8,8 +8,14 @@
  * Right: a rotating item showcase (dashed spin ring, cycling original item
  * masks with a flip wobble) above drifting clouds and a scrolling
  * '100% original!' marquee.
+ *
+ * Motion notes: each item swap gets a 100 ms anticipation dip, then an
+ * ease-out-back pop-in, while the name label follows one frame later
+ * (stagger) on an ease-out slide. Ambient layers (clouds, spin ring,
+ * marquee) keep their constant drift so the eye has static anchors.
  */
 #include "oled_canvas.h"
+#include "kso_motion.h"
 
 #define MS_ITEM_COUNT 5u
 #define MS_SPLASH_COUNT 8u
@@ -155,11 +161,24 @@ static void ms_render_right(kso_canvas_t *c, const kso_state_t *s) {
         kso_px(c, x, y + 1, true);
     }
 
-    /* showcase item cycles with a flip wobble */
+    /* showcase item cycles with a flip wobble; each swap gets a 100 ms
+     * anticipation dip, then an ease-out-back pop-in, while the name label
+     * follows one frame later (stagger) on an ease-out slide */
     uint32_t slot = (now / 1600u) % MS_ITEM_COUNT;
+    uint32_t slot_t = now % 1600u;
     bool flip = ((now / 400u) & 1u) == 0u;
-    ms_blit16(c, cx - 8, cy - 8, MS_ITEM_TBL[slot], flip);
-    kso_draw_text_centered(c, 32, 92, MS_ITEM_NAMES[slot], true);
+    int oy = 0;
+    if (slot_t >= 1500u) {
+        oy = 2; /* anticipation dip before the swap */
+    } else if (slot_t < 300u) {
+        oy = (1000 - kmo_ease_out_back(slot_t, 300u)) * 10 / 1000;
+    }
+    ms_blit16(c, cx - 8, cy - 8 + oy, MS_ITEM_TBL[slot], flip);
+    int ny = 96; /* staggered: label waits one frame, then slides up */
+    if (slot_t >= 100u) {
+        ny = 92 + (1000 - kmo_ease_out(slot_t - 100u, 300u)) * 4 / 1000;
+    }
+    kso_draw_text_centered(c, 32, ny, MS_ITEM_NAMES[slot], true);
 
     /* slot pips */
     for (uint32_t i = 0; i < MS_ITEM_COUNT; i++) {

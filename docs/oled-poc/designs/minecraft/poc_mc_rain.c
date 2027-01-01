@@ -7,8 +7,14 @@
  *       then a delayed jagged bolt burns in. Drop count follows wpm.
  * Right: a dark storm cloud with lighter rain beneath it, a strike
  *        counter and a small bolt icon.
+ *
+ * Motion pass: puddle ripples expand ease-out instead of linearly; each
+ *       strike gets a 1-frame leader-glow anticipation, an eased top-down
+ *       bolt burn-in and a dithered fade-out follow-through. Drops
+ *       intentionally keep constant terminal fall speed.
  */
 #include "oled_canvas.h"
+#include "kso_motion.h"
 
 #define RN_STRIKE_MS 7000u
 #define RN_FLASH_MS  300u
@@ -63,7 +69,8 @@ static void rn_render_left(kso_canvas_t *c, const kso_state_t *s) {
     for (int i = 0; i < 3; i++) {
         int cx = 12 + i * 20;
         uint32_t p = (s->now_ms / 110u + (uint32_t)i * 53u) % 220u;
-        int r = (int)(p * 5u / 220u);
+        /* Ease-out expansion: ripples spread fast, then gently settle. */
+        int r = kmo_ease_out(p, 220u) * 5 / 1000;
         int y = 121;
         kso_hline(c, cx - r, y, 2 * r + 1, true);
         if (r >= 2) kso_hline(c, cx - r + 2, y - 1, 2 * r - 3, true);
@@ -75,16 +82,29 @@ static void rn_render_left(kso_canvas_t *c, const kso_state_t *s) {
     rn_rain(c, s->now_ms, 1u, drops, -4, 116, -4, 70, 4);
 
     uint32_t sp = s->now_ms % RN_STRIKE_MS;
-    if (sp >= RN_FLASH_MS && sp < RN_BOLT_MS) {
-        /* Delayed jagged bolt after the flash. */
+    if (sp >= RN_STRIKE_MS - 100u) {
+        /* Anticipation: 1-frame leader glow at the strike point. */
         uint32_t seed = s->now_ms / RN_STRIKE_MS;
+        int ox = 14 + (int)(rn_hash(seed * 7u + 3u) % 36u);
+        kso_px(c, ox, 5, true);
+        kso_hline(c, ox - 1, 6, 3, true);
+    }
+    if (sp >= RN_FLASH_MS && sp < RN_BOLT_MS + 200u) {
+        /* Delayed jagged bolt: eased top-down burn-in, hold, dither fade. */
+        uint32_t seed = s->now_ms / RN_STRIKE_MS;
+        uint32_t bt = sp - RN_FLASH_MS;
+        int segs = 11;
+        if (bt < 300u) segs = 1 + kmo_ease_out(bt, 300u) * 10 / 1000;
+        bool fade = sp >= RN_BOLT_MS;
         int px = 14 + (int)(rn_hash(seed * 7u + 3u) % 36u);
         int py = 6;
-        for (int k = 0; k < 11; k++) {
+        for (int k = 0; k < segs; k++) {
             int nx = 14 + (int)(rn_hash(seed * 31u + (uint32_t)k * 13u + 5u) % 36u);
             int ny = 6 + (k + 1) * 9;
-            kso_line(c, px, py, nx, ny, true);
-            if (k == 4 || k == 7) kso_line(c, nx, ny, nx + 9, ny - 5, true);
+            if (!fade || (k & 1) == 0) {
+                kso_line(c, px, py, nx, ny, true);
+                if (k == 4 || k == 7) kso_line(c, nx, ny, nx + 9, ny - 5, true);
+            }
             px = nx;
             py = ny;
         }

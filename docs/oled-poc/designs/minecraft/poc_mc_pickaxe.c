@@ -6,8 +6,14 @@
  * stages per press until it shatters into rubble and flying chips.
  * Right: a durability bar draining with total presses, a percent readout, a
  * blinking LOW warning and a sparkle field.
+ *
+ * Motion: swing = 100 ms wind-up (anticipation) + ease-in strike + overshoot
+ * settle (follow-through); impact star retimed to the strike landing; chips
+ * drift on sine arcs; durability bar eases down after each press; periods
+ * quantized to 100 ms frames.
  */
 #include "oled_canvas.h"
+#include "kso_motion.h"
 
 static uint32_t pk_hash(uint32_t i) {
     return (i * 2654435761u + 97u) >> 24;
@@ -32,7 +38,7 @@ static void pk_sparkles(kso_canvas_t *c, const kso_state_t *s, uint32_t seed, in
                         int y0, int y1) {
     for (int i = 0; i < count; i++) {
         uint32_t h = pk_hash((uint32_t)i * 2u + seed);
-        if (((s->now_ms / 230u + h) % 5u) != 0u) continue;
+        if (((s->now_ms / 200u + h) % 5u) != 0u) continue;
         int x = 2 + (int)(h % 60u);
         int y = y0 + (int)((h >> 8) % (uint32_t)(y1 - y0));
         kso_px(c, x, y, true);
@@ -52,11 +58,19 @@ static void pk_render_left(kso_canvas_t *c, const kso_state_t *s) {
     kso_fill_rect(c, 28, 8, 8, 6, true);
     kso_px(c, 32, 15, true);
 
-    /* swing angle: -45..+45 sweep over 500 ms after a press, rest at +30 */
+    /* swing angle: 100 ms wind-up (anticipation), 400 ms accelerating strike
+       (ease-in), 200 ms overshoot settle (follow-through), rest at +30 */
     int a;
-    if (delta < 500u) a = -45 + (int)(delta * 90u / 500u);
-    else a = 30;
-    a += kso_sin32(s->now_ms / 240u) * 3 / 127;
+    if (delta < 100u) {
+        a = 30 - 75 * kmo_ease_out(delta, 100u) / 1000;
+    } else if (delta < 500u) {
+        a = -45 + 90 * kmo_ease_in(delta - 100u, 400u) / 1000;
+    } else if (delta < 700u) {
+        a = 45 - 15 * kmo_ease_out_back(delta - 500u, 200u) / 1000;
+    } else {
+        a = 30;
+    }
+    a += kso_sin32(s->now_ms / 200u) * 3 / 127;
     uint32_t p = (uint32_t)((a * 32) / 360);
     int hx = kso_sin32(p);
     int hy = kso_sin32(p + 8u);
@@ -86,9 +100,11 @@ static void pk_render_left(kso_canvas_t *c, const kso_state_t *s) {
         }
         for (uint32_t i = 0; i < 7u; i++) {
             uint32_t h = pk_hash(i * 9u + 31u);
-            uint32_t per = 90u + (h % 120u);
-            int cxp = bx + 12 + (int)(h % 23u) - 11;
-            int cyp = by + 12 - (int)((s->now_ms / per + (h >> 5)) % 26u);
+            uint32_t tick = s->now_ms / 100u;
+            uint32_t spd = 1u + (h % 2u);
+            /* chips drift on a sine arc while they rise */
+            int cxp = bx + 12 + (int)(h % 23u) - 11 + kso_sin32(tick + h) * 2 / 127;
+            int cyp = by + 12 - (int)((tick * spd + (h >> 5)) % 26u);
             kso_px(c, cxp, cyp, true);
             kso_px(c, cxp + 1, cyp, true);
         }
@@ -98,15 +114,15 @@ static void pk_render_left(kso_canvas_t *c, const kso_state_t *s) {
             kso_px(c, bx + 2 + (int)(h % 20u), by + 2 + (int)((h >> 6) % 20u), true);
         }
         for (int i = 0; i <= stage; i++) {
-            int j = (int)((s->now_ms / 130u + (uint32_t)i) % 2u);
+            int j = (int)((s->now_ms / 100u + (uint32_t)i) % 2u);
             kso_line(c, bx + 12, by + 12, bx + 2 + i * 3 + j, by + 3, true);
             kso_line(c, bx + 12, by + 12, bx + 21, by + 4 + i * 3, true);
             kso_line(c, bx + 12, by + 12, bx + 4, by + 21 - j, true);
         }
     }
 
-    /* impact star on a fresh hit */
-    if (delta < 160u) {
+    /* impact star as the strike lands (contact ~300-500 ms after the press) */
+    if (delta >= 300u && delta < 500u) {
         kso_line(c, bx + 4, by - 4, bx + 20, by - 12, true);
         kso_line(c, bx + 20, by - 4, bx + 4, by - 12, true);
         kso_px(c, bx + 12, by - 8, true);
@@ -120,19 +136,26 @@ static void pk_render_left(kso_canvas_t *c, const kso_state_t *s) {
 
 static void pk_render_right(kso_canvas_t *c, const kso_state_t *s) {
     uint32_t total = s->left_presses + s->right_presses;
+    uint32_t delta = s->now_ms - s->last_press_ms;
     int dur = 100 - (int)(total % 100u);
     if (dur < 0) dur = 0;
+    /* bar and readout ease down to the new value over 200 ms after a press */
+    int shown = dur;
+    if (total > 0u && delta < 200u) {
+        int prev = 100 - (int)((total - 1u) % 100u);
+        if (dur < prev) shown = prev + (dur - prev) * kmo_ease_out(delta, 200u) / 1000;
+    }
 
     kso_draw_text_centered(c, 32, 2, "DURABILITY", true);
     kso_hline(c, 0, 10, 64, true);
 
     /* durability bar draining with presses */
     kso_rect(c, 4, 16, 56, 12, true);
-    int fill = dur * 54 / 100;
+    int fill = shown * 54 / 100;
     if (fill > 0) kso_fill_rect(c, 5, 17, fill, 10, true);
 
     kso_draw_text(c, 2, 34, "USE", true);
-    pk_draw_u32(c, 26, 34, (uint32_t)dur);
+    pk_draw_u32(c, 26, 34, (uint32_t)shown);
     kso_draw_text(c, 46, 34, "%", true);
 
     if (dur < 30 && ((s->now_ms / 300u) % 2u) == 0u) {

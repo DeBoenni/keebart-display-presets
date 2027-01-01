@@ -10,8 +10,15 @@
  *        glow flicker runs through the pool.
  * Right: a magma block with shimmering glowing cracks plus rising heat
  *        pixels, and a WPM readout in the bottom strip.
+ *
+ * Motion (kso_motion.h): bubbles rise with ease-in buoyancy, hold a
+ *        one-frame anticipation dip before popping, and the pop ring bursts
+ *        with ease-out while a one-frame splash trails it (follow-through);
+ *        magma heat pixels accelerate upward (ease-in) on a sine arc instead
+ *        of a straight line.
  */
 #include "oled_canvas.h"
+#include "kso_motion.h"
 
 static uint32_t lv_hash(uint32_t a) {
     return (a * 2654435761u + 97u) >> 24;
@@ -66,23 +73,36 @@ static void lv_pool(kso_canvas_t *c, uint32_t t) {
     }
 }
 
-/* Bubbles rise through the pool and pop into expanding rings at the crust. */
+/* Bubbles rise through the pool and pop into expanding rings at the crust.
+ * Rise is ease-in (buoyant acceleration) with a one-frame anticipation dip
+ * before the pop; the ring bursts ease-out and a splash trails it by one
+ * frame (follow-through). */
 static void lv_bubbles(kso_canvas_t *c, uint32_t t) {
     for (uint32_t i = 0; i < 6u; i++) {
         uint32_t h = lv_hash(i * 7u + 13u);
         uint32_t period = 900u + (h & 7u) * 160u;
         uint32_t age = (t + (h >> 3u) * 131u) % period;
+        uint32_t pop_at = period * 7u / 8u;
         int x = 12 + (int)((h >> 6u) % 40u);
         int surf = lv_surface_y(x, t);
         int span = 126 - surf;
         if (span < 10) span = 10;
-        if (age > period * 7u / 8u) {
-            uint32_t pr = (age - period * 7u / 8u) * 20u / (period / 8u);
-            int r = 1 + (int)pr;
+        if (age > pop_at) {
+            uint32_t pt = age - pop_at;
+            uint32_t pdur = period - pop_at;
+            int r = 1 + kmo_ease_out(pt, pdur) * 19 / 1000;
             kso_fill_circle(c, x, surf, r, true);
             if (r > 1) kso_fill_circle(c, x, surf, r - 1, false);
+            if (pt >= 100u && pt < 200u) { /* trailing splash */
+                kso_px(c, x - 2, surf - 2, true);
+                kso_px(c, x + 2, surf - 2, true);
+                kso_px(c, x, surf - 3, true);
+            }
         } else {
-            int y = 126 - (int)(age * (uint32_t)span / period);
+            bool dip = (age + 100u >= pop_at); /* anticipation wind-up */
+            uint32_t rt = dip ? age - 100u : age;
+            int prog = kmo_ease_in_long(rt, pop_at);
+            int y = 126 - prog * span / 1000 + (dip ? 2 : 0);
             int rr = 1 + (int)(age / (period / 3u));
             kso_fill_circle(c, x, y, rr, false);
             kso_px(c, x, y, true);
@@ -124,8 +144,12 @@ static void lv_magma(kso_canvas_t *c, uint32_t t) {
         uint32_t h = lv_hash(i * 17u + 5u);
         uint32_t period = 800u + (h & 7u) * 150u;
         uint32_t age = (t + (h >> 4u) * 173u) % period;
-        int x = 14 + (int)((h >> 8u) % 36u);
-        int y = 104 - (int)(age * 78u / period);
+        /* Heat pixels accelerate upward (ease-in) and sway on a sine arc
+         * instead of rising in a straight line. */
+        int prog = kmo_ease_in_long(age, period);
+        int y = 104 - prog * 78 / 1000;
+        int x = 14 + (int)((h >> 8u) % 36u)
+              + kso_sin32(age / 90u + i * 5u) * 3 / 127;
         kso_px(c, x, y, true);
         if ((h & 1u) != 0u) kso_px(c, x, y - 1, true);
     }

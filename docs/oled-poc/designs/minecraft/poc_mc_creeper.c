@@ -7,8 +7,14 @@
  *       smoke puffs; blast size scales with wpm.
  * Right: a TNT block with a flickering fuse spark; each keypress sends an
  *        expanding dashed blast ring across the panel; wpm readout at bottom.
+ *
+ * Motion: the hiss swell eases in (accelerating) after a one-frame
+ *        counter-dip (anticipation); the flash ring pops with ease-out-back
+ *        overshoot; smoke debris and both blast rings expand ease-out and
+ *        settle (follow-through). All durations stay multiples of 100 ms.
  */
 #include "oled_canvas.h"
+#include "kso_motion.h"
 
 #define CR_HISS_MS 700u
 #define CR_FLASH_MS 950u
@@ -66,7 +72,12 @@ static void cr_render_left(kso_canvas_t *c, const kso_state_t *s) {
     }
 
     int swell = 1 + (kso_sin32(s->now_ms / 160u) + 127) / 200;
-    if (age < CR_HISS_MS) swell += (int)(age * 8u / CR_HISS_MS);
+    if (age < CR_HISS_MS) {
+        /* anticipation: one-frame counter-dip, then an accelerating
+           (ease-in) swell as the fuse burns down */
+        if (age < 100u) swell -= 1;
+        swell += kmo_ease_in(age, CR_HISS_MS) * 8 / 1000;
+    }
     int h = 17 + swell;
     int cx = 32;
     int cy = 112 - h;
@@ -76,8 +87,8 @@ static void cr_render_left(kso_canvas_t *c, const kso_state_t *s) {
         h = 27;
         cy = 112 - h;
         kso_fill_rect(c, cx - h, cy - h, 2 * h, 2 * h, true);
-        int grow = (int)((age - CR_HISS_MS) / 4u);
-        if (grow > 12) grow = 12;
+        /* ease-out-back: the ring overshoots, then settles (impact pop) */
+        int grow = kmo_ease_out_back(age - CR_HISS_MS, CR_FLASH_MS - CR_HISS_MS) * 12 / 1000;
         kso_fill_circle(c, cx, cy, h + grow, true);
     } else if (age >= CR_FLASH_MS && age < CR_BOOM_MS) {
         /* aftermath: cracked outline, crater in the grass, smoke puffs */
@@ -88,16 +99,18 @@ static void cr_render_left(kso_canvas_t *c, const kso_state_t *s) {
         if (cr < 6) cr = 6;
         kso_fill_circle(c, cx, 114, cr, false);
         uint32_t p = age - CR_FLASH_MS;
+        /* ease-out-long: debris shoots out fast, then drifts and settles
+           (follow-through trailing the flash) */
+        int prog = kmo_ease_out_long(p, CR_BOOM_MS - CR_FLASH_MS);
         int count = 8 + boom * 2;
         for (int i = 0; i < count; i++) {
             uint32_t hh = cr_hash((uint32_t)i * 7u + 3u);
             int dx = (int)(hh & 31u) - 16;
             int dy = -((int)((hh >> 5) & 15u) + 4);
-            int dist = (int)(p / 6u);
+            int dist = prog * 275 / 1000;
             int px = cx + dx * dist / 40;
-            int py = cy + dy * dist / 40 - (int)(p / 40u);
-            int r = 2 + (int)(p / 300u);
-            if (r > 8) r = 8;
+            int py = cy + dy * dist / 40 - prog * 41 / 1000;
+            int r = 2 + prog * 5 / 1000;
             for (int a = 0; a < 16; a++) {
                 if (p > 900u && ((a + (int)(p / 150u)) & 3) == 0) continue;
                 int x = px + kso_sin32((uint32_t)a * 2u) * r / 127;
@@ -115,14 +128,16 @@ static void cr_render_right(kso_canvas_t *c, const kso_state_t *s) {
 
     /* blast ring on a recent keypress, dashed out as it fades */
     if (age < CR_BOOM_MS) {
-        int r = (int)(age / 40u);
+        /* ease-out-long: the shockwave decelerates as it expands */
+        int prog = kmo_ease_out_long(age, CR_BOOM_MS);
+        int r = prog * 65 / 1000;
         for (int a = 0; a < 32; a++) {
             if (age > 1200u && ((a + (int)(age / 300u)) & 3) == 0) continue;
             int x = 32 + kso_sin32((uint32_t)a) * r / 127;
             int y = 58 + kso_sin32((uint32_t)a + 8u) * r / 127;
             kso_px(c, x, y, true);
         }
-        int r2 = (int)(age / 70u);
+        int r2 = prog * 37 / 1000;
         for (int a = 0; a < 32; a += 2) {
             int x = 32 + kso_sin32((uint32_t)a) * r2 / 127;
             int y = 58 + kso_sin32((uint32_t)a + 8u) * r2 / 127;

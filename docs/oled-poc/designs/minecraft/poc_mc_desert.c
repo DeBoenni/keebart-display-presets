@@ -6,8 +6,14 @@
  *       shimmer above the ground while a tumbleweed rolls across on a cycle.
  * Right: a stepped pyramid silhouette beside a vertical HEAT gauge whose
  *        fill level follows wpm.
+ *
+ * Motion pass: the tumbleweed crosses ease-in-out (catches the wind,
+ *       rolls, slows at the far side) and each ground contact leaves
+ *       ease-out dust puffs that linger 300 ms (follow-through). The
+ *       mirage shimmer stays ambient; sun and cactus stay static anchors.
  */
 #include "oled_canvas.h"
+#include "kso_motion.h"
 
 #define DS_TUMBLE_MS 9000u
 
@@ -66,10 +72,20 @@ static void ds_mirage(kso_canvas_t *c, uint32_t now) {
 /* Ring with rotating spokes, rolling right-to-left on a bounce. */
 static void ds_tumbleweed(kso_canvas_t *c, uint32_t now) {
     uint32_t t = now % DS_TUMBLE_MS;
-    int x = 66 - (int)(t * 76u / DS_TUMBLE_MS);
-    int s = kso_sin32(t * 64u / DS_TUMBLE_MS);
+    /* Ease-in-out crossing: catches the wind, rolls, slows at the far side. */
+    int x = 66 - kmo_ease_in_out_long(t, DS_TUMBLE_MS) * 76 / 1000;
+    uint32_t ph = t * 64u / DS_TUMBLE_MS;
+    int s = kso_sin32(ph);
     if (s < 0) s = -s;
     int y = 102 - s * 6 / 127;
+    /* Follow-through: dust puffs ease out and linger 300 ms after each
+     * ground contact (sin32 zero crossings at ph % 16 == 0). */
+    uint32_t since = (ph & 15u) * (DS_TUMBLE_MS / 64u);
+    if (since < 300u) {
+        int d = 1 + kmo_ease_out(since, 300u) * 3 / 1000;
+        kso_px(c, x - 6 - d, 105, true);
+        kso_px(c, x + 6 + d, 105, true);
+    }
     kso_fill_circle(c, x, y, 5, true);
     kso_fill_circle(c, x, y, 3, false);
     uint32_t rot = now / 90u;

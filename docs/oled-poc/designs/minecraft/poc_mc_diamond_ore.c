@@ -6,8 +6,14 @@
  * bobbing diamond pickup at the final stage.
  * Right: diamond count equal to total presses as big digits with a +1 flash
  * on fresh keypresses, over a sparkle field.
+ *
+ * Motion: crosshair glides between blocks (ease-in-out) and its brackets
+ * clench on each press (ease-out); the pickup pops up with overshoot
+ * (ease-out-back) and bobs on a sine; the +1 flash rises as it fades; all
+ * periods quantized to 100 ms frames.
  */
 #include "oled_canvas.h"
+#include "kso_motion.h"
 
 #define DO_BS 16
 
@@ -57,7 +63,7 @@ static void do_ores(kso_canvas_t *c, const kso_state_t *s) {
             do_gem(c, cx, cy, core, false);
             kso_px(c, cx, cy, true);
             /* hash sparkle: a plus that blinks on a per-block period */
-            if (((s->now_ms / 260u + h) % 4u) == 0u) {
+            if (((s->now_ms / 300u + h) % 4u) == 0u) {
                 int sx = bx * DO_BS + 2 + (int)(h % 11u);
                 int sy = by * DO_BS + 2 + (int)((h >> 9) % 11u);
                 kso_px(c, sx, sy, true);
@@ -72,35 +78,48 @@ static void do_ores(kso_canvas_t *c, const kso_state_t *s) {
 
 static void do_target(kso_canvas_t *c, const kso_state_t *s) {
     uint32_t total = s->left_presses + s->right_presses;
+    uint32_t delta = s->now_ms - s->last_press_ms;
     int stage = (int)(total % 5u);
     int t = (int)((total / 5u) % 32u);
-    int bx = t % 4;
-    int by = t / 4;
-    int x0 = bx * DO_BS;
-    int y0 = by * DO_BS;
-    /* crosshair corner brackets */
-    kso_hline(c, x0 + 1, y0 + 1, 4, true);
-    kso_vline(c, x0 + 1, y0 + 1, 4, true);
-    kso_hline(c, x0 + 11, y0 + 1, 4, true);
-    kso_vline(c, x0 + 14, y0 + 1, 4, true);
-    kso_hline(c, x0 + 1, y0 + 14, 4, true);
-    kso_vline(c, x0 + 1, y0 + 11, 4, true);
-    kso_hline(c, x0 + 11, y0 + 14, 4, true);
-    kso_vline(c, x0 + 14, y0 + 11, 4, true);
+    int x0 = (t % 4) * DO_BS;
+    int y0 = (t / 4) * DO_BS;
+    /* reposition: glide from the previous block on the press that moves the
+       target (ease-in-out) instead of teleporting */
+    if (total > 0u && total % 5u == 0u && delta < 200u) {
+        int pt = (int)(((total / 5u) - 1u) % 32u);
+        int px0 = (pt % 4) * DO_BS;
+        int py0 = (pt / 4) * DO_BS;
+        int p = kmo_ease_in_out(delta, 200u);
+        x0 = px0 + (x0 - px0) * p / 1000;
+        y0 = py0 + (y0 - py0) * p / 1000;
+    }
+    /* crosshair corner brackets; arms clench in with ease-out on each press */
+    int arm = 2 + kmo_ease_out(delta, 200u) * 2 / 1000;
+    kso_hline(c, x0 + 1, y0 + 1, arm, true);
+    kso_vline(c, x0 + 1, y0 + 1, arm, true);
+    kso_hline(c, x0 + 15 - arm, y0 + 1, arm, true);
+    kso_vline(c, x0 + 14, y0 + 1, arm, true);
+    kso_hline(c, x0 + 1, y0 + 14, arm, true);
+    kso_vline(c, x0 + 1, y0 + 15 - arm, arm, true);
+    kso_hline(c, x0 + 15 - arm, y0 + 14, arm, true);
+    kso_vline(c, x0 + 14, y0 + 15 - arm, arm, true);
 
     if (stage >= 4) {
-        /* popped: rubble inside, diamond pickup bobbing above the block */
+        /* popped: rubble inside, diamond pickup pops up with overshoot
+           (ease-out-back) then bobs on a smooth sine */
         kso_fill_rect(c, x0 + 1, y0 + 1, 14, 14, false);
         for (uint32_t i = 0; i < 7u; i++) {
             uint32_t h = do_hash(i * 3u + (uint32_t)t);
             kso_px(c, x0 + 2 + (int)(h % 12u), y0 + 2 + (int)((h >> 6) % 12u), true);
         }
-        int bob = (int)((s->now_ms / 220u) % 2u);
-        do_gem(c, x0 + 8, y0 - 4 - bob, 3, true);
-        do_gem(c, x0 + 8, y0 - 4 - bob, 1, false);
+        int lift = kmo_ease_out_back(delta, 300u) * 6 / 1000;
+        int bob = (kso_sin32(s->now_ms / 25u) + 127) / 128;
+        int gy = y0 + 2 - lift - bob;
+        do_gem(c, x0 + 8, gy, 3, true);
+        do_gem(c, x0 + 8, gy, 1, false);
     } else {
         for (int i = 0; i <= stage; i++) {
-            int j = (int)((s->now_ms / 140u + (uint32_t)i) % 2u);
+            int j = (int)((s->now_ms / 100u + (uint32_t)i) % 2u);
             kso_line(c, x0 + 8, y0 + 8, x0 + 2 + i * 2 + j, y0 + 2, true);
             kso_line(c, x0 + 8, y0 + 8, x0 + 13, y0 + 3 + i * 2, true);
             kso_line(c, x0 + 8, y0 + 8, x0 + 3, y0 + 13 - j, true);
@@ -112,7 +131,7 @@ static void do_sparkles(kso_canvas_t *c, const kso_state_t *s, uint32_t seed, in
                         int y0, int y1) {
     for (int i = 0; i < count; i++) {
         uint32_t h = do_hash((uint32_t)i * 2u + seed);
-        if (((s->now_ms / 240u + h) % 5u) != 0u) continue;
+        if (((s->now_ms / 200u + h) % 5u) != 0u) continue;
         int x = 2 + (int)(h % 60u);
         int y = y0 + (int)((h >> 8) % (uint32_t)(y1 - y0));
         kso_px(c, x, y, true);
@@ -169,7 +188,7 @@ static void do_render_right(kso_canvas_t *c, const kso_state_t *s) {
     kso_draw_text_centered(c, 32, 2, "DIAMONDS", true);
     kso_hline(c, 0, 10, 64, true);
 
-    int bob = (int)((s->now_ms / 300u) % 3u);
+    int bob = (kso_sin32(s->now_ms / 25u) + 127) / 85; /* smooth 0..2 sine bob */
     int gy = 26 + bob;
     do_gem(c, 32, gy, 6, true);
     do_gem(c, 32, gy, 3, false);
@@ -177,8 +196,10 @@ static void do_render_right(kso_canvas_t *c, const kso_state_t *s) {
 
     do_big_u32(c, 32, 46, shown, 2);
 
-    if (delta < 500u && ((s->now_ms / 150u) % 2u) == 0u) {
-        kso_draw_text_centered(c, 32, 68, "+1", true);
+    if (delta < 500u && ((s->now_ms / 100u) % 2u) == 0u) {
+        /* +1 rises with ease-out as it blinks (follow-through) */
+        int rise = kmo_ease_out(delta, 500u) * 6 / 1000;
+        kso_draw_text_centered(c, 32, 68 - rise, "+1", true);
     }
 
     do_sparkles(c, s, 11u, 14, 80, 108);

@@ -8,8 +8,15 @@
  * with flapping wings plus an HP readout.
  * Right: a hovering wither-skull icon while mini skull projectiles fly in on
  * hashed paths with trails; the border flashes when the boss is below 25%.
+ *
+ * Motion notes: damage popups rise on an ease-out curve and the bar border
+ * flashes for one impact frame after each hit (follow-through); skull
+ * projectiles sweep on eased paths along a half-sine arc instead of straight
+ * lines; the hovering skull dips for one frame before each volley
+ * (anticipation).
  */
 #include "oled_canvas.h"
+#include "kso_motion.h"
 
 #define BB_MAX_HP 200
 
@@ -62,10 +69,14 @@ static void bb_render_left(kso_canvas_t *c, const kso_state_t *s) {
     if (fill > 0) kso_fill_rect(c, 4, 17, fill, 7, bar_on);
     for (int nx = 9; nx < 58; nx += 6) kso_vline(c, nx, 16, 9, false);
 
-    /* damage popup on a recent press */
+    /* impact frame: bar border flashes on the press that landed the hit
+     * (follow-through) */
+    if (dt < 100u) kso_rect(c, 2, 15, 60, 11, true);
+
+    /* damage popup on a recent press: ease-out rise, fast then settling */
     if (dt < 600u) {
         int px = 8 + (int)(bb_hash(s->last_press_ms) % 48u);
-        int py = 32 - (int)(dt / 150u);
+        int py = 32 - kmo_ease_out(dt, 600u) * 5 / 1000;
         kso_draw_text(c, px, py, "-1", true);
     }
 
@@ -99,17 +110,23 @@ static void bb_render_right(kso_canvas_t *c, const kso_state_t *s) {
     int hp = bb_hp(s);
     bool low = hp < BB_MAX_HP / 4;
 
-    /* hovering wither-skull icon */
-    int sy = 24 + kso_sin32(now / 12u) * 3 / 127;
+    /* hovering wither-skull icon; dips for one frame before each volley
+     * (anticipation) */
+    uint32_t per0 = 2800u + (bb_hash(1u) & 7u) * 300u;
+    int antic = (now % per0) >= per0 - 100u ? 2 : 0;
+    int sy = 24 + antic + kso_sin32(now / 12u) * 3 / 127;
     kso_blit_mask(c, 24, sy, 16, 16, BB_SKULL, true);
     kso_draw_text_centered(c, 32, 48, "INCOMING", true);
 
-    /* skull projectiles flying right-to-left on hashed paths, with trails */
+    /* skull projectiles swoop right-to-left on eased paths along a
+     * half-sine arc, with trails */
     for (uint32_t i = 0; i < 4u; i++) {
         uint32_t per = 2800u + (bb_hash(i * 3u + 1u) & 7u) * 300u;
         uint32_t t = (now + bb_hash(i * 5u) * 913u) % per;
-        int x = 66 - (int)(t * 84u / per);
-        int y = 60 + (int)(bb_hash(i * 7u) % 40u) + kso_sin32(now / 11u + i * 8u) * 5 / 127;
+        int prog = kmo_ease_in_out_long(t, per);
+        int x = 66 - prog * 84 / 1000;
+        int y = 60 + (int)(bb_hash(i * 7u) % 40u)
+                - kso_sin32((uint32_t)(t * 16u / per)) * 10 / 127;
         kso_fill_rect(c, x, y, 7, 6, true);
         kso_px(c, x + 1, y + 2, false);
         kso_px(c, x + 5, y + 2, false);

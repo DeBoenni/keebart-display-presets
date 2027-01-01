@@ -6,8 +6,14 @@
  *       every keypress and releases with a wobble, plus a slow idle volley.
  * Right: the arrow flies across the panel with a fading trail and bursts into
  *        a hit spark on the target; the score strip shows right_presses.
+ *
+ * Motion: the bow draw eases out into a full-draw hold (anticipation); the
+ *        string snaps back ease-out with a decaying wobble (follow-through);
+ *        the arrow flies a half-sine arc (rises then falls, constant
+ *        horizontal speed) and the hit spark bursts ease-out.
  */
 #include "oled_canvas.h"
+#include "kso_motion.h"
 
 #define SK_CYCLE 6000u
 #define SK_DRAW_MS 400u
@@ -28,9 +34,16 @@ static uint32_t sk_shot_age(const kso_state_t *s) {
 
 /* Bow draw in pixels: wind up, loose with the arrow, idle wobble otherwise. */
 static int sk_draw_amt(uint32_t p, const kso_state_t *s) {
-    if (p < SK_DRAW_MS) return (int)(p * 10u / SK_DRAW_MS);
+    if (p < SK_DRAW_MS) {
+        /* wind-up: fast pull that settles at full draw (anticipation hold) */
+        return kmo_ease_out(p, SK_DRAW_MS) * 10 / 1000;
+    }
     if (p < SK_FLY_MS) {
-        return 10 - (int)((p - SK_DRAW_MS) * 10u / (SK_FLY_MS - SK_DRAW_MS));
+        /* loose: string snaps back ease-out with a decaying wobble */
+        uint32_t r = p - SK_DRAW_MS;
+        int back = kmo_ease_out(r, SK_FLY_MS - SK_DRAW_MS);
+        int wob = kso_sin32(r / 20u) * (int)(SK_FLY_MS - p) / 600 / 24;
+        return 10 - back * 10 / 1000 + wob;
     }
     return 1 + (kso_sin32(s->now_ms / 220u) + 127) / 200;
 }
@@ -103,7 +116,8 @@ static void sk_render_right(kso_canvas_t *c, const kso_state_t *s) {
         /* arrow in flight with a fading trail */
         uint32_t t = p - SK_DRAW_MS;
         int ax = 6 + (int)(t * 48u / (SK_FLY_MS - SK_DRAW_MS));
-        int ay = 70 - kso_sin32(t * 32u / (SK_FLY_MS - SK_DRAW_MS)) * 8 / 127;
+        /* half-sine arc: rises then falls back to the target line */
+        int ay = 70 - kso_sin32(t * 16u / (SK_FLY_MS - SK_DRAW_MS)) * 8 / 127;
         for (int k = 1; k <= 4; k++) {
             int tx = ax - k * 4;
             if (tx >= 0 && ((k + (int)(t / 120u)) & 1) == 0) {
@@ -116,7 +130,8 @@ static void sk_render_right(kso_canvas_t *c, const kso_state_t *s) {
     } else if (p >= SK_FLY_MS && p < SK_SPARK_MS) {
         /* hit spark where the arrow lands */
         uint32_t u = p - SK_FLY_MS;
-        int len = (int)(u / 60u);
+        /* ease-out burst: rays snap out fast, then settle */
+        int len = kmo_ease_out(u, SK_SPARK_MS - SK_FLY_MS) * 8 / 1000;
         if (len > 8) len = 8;
         for (int i = 0; i < 8; i++) {
             uint32_t h = sk_hash((uint32_t)i * 7u + 11u);

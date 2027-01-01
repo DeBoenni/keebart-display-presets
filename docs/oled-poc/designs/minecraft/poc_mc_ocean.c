@@ -7,8 +7,15 @@
  *       for a bite and splash at the surface.
  * Right: a depth meter cycling with time plus a shimmering
  *        prismarine-style light beam reaching down to the depth marker.
+ *
+ * Motion pass: the fish crosses ease-in-out; a keypress bite gets a
+ *       100 ms anticipation dip, an eased lunge and a gravity fall-back,
+ *       with the splash retimed to the impact (eased ripple, arcing
+ *       droplets). Bubbles rise ease-out and each depth step eases
+ *       within its 350 ms slot.
  */
 #include "oled_canvas.h"
+#include "kso_motion.h"
 
 #define OC_FISH_MS 8000u
 #define OC_BITE_MS 900u
@@ -64,22 +71,33 @@ static void oc_render_left(kso_canvas_t *c, const kso_state_t *s) {
 
     /* Fish crossing underwater; a fresh keypress lunges it at the surface. */
     uint32_t t = s->now_ms % OC_FISH_MS;
-    int fx = -14 + (int)(t * 82u / OC_FISH_MS);
+    /* Ease-in-out crossing: accelerates mid-screen, glides off the edge. */
+    int fx = -14 + kmo_ease_in_out_long(t, OC_FISH_MS) * 82 / 1000;
     uint32_t dt = s->now_ms - s->last_press_ms;
     int fy = 58 + kso_sin32(s->now_ms / 280u) * 10 / 127;
-    if (dt < OC_BITE_MS) fy -= (int)((OC_BITE_MS - dt) * 22u / OC_BITE_MS);
+    if (dt < OC_BITE_MS) {
+        /* Anticipation dip, eased lunge up, gravity follow-through down. */
+        if (dt < 100u) {
+            fy += (int)((100u - dt) * 2u / 100u);
+        } else if (dt < 400u) {
+            fy -= kmo_ease_out(dt - 100u, 300u) * 22 / 1000;
+        } else {
+            fy -= (1000 - kmo_ease_in(dt - 400u, OC_BITE_MS - 400u)) * 22 / 1000;
+        }
+    }
     oc_fish(c, fx, fy);
 
-    /* Splash droplets and surface ripples while the bite is fresh. */
-    if (dt < OC_BITE_MS) {
-        int r = (int)(dt / 150u);
-        if (r > 6) r = 6;
+    /* Splash follows the impact (the fish reaches the surface at dt=400):
+     * ripple expands ease-out, droplets arc up and fall back. */
+    if (dt >= 400u && dt < OC_BITE_MS + 200u) {
+        uint32_t sdt = dt - 400u;
+        int r = kmo_ease_out(sdt, 700u) * 6 / 1000;
         int sx = fx + 6;
         kso_hline(c, sx - r, 24, 2 * r + 1, true);
         if (r >= 3) kso_hline(c, sx - r + 2, 25, 2 * r - 3, true);
         for (int i = 0; i < 6; i++) {
-            int d = 4 + (int)(dt / 120u) + (i & 1);
-            int dx = kso_sin32((uint32_t)i * 11u + dt / 40u) * d / 127;
+            int d = 3 + kso_sin32(sdt * 16u / 700u) * 5 / 127 + (i & 1);
+            int dx = kso_sin32((uint32_t)i * 11u + sdt / 40u) * d / 127;
             kso_px(c, sx + dx, 23 - d, true);
             kso_px(c, sx - dx, 23 - d + 1, true);
         }
@@ -90,7 +108,8 @@ static void oc_render_left(kso_canvas_t *c, const kso_state_t *s) {
         uint32_t h = oc_hash((uint32_t)i * 3u + 5u);
         uint32_t period = 2400u + (h & 3u) * 500u;
         uint32_t age = (s->now_ms + h * 41u) % period;
-        int y = 104 - (int)(age * 76u / period);
+        /* Ease-out rise: bubbles slow as they near the surface. */
+        int y = 104 - kmo_ease_out_long(age, period) * 76 / 1000;
         int x = 8 + (int)(h % 48u) + kso_sin32(s->now_ms / 200u + (uint32_t)i * 5u) * 3 / 127;
         kso_fill_circle(c, x, y, 1, true);
     }
@@ -107,13 +126,15 @@ static void oc_render_left(kso_canvas_t *c, const kso_state_t *s) {
 
 static void oc_render_right(kso_canvas_t *c, const kso_state_t *s) {
     uint32_t depth = (s->now_ms / 350u) % 45u;
+    uint32_t frac = s->now_ms % 350u;
 
     /* Depth meter gauge with a moving marker line. */
     kso_draw_text(c, 2, 16, "DEPTH", true);
     oc_draw_u32(c, 2, 26, depth);
     kso_draw_text(c, 2, 36, "M", true);
     kso_rect(c, 2, 48, 10, 70, true);
-    int h = (int)(depth * 66u / 45u);
+    /* Each depth step eases out within its 350 ms slot instead of snapping. */
+    int h = (int)((depth * 1000u + (uint32_t)kmo_ease_out(frac, 350u)) * 66u / 45000u);
     if (h > 0) kso_fill_rect(c, 4, 116 - h, 6, h, true);
     kso_hline(c, 0, 116 - h, 14, true);
 

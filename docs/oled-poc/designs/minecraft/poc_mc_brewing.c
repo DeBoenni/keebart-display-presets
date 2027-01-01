@@ -12,8 +12,16 @@
  * Right: an ingredient slot whose icon follows the press count, a BREWING
  *        timer in seconds with a progress bar, and a dithered potion swirl
  *        rotating inside a round flask.
+ *
+ * Motion: the FUEL gauge eases to each new notch over 200 ms after a keypress
+ * (snapping only on the 20->0 wrap so it never sweeps backwards), the
+ * ingredient icon drops into its slot with an ease-out settle, and bottle
+ * bubbles wobble on a sine instead of rising dead straight. Constant-rate
+ * pours, the brew progress arrow/bar and the swirl stay linear on purpose
+ * (they are progress indicators / ambient texture — restraint).
  */
 #include "oled_canvas.h"
+#include "kso_motion.h"
 
 #define BR_CYCLE 20000u
 #define BR_FUEL_MAX 20u
@@ -72,7 +80,8 @@ static void br_bottle(kso_canvas_t *c, int cx, uint32_t now_ms, uint32_t seed) {
         for (uint32_t b = 0u; b < 3u; b++) {
             uint32_t by = (now_ms / (70u + b * 30u + seed * 13u) + b * 17u) % (uint32_t)span;
             int yy = 94 - (int)by;
-            int xx = cx - 3 + (int)(b * 3u);
+            /* sine wobble so bubbles don't rise dead straight */
+            int xx = cx - 3 + (int)(b * 3u) + kso_sin32(now_ms / 90u + b * 11u + seed * 5u) / 127;
             kso_px(c, xx, yy, false);
             kso_px(c, xx + 1, yy, false);
         }
@@ -90,11 +99,20 @@ static void br_flame(kso_canvas_t *c, uint32_t now_ms) {
 
 static void render_left(kso_canvas_t *c, const kso_state_t *s) {
     br_header(c, s, "BREW");
-    /* fuel gauge fed by total keypresses */
-    uint32_t fuel = (s->left_presses + s->right_presses) % (BR_FUEL_MAX + 1u);
+    /* fuel gauge fed by total keypresses; eases to each new notch */
+    uint32_t total = s->left_presses + s->right_presses;
+    uint32_t fuel = total % (BR_FUEL_MAX + 1u);
     kso_draw_text(c, 2, 25, "FUEL", true);
     kso_rect(c, 28, 24, 34, 8, true);
     int fw = (int)(fuel * 32u / BR_FUEL_MAX);
+    uint32_t since = s->now_ms - s->last_press_ms;
+    if (total > 0u && since < 200u) {
+        uint32_t prev = (total - 1u) % (BR_FUEL_MAX + 1u);
+        if (prev < fuel) { /* skip the 20->0 wrap: snap instead of sweeping back */
+            int fw_prev = (int)(prev * 32u / BR_FUEL_MAX);
+            fw = fw_prev + (fw - fw_prev) * kmo_ease_out(since, 200u) / 1000;
+        }
+    }
     if (fw > 0) kso_fill_rect(c, 29, 25, fw, 6, true);
     for (int i = 0; i < 3; i++) {
         br_bottle(c, 14 + i * 18, s->now_ms, (uint32_t)i + 1u);
@@ -119,9 +137,16 @@ static void render_left(kso_canvas_t *c, const kso_state_t *s) {
 static void render_right(kso_canvas_t *c, const kso_state_t *s) {
     br_header(c, s, "POTION");
     kso_draw_text_centered(c, 32, 24, "INGREDIENT", true);
-    uint32_t ingr = br_hash(s->left_presses + s->right_presses) % 5u;
+    uint32_t total = s->left_presses + s->right_presses;
+    uint32_t ingr = br_hash(total) % 5u;
+    /* Ingredient drops into the slot with an ease-out settle after a press. */
+    int ipop = 0;
+    uint32_t since = s->now_ms - s->last_press_ms;
+    if (total > 0u && since < 300u) {
+        ipop = -(1000 - kmo_ease_out(since, 300u)) * 5 / 1000;
+    }
     kso_rect(c, 22, 34, 20, 20, true);
-    kso_blit_mask(c, 28, 40, 8, 8, BR_INGR[ingr], true);
+    kso_blit_mask(c, 28, 40 + ipop, 8, 8, BR_INGR[ingr], true);
     kso_draw_text_centered(c, 32, 62, "BREWING", true);
     uint32_t prog = s->now_ms % BR_CYCLE;
     uint32_t secs = 20u - prog / 1000u;

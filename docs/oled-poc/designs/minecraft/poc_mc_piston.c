@@ -6,19 +6,33 @@
  *        stroke direction and EXT prints the current throw.
  * Right: side view of the same stroke on a rail: the STONE block rides with the
  *        rod and a bottom gauge tracks the extension.
+ *
+ * Motion: 100ms anticipation dip before each push (counter-move), ease-out
+ * extension (fast shove, gentle settle at full throw), ease-in-out retraction.
+ * Uses kso_motion.h _long variants (half-cycle > 2000ms, overflow-safe).
  */
 #include "oled_canvas.h"
+#include "kso_motion.h"
 
 #define PS_CYCLE    4800u
 #define PS_HALF     (PS_CYCLE / 2u)
+#define PS_ANTIC    100u
 #define PS_MAX_EXT  28
 #define PS_GROUND_Y 108
 
-/* Triangle-wave rod extension in px, 0..PS_MAX_EXT over one cycle. */
+/* Rod extension in px. First half: 100ms anticipation dip to -2px, then
+ * ease-out push to PS_MAX_EXT. Second half: ease-in-out retract to 0. */
 static int ps_ext(const kso_state_t *s) {
     uint32_t t = s->now_ms % PS_CYCLE;
-    if (t < PS_HALF) return (int)(t * PS_MAX_EXT / PS_HALF);
-    return (int)((PS_CYCLE - t) * PS_MAX_EXT / PS_HALF);
+    if (t < PS_HALF) {
+        if (t < PS_ANTIC)
+            return -2 * (int)kmo_ease_out(t, PS_ANTIC) / 1000;
+        uint32_t te = t - PS_ANTIC;
+        int prog = kmo_ease_out_long(te, PS_HALF - PS_ANTIC);
+        return -2 + (PS_MAX_EXT + 2) * prog / 1000;
+    }
+    int prog = kmo_ease_in_out_long(t - PS_HALF, PS_HALF);
+    return PS_MAX_EXT - PS_MAX_EXT * prog / 1000;
 }
 
 static bool ps_extending(const kso_state_t *s) {
@@ -86,7 +100,7 @@ static void ps_left(kso_canvas_t *c, const kso_state_t *s) {
     kso_fill_rect(c, 0, 112, 64, 16, false);
     kso_hline(c, 0, 112, 64, true);
     kso_draw_text(c, 2, 116, "EXT", true);
-    ps_draw_u32(c, 24, 116, (uint32_t)ext);
+    ps_draw_u32(c, 24, 116, (uint32_t)(ext < 0 ? 0 : ext));
 }
 
 static void ps_right(kso_canvas_t *c, const kso_state_t *s) {
@@ -112,7 +126,7 @@ static void ps_right(kso_canvas_t *c, const kso_state_t *s) {
     /* Extension gauge along the bottom. */
     kso_hline(c, 0, 112, 64, true);
     kso_draw_text(c, 2, 115, "EXT", true);
-    ps_draw_u32(c, 24, 115, (uint32_t)ext);
+    ps_draw_u32(c, 24, 115, (uint32_t)(ext < 0 ? 0 : ext));
     kso_rect(c, 2, 122, 60, 5, true);
     int fw = ext * 56 / PS_MAX_EXT;
     if (fw > 0) kso_fill_rect(c, 3, 123, fw, 3, true);

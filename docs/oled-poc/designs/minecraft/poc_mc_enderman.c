@@ -7,8 +7,15 @@
  *       scatter and reappears at a hashed spot with a converging burst.
  * Right: jittered vertical teleport streaks fire during the jump and a
  *        floating carried block shakes while the teleport is in flight.
+ *
+ * Motion: the vanish scatter expands ease-out while the arrival motes
+ *        accelerate inward (ease-in); the figure takes a one-frame crouch
+ *        before each automatic teleport (anticipation) and settles down
+ *        over two frames on arrival (follow-through); the carried block
+ *        wobbles to rest after the jump and the burst ring eases out.
  */
 #include "oled_canvas.h"
+#include "kso_motion.h"
 
 #define EN_PERIOD 5200u
 #define EN_JUMP_MS 520u
@@ -84,7 +91,8 @@ static void en_render_left(kso_canvas_t *c, const kso_state_t *s) {
     if (t.q < 260u) {
         /* vanish: scatter burst flying out of the old spot */
         int x0 = en_spot(t.n - 1u) + 6;
-        int r = (int)(t.q / 4u);
+        /* ease-out: the scatter bursts out fast, then decelerates */
+        int r = kmo_ease_out(t.q, 260u) * 65 / 1000;
         for (int i = 0; i < 14; i++) {
             uint32_t h = en_hash((uint32_t)i * 5u + t.n * 17u + 1u);
             int px = x0 + kso_sin32(h & 31u) * r / 127;
@@ -95,7 +103,9 @@ static void en_render_left(kso_canvas_t *c, const kso_state_t *s) {
     } else if (t.q < EN_JUMP_MS) {
         /* arrive: ring and motes converging on the new spot */
         int x = en_spot(t.n) + 6;
-        int r = (int)((EN_JUMP_MS - t.q) / 4u);
+        /* ease-in on the shrinking radius: motes hang wide, then
+           accelerate inward toward the new spot */
+        int r = 65 - kmo_ease_in(t.q - 260u, EN_JUMP_MS - 260u) * 65 / 1000;
         for (int a = 0; a < 16; a++) {
             int px = x + kso_sin32((uint32_t)a * 2u) * r / 127;
             int py = 78 + kso_sin32((uint32_t)a * 2u + 8u) * r / 127;
@@ -108,7 +118,14 @@ static void en_render_left(kso_canvas_t *c, const kso_state_t *s) {
             kso_px(c, px, py, true);
         }
     } else {
-        en_figure(c, en_spot(t.n), bob);
+        /* follow-through: settles down from 3 px up over two frames after
+           the burst; anticipation: one-frame crouch before the auto jump */
+        int dy = 0;
+        if (t.q < EN_JUMP_MS + 200u) {
+            dy = kmo_ease_out(t.q - EN_JUMP_MS, 200u) * 3 / 1000 - 3;
+        }
+        if (t.q >= EN_PERIOD - 100u) dy += 2;
+        en_figure(c, en_spot(t.n), bob + dy);
     }
 }
 
@@ -129,8 +146,8 @@ static void en_render_right(kso_canvas_t *c, const kso_state_t *s) {
             int len = 18 + (int)((h >> 10) % 22u);
             for (int y = y0; y < y0 + len; y += 2) kso_px(c, x, y, true);
         }
-        /* burst ring around the carried block */
-        int r = (int)(t.q / 16u);
+        /* burst ring around the carried block (ease-out expansion) */
+        int r = kmo_ease_out(t.q, EN_JUMP_MS) * 32 / 1000;
         for (int a = 0; a < 16; a++) {
             int px = 40 + kso_sin32((uint32_t)a * 2u) * r / 127;
             int py = 59 + kso_sin32((uint32_t)a * 2u + 8u) * r / 127;
@@ -140,7 +157,13 @@ static void en_render_right(kso_canvas_t *c, const kso_state_t *s) {
 
     /* carried block: grass-top checker, shakes mid-teleport */
     int shake = 0;
-    if (t.q < EN_JUMP_MS) shake = (int)(en_hash(t.q / 60u + t.n) & 3u) - 1;
+    if (t.q < EN_JUMP_MS) {
+        shake = (int)(en_hash(t.q / 60u + t.n) & 3u) - 1;
+    } else if (t.q < EN_JUMP_MS + 200u) {
+        /* follow-through: decaying wobble as the block settles */
+        uint32_t st = t.q - EN_JUMP_MS;
+        shake = kso_sin32(st / 30u + 8u) * (int)(200u - st) / 200 / 50;
+    }
     int bx = 36 + shake;
     int by = 52 + bob;
     kso_fill_rect(c, bx, by, 14, 14, true);

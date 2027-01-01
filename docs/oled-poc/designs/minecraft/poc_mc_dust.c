@@ -5,8 +5,14 @@
  *        lighting each dust segment in turn with a fading tail; speed follows wpm.
  * Right: four repeaters sit on a second wire; each stage delays the pulse one
  *        extra step, shown as staggered lamps above tick-marked bodies.
+ *
+ * Motion: fresh ignitions pop a 1-frame spark pixel above newly-lit segments
+ * and repeater lamps (ease-out-back overshoot). The right-side pulse head
+ * ripples ±1px vertically on a sine (ambient texture). Repeater staging
+ * already provides 100ms-scale stagger via per-stage delay.
  */
 #include "oled_canvas.h"
+#include "kso_motion.h"
 
 #define RD_SEG_N   13
 #define RD_PITCH   4
@@ -83,6 +89,13 @@ static void rd_left(kso_canvas_t *c, const kso_state_t *s) {
         } else if (sig > 0) {
             kso_hline(c, x0, RD_WIRE_Y, 3, true);
         }
+        /* Ignition spark: fresh segments (sig near max) pop a pixel 2px above
+         * with ease-out-back — a brief overshoot that sells the signal arriving. */
+        if (sig >= RD_TAIL - 2) {
+            uint32_t age = (uint32_t)(RD_TAIL - sig);
+            int pop = kmo_ease_out_back((2u - age) * 200u, 400u);
+            if (pop > 400) kso_px(c, x0 + 1, RD_WIRE_Y - 5, true);
+        }
     }
 
     rd_top_band(c, "REDSTONE");
@@ -98,8 +111,11 @@ static void rd_right(kso_canvas_t *c, const kso_state_t *s) {
 
     kso_hline(c, 2, RD_RP_Y, 60, true);
 
-    /* Wire pulse head rides just above the line. */
-    if (p < RD_SPAN) kso_px(c, RD_X0 + (int)p, RD_RP_Y - 1, true);
+    /* Wire pulse head rides just above the line, rippling ±1px on a sine. */
+    if (p < RD_SPAN) {
+        int bob = kso_sin32((s->now_ms / 50u) & 31u) / 127;
+        kso_px(c, RD_X0 + (int)p, RD_RP_Y - 1 + bob, true);
+    }
 
     for (int i = 0; i < RD_RP_N; i++) {
         int cx = RD_X0 + i * 14;
@@ -111,6 +127,12 @@ static void rd_right(kso_canvas_t *c, const kso_state_t *s) {
         if (sig >= 8) {
             kso_fill_rect(c, cx - 1, RD_RP_Y - 18, 3, 3, true);
             kso_px(c, cx, RD_RP_Y - 19, true);
+            /* Ignition spark: fresh lamps pop a pixel 2px above (ease-out-back). */
+            if (sig >= RD_TAIL - 2) {
+                uint32_t age = (uint32_t)(RD_TAIL - sig);
+                int pop = kmo_ease_out_back((2u - age) * 200u, 400u);
+                if (pop > 400) kso_px(c, cx, RD_RP_Y - 21, true);
+            }
         } else if (sig >= 4) {
             kso_hline(c, cx - 1, RD_RP_Y - 17, 3, true);
         } else if (sig > 0) {
